@@ -1,0 +1,29 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  tamper-suite:
+    name: Shield ledger tamper suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Dependency policy: the ledger uses ONLY stdlib SHA-3 — no install step.
+      - name: Run tamper suite (must detect every attack)
+        working-directory: shield/ledger
+        run: python3 test_tamper.py
+
+      - name: Reference implementation import check
+        working-directory: shield/ledger
+        run: python3 -c "import everest_ledger; print('everest_ledger imports OK')"
