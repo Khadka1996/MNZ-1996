@@ -12,6 +12,7 @@ publish = false
 # Tier A: vetted, audited crypto — never hand-rolled. See ../../DEPENDENCY-POLICY.md
 sha3 = "0.10"
 ed25519-dalek = "2"
+fips204 = "0.4"   # ML-DSA (FIPS 204), pure Rust, validated against NIST vectors
 
 [profile.release]
 opt-level = 3

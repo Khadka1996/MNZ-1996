@@ -21,31 +21,46 @@ cargo build --release
 | `merkle_root`, `inclusion_proof`, `verify_inclusion` | RFC 6962-style transparency tree |
 | `Ledger` | append-only log: `root()`, `chain_tip()`, `seqs()`, `checkpoint()` |
 | `Checkpoint`, `CheckpointSigner`, `SignedCheckpoint` | **Ed25519-signed** commitment to `root`/`size`/`chain_tip` |
+| `HybridCheckpointSigner`, `HybridSignedCheckpoint` | **Ed25519 + ML-DSA** (post-quantum) hybrid signature |
 
 ## Checkpoint signing
 
 A `Checkpoint` commits to the ledger state (`root`, `size`, `chain_tip`) at a
-point in time. `CheckpointSigner` signs it with **Ed25519** (vetted
-`ed25519-dalek`), producing a `SignedCheckpoint` a witness can store off-box:
+point in time. A witness stores the signed checkpoint off-box; later anyone can
+prove the log wasn't rewritten **and** that we signed that exact state.
 
-- `verify()` — the signature is valid for these exact bytes under the embedded key.
+- `verify()` — signature(s) valid for these exact bytes under the embedded key(s).
 - `matches_ledger(&led)` — the checkpoint still matches the live log.
-- Each checkpoint carries `alg` + `public_key`, so a hybrid **ML-DSA** signature
-  can be added later without breaking old checkpoints (KEY-MANAGEMENT.md rule 2).
+- Each checkpoint carries `alg`, bound into the signed bytes.
+
+### Classical (Ed25519)
+`CheckpointSigner` → `SignedCheckpoint`, signed with **Ed25519** (`ed25519-dalek`).
+
+### Hybrid post-quantum (Ed25519 + ML-DSA)
+`HybridCheckpointSigner` → `HybridSignedCheckpoint`, signed with **both**
+Ed25519 and **ML-DSA-65** (FIPS 204, via `fips204`). It is valid only if **both**
+signatures verify (`verify()` = `verify_ed25519() && verify_mldsa()`), so it
+stays secure if *either* algorithm is later broken — an attacker must break both
+(KEY-MANAGEMENT.md). This is the recommended checkpoint type going forward.
 
 ```bash
-cargo test   # includes sign/verify, tampered-field, wrong-key, and drift tests
+cargo test   # sign/verify, tampered-field, wrong-key, drift, and "both-required" hybrid tests
 ```
 
 ## Dependency policy
 
-SHA-3 (`sha3`) and Ed25519 (`ed25519-dalek`) come from vetted RustCrypto/dalek
-crates — Tier A, never hand-rolled. `Cargo.lock` is committed for pinned,
-reproducible builds. See [../../DEPENDENCY-POLICY.md](../../DEPENDENCY-POLICY.md).
+SHA-3 (`sha3`), Ed25519 (`ed25519-dalek`), and ML-DSA (`fips204`) come from
+vetted pure-Rust crates — Tier A, never hand-rolled. `Cargo.lock` is committed
+for pinned, reproducible builds. See
+[../../DEPENDENCY-POLICY.md](../../DEPENDENCY-POLICY.md).
+
+> Honest note: ML-DSA Rust implementations are new and not yet heavily audited.
+> `fips204` validates against the NIST vectors, but — like everything here — it
+> is experimental and must not guard real assets before independent review.
 
 ## Status
 
-EXPERIMENTAL — not for production use. Hash-integrity + Ed25519 checkpoint
-signing are in place; **ML-DSA** (post-quantum, hybrid alongside Ed25519) is the
-next signing step (KEY-MANAGEMENT.md). Keys here live in memory for tests; in
-production they belong in an HSM/TPM/KMS and rotate.
+EXPERIMENTAL — not for production use. In place: hash-integrity, Ed25519
+checkpoints, and hybrid Ed25519 + ML-DSA checkpoints. Keys here live in memory
+for tests; in production they belong in an HSM/TPM/KMS and rotate
+(KEY-MANAGEMENT.md). Next: the offline verifier CLI.

@@ -10,6 +10,8 @@
 //! never hand-rolled. See `DEPENDENCY-POLICY.md`.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use fips204::ml_dsa_65;
+use fips204::traits::{SerDes, Signer as MlSigner, Verifier as MlVerifier};
 use sha3::{Digest, Sha3_256};
 
 // ---- domain separation (a tx hash can never equal a node hash, etc.) ----
@@ -289,15 +291,123 @@ impl CheckpointSigner {
 impl Ledger {
     /// Build an (unsigned) Ed25519 checkpoint over the current state.
     pub fn checkpoint(&self, counter: u64, timestamp: u64) -> Checkpoint {
+        self.checkpoint_with_alg(counter, timestamp, ALG_ED25519)
+    }
+
+    /// Build an (unsigned) hybrid Ed25519 + ML-DSA checkpoint.
+    pub fn checkpoint_hybrid(&self, counter: u64, timestamp: u64) -> Checkpoint {
+        self.checkpoint_with_alg(counter, timestamp, ALG_HYBRID_ED25519_MLDSA65)
+    }
+
+    fn checkpoint_with_alg(&self, counter: u64, timestamp: u64, alg: &str) -> Checkpoint {
         Checkpoint {
             version: 1,
-            alg: ALG_ED25519.to_string(),
+            alg: alg.to_string(),
             counter,
             size: self.size() as u64,
             root: self.root(),
             chain_tip: self.chain_tip(),
             timestamp,
         }
+    }
+}
+
+// ================= hybrid post-quantum signing (Ed25519 + ML-DSA) =================
+//
+// KEY-MANAGEMENT.md: checkpoints use a hybrid signature and are valid only if
+// BOTH the classical (Ed25519) and post-quantum (ML-DSA, FIPS 204) signatures
+// verify. This stays safe if either algorithm is later broken: an attacker must
+// break both. The `alg` field binds the algorithm set into the signed bytes.
+
+/// Hybrid algorithm identifier (Ed25519 + ML-DSA-65).
+pub const ALG_HYBRID_ED25519_MLDSA65: &str = "ed25519+ml-dsa-65";
+
+/// Holds both an Ed25519 key and an ML-DSA-65 key, and issues hybrid checkpoints.
+pub struct HybridCheckpointSigner {
+    ed: SigningKey,
+    ml_sk: ml_dsa_65::PrivateKey,
+    ml_pk_bytes: Vec<u8>,
+}
+
+impl HybridCheckpointSigner {
+    /// Ed25519 from a 32-byte seed; ML-DSA keypair from the OS CSPRNG.
+    pub fn new(ed_seed: &[u8; 32]) -> Result<Self, &'static str> {
+        let ed = SigningKey::from_bytes(ed_seed);
+        let (ml_pk, ml_sk) = ml_dsa_65::try_keygen()?;
+        Ok(Self { ed, ml_sk, ml_pk_bytes: ml_pk.into_bytes().to_vec() })
+    }
+
+    pub fn ed25519_public_key(&self) -> [u8; 32] {
+        self.ed.verifying_key().to_bytes()
+    }
+
+    pub fn mldsa_public_key(&self) -> Vec<u8> {
+        self.ml_pk_bytes.clone()
+    }
+
+    pub fn sign(&self, checkpoint: Checkpoint) -> HybridSignedCheckpoint {
+        let msg = checkpoint.signing_bytes();
+        let ed_sig = self.ed.sign(&msg).to_bytes();
+        // ML-DSA sign with empty context (the message is already domain-tagged).
+        let ml_sig = self.ml_sk.try_sign(&msg, b"").expect("ml-dsa signing failed");
+        HybridSignedCheckpoint {
+            checkpoint,
+            ed25519_pub: self.ed25519_public_key(),
+            ed25519_sig: ed_sig,
+            mldsa_pub: self.ml_pk_bytes.clone(),
+            mldsa_sig: ml_sig.to_vec(),
+        }
+    }
+}
+
+/// A checkpoint signed by BOTH Ed25519 and ML-DSA.
+#[derive(Clone, Debug)]
+pub struct HybridSignedCheckpoint {
+    pub checkpoint: Checkpoint,
+    pub ed25519_pub: [u8; 32],
+    pub ed25519_sig: [u8; 64],
+    pub mldsa_pub: Vec<u8>,
+    pub mldsa_sig: Vec<u8>,
+}
+
+impl HybridSignedCheckpoint {
+    /// Valid only if BOTH signatures verify over the exact checkpoint bytes.
+    pub fn verify(&self) -> bool {
+        self.verify_ed25519() && self.verify_mldsa()
+    }
+
+    pub fn verify_ed25519(&self) -> bool {
+        let msg = self.checkpoint.signing_bytes();
+        let vk = match VerifyingKey::from_bytes(&self.ed25519_pub) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        let sig = Signature::from_bytes(&self.ed25519_sig);
+        vk.verify_strict(&msg, &sig).is_ok()
+    }
+
+    pub fn verify_mldsa(&self) -> bool {
+        let msg = self.checkpoint.signing_bytes();
+        let pk_arr: [u8; ml_dsa_65::PK_LEN] = match self.mldsa_pub.as_slice().try_into() {
+            Ok(a) => a,
+            Err(_) => return false,
+        };
+        let sig_arr: [u8; ml_dsa_65::SIG_LEN] = match self.mldsa_sig.as_slice().try_into() {
+            Ok(a) => a,
+            Err(_) => return false,
+        };
+        let pk = match ml_dsa_65::PublicKey::try_from_bytes(pk_arr) {
+            Ok(p) => p,
+            Err(_) => return false,
+        };
+        pk.verify(&msg, &sig_arr, b"")
+    }
+
+    /// True if this checkpoint still matches the live ledger (root/size/tip).
+    pub fn matches_ledger(&self, led: &Ledger) -> bool {
+        self.checkpoint.size == led.size() as u64
+            && self.checkpoint.root == led.root()
+            && self.checkpoint.chain_tip == led.chain_tip()
     }
 }
 
@@ -467,5 +577,66 @@ mod tests {
         assert!(!sc.matches_ledger(&led));
         // but the signature itself is still valid over what it committed to
         assert!(sc.verify());
+    }
+
+    // ---- hybrid Ed25519 + ML-DSA checkpoint signing ----
+    #[test]
+    fn hybrid_sign_and_verify() {
+        let led = filled_ledger();
+        let signer = HybridCheckpointSigner::new(&[7u8; 32]).unwrap();
+        let sc = signer.sign(led.checkpoint_hybrid(1, 1_700_000));
+        assert_eq!(sc.checkpoint.alg, ALG_HYBRID_ED25519_MLDSA65);
+        assert!(sc.verify_ed25519(), "ed25519 half must verify");
+        assert!(sc.verify_mldsa(), "ml-dsa half must verify");
+        assert!(sc.verify(), "both halves -> valid");
+        assert!(sc.matches_ledger(&led));
+    }
+
+    #[test]
+    fn hybrid_requires_both_signatures() {
+        let led = filled_ledger();
+        let signer = HybridCheckpointSigner::new(&[7u8; 32]).unwrap();
+        let sc = signer.sign(led.checkpoint_hybrid(1, 1_700_000));
+
+        // corrupt ONLY the ed25519 signature -> whole thing invalid
+        let mut a = sc.clone();
+        a.ed25519_sig[0] ^= 0x01;
+        assert!(!a.verify_ed25519());
+        assert!(a.verify_mldsa());
+        assert!(!a.verify(), "one broken signature must fail the hybrid");
+
+        // corrupt ONLY the ml-dsa signature -> whole thing invalid
+        let mut b = sc.clone();
+        b.mldsa_sig[0] ^= 0x01;
+        assert!(b.verify_ed25519());
+        assert!(!b.verify_mldsa());
+        assert!(!b.verify(), "one broken signature must fail the hybrid");
+    }
+
+    #[test]
+    fn hybrid_tampered_checkpoint_fails() {
+        let led = filled_ledger();
+        let signer = HybridCheckpointSigner::new(&[7u8; 32]).unwrap();
+        let sc = signer.sign(led.checkpoint_hybrid(1, 1_700_000));
+
+        let mut bad = sc.clone();
+        bad.checkpoint.root[0] ^= 0x01; // edit the committed root
+        assert!(!bad.verify_ed25519());
+        assert!(!bad.verify_mldsa());
+        assert!(!bad.verify());
+    }
+
+    #[test]
+    fn hybrid_wrong_mldsa_key_fails() {
+        let led = filled_ledger();
+        let sc = HybridCheckpointSigner::new(&[7u8; 32])
+            .unwrap()
+            .sign(led.checkpoint_hybrid(1, 1_700_000));
+        let other = HybridCheckpointSigner::new(&[7u8; 32]).unwrap();
+        let mut forged = sc.clone();
+        forged.mldsa_pub = other.mldsa_public_key(); // different ML-DSA key
+        assert!(forged.verify_ed25519(), "ed25519 half untouched");
+        assert!(!forged.verify_mldsa(), "ml-dsa half must reject the swapped key");
+        assert!(!forged.verify());
     }
 }
