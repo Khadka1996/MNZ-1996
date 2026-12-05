@@ -3,8 +3,7 @@
 </p>
 
 <p align="center">
-  <!-- After pushing to GitHub, replace OWNER with your account/org for a live build badge -->
-  <img src="https://github.com/OWNER/mnz-1996/actions/workflows/ci.yml/badge.svg" alt="CI">
+  <img src="https://github.com/Khadka1996/MNZ-1996/actions/workflows/ci.yml/badge.svg" alt="CI">
   <img src="https://img.shields.io/badge/status-experimental-f0b429" alt="status: experimental">
   <img src="https://img.shields.io/badge/license-Apache--2.0%20%2F%20MIT-3a5a9a" alt="license">
   <img src="https://img.shields.io/badge/crypto-no%20roll--your--own-2e7d32" alt="no roll-your-own crypto">
