@@ -1,0 +1,487 @@
+//! Offline verification bundle (the trust anchor).
+//!
+//! A self-contained JSON document that anyone can verify with no server and no
+//! network: a signed checkpoint (Ed25519 and/or hybrid ML-DSA) plus an optional
+//! inclusion proof tying one event to the signed root. `verify_bundle` returns a
+//! structured report; the `mnz-verify` CLI is a thin wrapper over it.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    root_from_proof, Checkpoint, Event, Hash, HybridSignedCheckpoint, Ledger, SignedCheckpoint,
+    ALG_ED25519, ALG_HYBRID_ED25519_MLDSA65,
+};
+
+// --------------------------- hex helpers (tiny, non-crypto) ---------------------------
+fn to_hex(b: &[u8]) -> String {
+    let mut s = String::with_capacity(b.len() * 2);
+    for byte in b {
+        s.push_str(&format!("{:02x}", byte));
+    }
+    s
+}
+
+fn from_hex(s: &str) -> Result<Vec<u8>, String> {
+    if s.len() % 2 != 0 {
+        return Err("hex string has odd length".into());
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| e.to_string()))
+        .collect()
+}
+
+fn hash32(s: &str) -> Result<Hash, String> {
+    let v = from_hex(s)?;
+    <[u8; 32]>::try_from(v.as_slice()).map_err(|_| "expected 32-byte hash".to_string())
+}
+
+// --------------------------------- wire structs ---------------------------------
+#[derive(Serialize, Deserialize, Clone)]
+pub struct WireEvent {
+    pub version: u64,
+    pub tenant_id: String,
+    pub host_id: String,
+    pub seq_no: u64,
+    pub agent_time: u64,
+    pub ingest_time: u64,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub severity: String,
+    pub payload: String,
+}
+
+impl From<&Event> for WireEvent {
+    fn from(e: &Event) -> Self {
+        WireEvent {
+            version: e.version,
+            tenant_id: e.tenant_id.clone(),
+            host_id: e.host_id.clone(),
+            seq_no: e.seq_no,
+            agent_time: e.agent_time,
+            ingest_time: e.ingest_time,
+            event_type: e.event_type.clone(),
+            severity: e.severity.clone(),
+            payload: e.payload.clone(),
+        }
+    }
+}
+
+impl From<&WireEvent> for Event {
+    fn from(w: &WireEvent) -> Self {
+        Event {
+            version: w.version,
+            tenant_id: w.tenant_id.clone(),
+            host_id: w.host_id.clone(),
+            seq_no: w.seq_no,
+            agent_time: w.agent_time,
+            ingest_time: w.ingest_time,
+            event_type: w.event_type.clone(),
+            severity: w.severity.clone(),
+            payload: w.payload.clone(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct WireCheckpoint {
+    pub version: u64,
+    pub alg: String,
+    pub counter: u64,
+    pub size: u64,
+    pub root: String,
+    pub chain_tip: String,
+    pub timestamp: u64,
+}
+
+impl WireCheckpoint {
+    fn to_checkpoint(&self) -> Result<Checkpoint, String> {
+        Ok(Checkpoint {
+            version: self.version,
+            alg: self.alg.clone(),
+            counter: self.counter,
+            size: self.size,
+            root: hash32(&self.root)?,
+            chain_tip: hash32(&self.chain_tip)?,
+            timestamp: self.timestamp,
+        })
+    }
+    fn from_checkpoint(c: &Checkpoint) -> Self {
+        WireCheckpoint {
+            version: c.version,
+            alg: c.alg.clone(),
+            counter: c.counter,
+            size: c.size,
+            root: to_hex(&c.root),
+            chain_tip: to_hex(&c.chain_tip),
+            timestamp: c.timestamp,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct WireEd25519 {
+    pub public_key: String, // 32-byte hex
+    pub signature: String,  // 64-byte hex
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct WireMlDsa {
+    pub public_key: String, // hex
+    pub signature: String,  // hex
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct WireSignatures {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ed25519: Option<WireEd25519>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mldsa: Option<WireMlDsa>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct WireInclusion {
+    pub index: usize,
+    pub tree_size: usize,
+    /// Either the event (leaf is derived from it) or a raw leaf hash.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event: Option<WireEvent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leaf: Option<String>,
+    pub proof: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct WireTrustedKeys {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ed25519: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mldsa: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Bundle {
+    pub checkpoint: WireCheckpoint,
+    pub signatures: WireSignatures,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inclusion: Option<WireInclusion>,
+    /// Optional key pinning: the bundle's keys must equal these (so a valid
+    /// signature by *some* key is not enough — it must be the expected key).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trusted_keys: Option<WireTrustedKeys>,
+}
+
+impl Bundle {
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("bundle serialization")
+    }
+    pub fn from_json(s: &str) -> Result<Bundle, String> {
+        serde_json::from_str(s).map_err(|e| e.to_string())
+    }
+}
+
+// --------------------------------- report ---------------------------------
+#[derive(Debug, Default)]
+pub struct VerifyReport {
+    pub ed25519_ok: Option<bool>,
+    pub mldsa_ok: Option<bool>,
+    pub key_pin_ok: Option<bool>,
+    pub inclusion_ok: Option<bool>,
+    pub size_matches: Option<bool>,
+    pub overall_ok: bool,
+    pub notes: Vec<String>,
+}
+
+fn none_is_false(x: Option<bool>) -> bool {
+    matches!(x, Some(false))
+}
+
+/// Verify a bundle offline. Overall pass requires: at least one signature
+/// present and valid, no present check failing, and (if pinning/inclusion are
+/// present) those passing too.
+pub fn verify_bundle(b: &Bundle) -> VerifyReport {
+    let mut r = VerifyReport::default();
+
+    let cp = match b.checkpoint.to_checkpoint() {
+        Ok(c) => c,
+        Err(e) => {
+            r.notes.push(format!("bad checkpoint: {e}"));
+            return r;
+        }
+    };
+
+    let ed = b.signatures.ed25519.as_ref();
+    let ml = b.signatures.mldsa.as_ref();
+
+    // ---- signatures ----
+    if ed.is_some() && ml.is_some() {
+        // hybrid
+        match build_hybrid(&cp, ed.unwrap(), ml.unwrap()) {
+            Ok(h) => {
+                r.ed25519_ok = Some(h.verify_ed25519());
+                r.mldsa_ok = Some(h.verify_mldsa());
+                if cp.alg != ALG_HYBRID_ED25519_MLDSA65 {
+                    r.notes.push(format!(
+                        "warning: alg is '{}', expected '{}'",
+                        cp.alg, ALG_HYBRID_ED25519_MLDSA65
+                    ));
+                }
+            }
+            Err(e) => r.notes.push(format!("hybrid parse error: {e}")),
+        }
+    } else if let Some(e) = ed {
+        match build_ed(&cp, e) {
+            Ok(s) => {
+                r.ed25519_ok = Some(s.verify());
+                if cp.alg != ALG_ED25519 {
+                    r.notes
+                        .push(format!("warning: alg is '{}', expected '{}'", cp.alg, ALG_ED25519));
+                }
+            }
+            Err(e) => r.notes.push(format!("ed25519 parse error: {e}")),
+        }
+    } else if ml.is_some() {
+        r.notes
+            .push("ML-DSA present without Ed25519; hybrid requires both".into());
+        r.mldsa_ok = Some(false);
+    } else {
+        r.notes.push("no signatures present".into());
+    }
+
+    // ---- key pinning ----
+    if let Some(tk) = &b.trusted_keys {
+        let mut ok = true;
+        if let Some(exp) = &tk.ed25519 {
+            let got = ed.map(|e| e.public_key.to_lowercase());
+            if got.as_deref() != Some(exp.to_lowercase().as_str()) {
+                ok = false;
+                r.notes.push("ed25519 public key does not match pinned key".into());
+            }
+        }
+        if let Some(exp) = &tk.mldsa {
+            let got = ml.map(|m| m.public_key.to_lowercase());
+            if got.as_deref() != Some(exp.to_lowercase().as_str()) {
+                ok = false;
+                r.notes.push("ML-DSA public key does not match pinned key".into());
+            }
+        }
+        r.key_pin_ok = Some(ok);
+    }
+
+    // ---- inclusion proof ----
+    if let Some(inc) = &b.inclusion {
+        match verify_inclusion_part(&cp, inc) {
+            Ok((incl_ok, size_ok, notes)) => {
+                r.inclusion_ok = Some(incl_ok);
+                r.size_matches = Some(size_ok);
+                r.notes.extend(notes);
+            }
+            Err(e) => {
+                r.inclusion_ok = Some(false);
+                r.notes.push(format!("inclusion error: {e}"));
+            }
+        }
+    }
+
+    // ---- overall ----
+    let any_sig_ok = r.ed25519_ok == Some(true) || r.mldsa_ok == Some(true);
+    // if both halves of a hybrid are present, require BOTH
+    let hybrid_both = ed.is_some() && ml.is_some();
+    let sig_ok = if hybrid_both {
+        r.ed25519_ok == Some(true) && r.mldsa_ok == Some(true)
+    } else {
+        any_sig_ok
+    };
+
+    let no_failures = ![
+        r.ed25519_ok,
+        r.mldsa_ok,
+        r.key_pin_ok,
+        r.inclusion_ok,
+        r.size_matches,
+    ]
+    .into_iter()
+    .any(none_is_false);
+
+    r.overall_ok = sig_ok && no_failures;
+    r
+}
+
+fn build_ed(cp: &Checkpoint, e: &WireEd25519) -> Result<SignedCheckpoint, String> {
+    let pk: [u8; 32] = hash32(&e.public_key)?;
+    let sig_v = from_hex(&e.signature)?;
+    let sig: [u8; 64] = <[u8; 64]>::try_from(sig_v.as_slice())
+        .map_err(|_| "ed25519 signature must be 64 bytes".to_string())?;
+    Ok(SignedCheckpoint {
+        checkpoint: cp.clone(),
+        public_key: pk,
+        signature: sig,
+    })
+}
+
+fn build_hybrid(
+    cp: &Checkpoint,
+    e: &WireEd25519,
+    m: &WireMlDsa,
+) -> Result<HybridSignedCheckpoint, String> {
+    let ed = build_ed(cp, e)?;
+    Ok(HybridSignedCheckpoint {
+        checkpoint: cp.clone(),
+        ed25519_pub: ed.public_key,
+        ed25519_sig: ed.signature,
+        mldsa_pub: from_hex(&m.public_key)?,
+        mldsa_sig: from_hex(&m.signature)?,
+    })
+}
+
+fn verify_inclusion_part(
+    cp: &Checkpoint,
+    inc: &WireInclusion,
+) -> Result<(bool, bool, Vec<String>), String> {
+    let mut notes = Vec::new();
+    // derive the leaf
+    let leaf: Hash = match (&inc.event, &inc.leaf) {
+        (Some(we), _) => {
+            let ev: Event = we.into();
+            let computed = ev.leaf_hash();
+            if let Some(h) = &inc.leaf {
+                if hash32(h)? != computed {
+                    notes.push("provided leaf hash does not match the event".into());
+                    return Ok((false, inc.tree_size == cp.size as usize, notes));
+                }
+            }
+            computed
+        }
+        (None, Some(h)) => hash32(h)?,
+        (None, None) => return Err("inclusion needs either an event or a leaf".into()),
+    };
+
+    let proof: Result<Vec<Hash>, String> = inc.proof.iter().map(|s| hash32(s)).collect();
+    let proof = proof?;
+    let computed_root = root_from_proof(&leaf, inc.index, inc.tree_size, &proof);
+    let incl_ok = matches!(computed_root, Some(r) if r == cp.root);
+    let size_ok = inc.tree_size == cp.size as usize;
+    if !size_ok {
+        notes.push(format!(
+            "inclusion tree_size {} != checkpoint size {}",
+            inc.tree_size, cp.size
+        ));
+    }
+    Ok((incl_ok, size_ok, notes))
+}
+
+// --------------------------- sample bundle (for CLI/tests) ---------------------------
+/// Build a fully-populated, self-consistent hybrid bundle. With `tamper=true`,
+/// the committed root is corrupted so verification must fail.
+pub fn sample_bundle(tamper: bool) -> Bundle {
+    use crate::HybridCheckpointSigner;
+
+    let mut led = Ledger::new();
+    let script = [
+        ("auth.login", "info", "user=alice result=success src=10.0.0.5"),
+        ("auth.login", "warn", "user=admin result=FAILED src=203.0.113.9"),
+        ("data.export", "critical", "user=admin rows=48210 dst=203.0.113.9"),
+    ];
+    for (i, (t, s, p)) in script.iter().enumerate() {
+        led.append(Event {
+            version: 1,
+            tenant_id: "acme".into(),
+            host_id: "auth-01".into(),
+            seq_no: i as u64,
+            agent_time: 1700 + i as u64,
+            ingest_time: 1701 + i as u64,
+            event_type: (*t).into(),
+            severity: (*s).into(),
+            payload: (*p).into(),
+        });
+    }
+
+    let signer = HybridCheckpointSigner::new(&[42u8; 32]).expect("keygen");
+    let signed = signer.sign(led.checkpoint_hybrid(1, 1_700_000));
+
+    // inclusion proof for seq#2 (the data export)
+    let idx = 2usize;
+    let leaves = led.leaves();
+    let proof = crate::inclusion_proof(&leaves, idx);
+
+    let mut wcp = WireCheckpoint::from_checkpoint(&signed.checkpoint);
+    if tamper {
+        // flip the first hex nibble of the committed root
+        let mut chars: Vec<char> = wcp.root.chars().collect();
+        chars[0] = if chars[0] == '0' { '1' } else { '0' };
+        wcp.root = chars.into_iter().collect();
+    }
+
+    Bundle {
+        checkpoint: wcp,
+        signatures: WireSignatures {
+            ed25519: Some(WireEd25519 {
+                public_key: to_hex(&signed.ed25519_pub),
+                signature: to_hex(&signed.ed25519_sig),
+            }),
+            mldsa: Some(WireMlDsa {
+                public_key: to_hex(&signed.mldsa_pub),
+                signature: to_hex(&signed.mldsa_sig),
+            }),
+        },
+        inclusion: Some(WireInclusion {
+            index: idx,
+            tree_size: led.size(),
+            event: Some(WireEvent::from(&led.events()[idx])),
+            leaf: None,
+            proof: proof.iter().map(|h| to_hex(h)).collect(),
+        }),
+        trusted_keys: Some(WireTrustedKeys {
+            ed25519: Some(to_hex(&signed.ed25519_pub)),
+            mldsa: Some(to_hex(&signed.mldsa_pub)),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_bundle_verifies() {
+        let b = sample_bundle(false);
+        let r = verify_bundle(&b);
+        assert_eq!(r.ed25519_ok, Some(true));
+        assert_eq!(r.mldsa_ok, Some(true));
+        assert_eq!(r.key_pin_ok, Some(true));
+        assert_eq!(r.inclusion_ok, Some(true));
+        assert_eq!(r.size_matches, Some(true));
+        assert!(r.overall_ok, "clean bundle must verify: {:?}", r.notes);
+    }
+
+    #[test]
+    fn tampered_bundle_fails() {
+        let b = sample_bundle(true);
+        let r = verify_bundle(&b);
+        assert!(!r.overall_ok, "tampered root must fail");
+        // both signatures sign over the (now-wrong) root, so both reject
+        assert_eq!(r.ed25519_ok, Some(false));
+        assert_eq!(r.mldsa_ok, Some(false));
+    }
+
+    #[test]
+    fn json_round_trip() {
+        let b = sample_bundle(false);
+        let json = b.to_json();
+        let back = Bundle::from_json(&json).expect("parse");
+        assert!(verify_bundle(&back).overall_ok);
+    }
+
+    #[test]
+    fn wrong_pinned_key_fails() {
+        let mut b = sample_bundle(false);
+        // keep valid signatures but pin a different expected key
+        b.trusted_keys = Some(WireTrustedKeys {
+            ed25519: Some("00".repeat(32)),
+            mldsa: None,
+        });
+        let r = verify_bundle(&b);
+        assert_eq!(r.key_pin_ok, Some(false));
+        assert!(!r.overall_ok, "signature valid but wrong pinned key must fail");
+    }
+}

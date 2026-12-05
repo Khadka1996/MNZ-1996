@@ -14,6 +14,9 @@ use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Signer as MlSigner, Verifier as MlVerifier};
 use sha3::{Digest, Sha3_256};
 
+#[cfg(feature = "bundle")]
+pub mod bundle;
+
 // ---- domain separation (a tx hash can never equal a node hash, etc.) ----
 const DOMAIN_LEAF: &[u8] = b"SHIELD-v1-LEAF";
 const DOMAIN_NODE: &[u8] = b"SHIELD-v1-NODE";

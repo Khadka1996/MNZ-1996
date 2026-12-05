@@ -49,3 +49,16 @@ jobs:
       - name: Release build
         working-directory: shield/ledger-rs
         run: cargo build --release --locked
+
+      - name: Offline verifier — clean bundle must VERIFY
+        working-directory: shield/ledger-rs
+        run: cargo run --quiet --locked --bin mnz-verify -- sample | cargo run --quiet --locked --bin mnz-verify -- verify -
+
+      - name: Offline verifier — tampered bundle must FAIL (exit 1)
+        working-directory: shield/ledger-rs
+        run: |
+          if cargo run --quiet --locked --bin mnz-verify -- sample --tamper | cargo run --quiet --locked --bin mnz-verify -- verify -; then
+            echo "ERROR: tampered bundle verified — that must never happen"; exit 1
+          else
+            echo "OK: tampered bundle correctly rejected"
+          fi

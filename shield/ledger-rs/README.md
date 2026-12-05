@@ -58,9 +58,30 @@ for pinned, reproducible builds. See
 > `fips204` validates against the NIST vectors, but — like everything here — it
 > is experimental and must not guard real assets before independent review.
 
+## Offline verifier (`mnz-verify`)
+
+The **trust anchor**: a standalone CLI that checks a signed checkpoint and an
+inclusion proof with **no server and no network**. It reads a self-contained
+JSON *bundle* (checkpoint + signatures + optional inclusion proof + optional
+pinned keys) and reports pass/fail per check.
+
+```bash
+cargo run --bin mnz-verify -- sample            # print a sample bundle (JSON)
+cargo run --bin mnz-verify -- sample | \
+  cargo run --bin mnz-verify -- verify -        # => VERIFIED (exit 0)
+cargo run --bin mnz-verify -- sample --tamper | \
+  cargo run --bin mnz-verify -- verify -        # => NOT VERIFIED (exit 1)
+```
+
+It verifies: the Ed25519 signature, the ML-DSA signature (hybrid requires
+**both**), optional key pinning (the keys must be the *expected* ones, not just
+*some* valid key), and that the event is included under the signed root. The
+bundle format and logic live in `src/bundle.rs` (feature `bundle`, on by
+default); build the crypto core without it via `--no-default-features`.
+
 ## Status
 
 EXPERIMENTAL — not for production use. In place: hash-integrity, Ed25519
-checkpoints, and hybrid Ed25519 + ML-DSA checkpoints. Keys here live in memory
-for tests; in production they belong in an HSM/TPM/KMS and rotate
-(KEY-MANAGEMENT.md). Next: the offline verifier CLI.
+checkpoints, hybrid Ed25519 + ML-DSA checkpoints, and the offline verifier CLI.
+Keys here live in memory for tests; in production they belong in an HSM/TPM/KMS
+and rotate (KEY-MANAGEMENT.md).
