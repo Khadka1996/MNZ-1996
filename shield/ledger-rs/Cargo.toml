@@ -17,6 +17,11 @@ fips204 = "0.4"   # ML-DSA (FIPS 204), pure Rust, validated against NIST vectors
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 
+[dev-dependencies]
+# Test-only: parses the pinned Wycheproof vectors (tests/wycheproof.rs). Same
+# crate/version as the optional bundle dependency; never in the core build.
+serde_json = "1"
+
 [features]
 default = ["bundle"]
 # The JSON verification-bundle format + the `mnz-verify` CLI. Core crypto works

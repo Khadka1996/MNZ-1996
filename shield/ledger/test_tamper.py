@@ -13,7 +13,7 @@ from __future__ import annotations
 import copy
 import sys
 from mnz1996_ledger import (
-    Event, Ledger, leaf_hash, inclusion_proof, verify_inclusion,
+    Event, Ledger, leaf_hash, inclusion_proof, verify_inclusion, verify_consistency,
 )
 
 PASS, FAIL = "DETECTED", "MISSED"
@@ -126,6 +126,28 @@ def main() -> int:
     real_ok = verify_inclusion(leaves3[7], 7, len(leaves3), p7, GOOD_ROOT)
     detected = real_ok and not verify_inclusion(leaves3[7], 15, len(leaves3), p7, GOOD_ROOT)
     record("proof replayed for out-of-range index", detected)
+
+    # ---- 10. FORK: rewrite a past event, then keep appending new ones ----
+    # The log grows past the auditor's snapshot, so size alone looks fine; the
+    # RFC 6962 consistency proof from the stored (size, root) must fail.
+    t = build()
+    t._events[2] = Event(**{**t._events[2].__dict__, "payload": "user=alice result=fail"})
+    for e in sample_events(12)[GOOD_SIZE:]:
+        t.append(e)
+    detected = t.size() > GOOD_SIZE and not verify_consistency(
+        GOOD_SIZE, t.size(), GOOD_ROOT, t.root(), t.consistency_proof(GOOD_SIZE))
+    record("fork: rewrite history, then keep appending", detected)
+
+    # ---- 11. FORGED consistency proof for an honestly grown log ----
+    t = build()
+    for e in sample_events(13)[GOOD_SIZE:]:
+        t.append(e)
+    cp = t.consistency_proof(GOOD_SIZE)
+    honest_ok = verify_consistency(GOOD_SIZE, t.size(), GOOD_ROOT, t.root(), cp)
+    forged_cp = [cp[0][:-1] + bytes([cp[0][-1] ^ 0x80])] + cp[1:]
+    detected = honest_ok and not verify_consistency(
+        GOOD_SIZE, t.size(), GOOD_ROOT, t.root(), forged_cp)
+    record("forged consistency proof", detected)
 
     # ---------------- scorecard ----------------
     print("\nMNZ-1996-SHIELD Ledger — tamper scorecard")

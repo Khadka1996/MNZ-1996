@@ -15,6 +15,7 @@ from pathlib import Path
 
 from mnz1996_ledger import (
     Event, Ledger, leaf_hash, merkle_root, inclusion_proof, verify_inclusion,
+    consistency_proof, verify_consistency,
 )
 
 OUT = Path(__file__).resolve().parent.parent / "testvectors" / "ledger-v1.json"
@@ -68,6 +69,17 @@ def build() -> dict:
             p = inclusion_proof(leaves, i)
             assert verify_inclusion(leaves[i], i, n, p, merkle_root(leaves))
             proofs.append([h.hex() for h in p])
+        root = merkle_root(leaves)
+        consistency = []
+        for m in range(n + 1):
+            cp = consistency_proof(leaves, m)
+            old_root = merkle_root(leaves[:m])
+            assert verify_consistency(m, n, old_root, root, cp)
+            consistency.append({
+                "old_size": m,
+                "old_root": old_root.hex(),
+                "proof": [h.hex() for h in cp],
+            })
         cases.append({
             "size": n,
             "events": [event_dict(e) for e in evs],
@@ -76,6 +88,7 @@ def build() -> dict:
             "root": merkle_root(leaves).hex(),
             "chain_tip": led.chain_tip().hex(),
             "proofs": proofs,
+            "consistency": consistency,
         })
     return {
         "format": "mnz1996-ledger-vectors",

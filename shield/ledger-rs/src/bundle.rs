@@ -2,14 +2,16 @@
 //!
 //! A self-contained JSON document that anyone can verify with no server and no
 //! network: a signed checkpoint (Ed25519 and/or hybrid ML-DSA) plus an optional
-//! inclusion proof tying one event to the signed root. `verify_bundle` returns a
+//! inclusion proof tying one event to the signed root, and an optional RFC 6962
+//! consistency proof showing the signed tree extends an earlier (size, root)
+//! the auditor already trusts — i.e. history was only appended to. `verify_bundle` returns a
 //! structured report; the `mnz-verify` CLI is a thin wrapper over it.
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    root_from_proof, Checkpoint, Event, Hash, HybridSignedCheckpoint, Ledger, SignedCheckpoint,
-    ALG_ED25519, ALG_HYBRID_ED25519_MLDSA65,
+    root_from_proof, verify_consistency, Checkpoint, Event, Hash, HybridSignedCheckpoint, Ledger,
+    SignedCheckpoint, ALG_ED25519, ALG_HYBRID_ED25519_MLDSA65,
 };
 
 // --------------------------- hex helpers (tiny, non-crypto) ---------------------------
@@ -161,6 +163,15 @@ pub struct WireInclusion {
     pub proof: Vec<String>,
 }
 
+/// Proof that the checkpoint's tree extends an earlier tree the auditor
+/// recorded. `old_size`/`old_root` are the auditor's own stored values.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct WireConsistency {
+    pub old_size: u64,
+    pub old_root: String,
+    pub proof: Vec<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct WireTrustedKeys {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -175,6 +186,8 @@ pub struct Bundle {
     pub signatures: WireSignatures,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inclusion: Option<WireInclusion>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consistency: Option<WireConsistency>,
     /// Optional key pinning: the bundle's keys must equal these (so a valid
     /// signature by *some* key is not enough — it must be the expected key).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -198,6 +211,7 @@ pub struct VerifyReport {
     pub key_pin_ok: Option<bool>,
     pub inclusion_ok: Option<bool>,
     pub size_matches: Option<bool>,
+    pub consistency_ok: Option<bool>,
     pub overall_ok: bool,
     pub notes: Vec<String>,
 }
@@ -297,6 +311,33 @@ pub fn verify_bundle(b: &Bundle) -> VerifyReport {
         }
     }
 
+    // ---- consistency proof (append-only since the auditor's last snapshot) ----
+    if let Some(c) = &b.consistency {
+        let parsed = hash32(&c.old_root).and_then(|old| {
+            let proof: Result<Vec<Hash>, String> = c.proof.iter().map(|s| hash32(s)).collect();
+            Ok((old, proof?))
+        });
+        match parsed {
+            Ok((old_root, proof)) => {
+                let ok = match (usize::try_from(c.old_size), usize::try_from(cp.size)) {
+                    (Ok(m), Ok(n)) => verify_consistency(m, n, &old_root, &cp.root, &proof),
+                    _ => false,
+                };
+                if !ok {
+                    r.notes.push(format!(
+                        "consistency proof from size {} to {} does not verify",
+                        c.old_size, cp.size
+                    ));
+                }
+                r.consistency_ok = Some(ok);
+            }
+            Err(e) => {
+                r.consistency_ok = Some(false);
+                r.notes.push(format!("consistency error: {e}"));
+            }
+        }
+    }
+
     // ---- overall ----
     let any_sig_ok = r.ed25519_ok == Some(true) || r.mldsa_ok == Some(true);
     // if both halves of a hybrid are present, require BOTH
@@ -313,6 +354,7 @@ pub fn verify_bundle(b: &Bundle) -> VerifyReport {
         r.key_pin_ok,
         r.inclusion_ok,
         r.size_matches,
+        r.consistency_ok,
     ]
     .into_iter()
     .any(none_is_false);
@@ -422,6 +464,10 @@ pub fn sample_bundle(tamper: bool) -> Bundle {
         });
     }
 
+    // what an auditor recorded earlier, when the log held only the first 2 events
+    let old_size = 2usize;
+    let old_root = crate::merkle_root(&led.leaves()[..old_size]);
+
     let signer = HybridCheckpointSigner::new(&[42u8; 32]).expect("keygen");
     let signed = signer.sign(led.checkpoint_hybrid(1, 1_700_000));
 
@@ -457,6 +503,15 @@ pub fn sample_bundle(tamper: bool) -> Bundle {
             leaf: None,
             proof: proof.iter().map(|h| to_hex(h)).collect(),
         }),
+        consistency: Some(WireConsistency {
+            old_size: old_size as u64,
+            old_root: to_hex(&old_root),
+            proof: led
+                .consistency_proof(old_size)
+                .iter()
+                .map(|h| to_hex(h))
+                .collect(),
+        }),
         trusted_keys: Some(WireTrustedKeys {
             ed25519: Some(to_hex(&signed.ed25519_pub)),
             mldsa: Some(to_hex(&signed.mldsa_pub)),
@@ -477,6 +532,7 @@ mod tests {
         assert_eq!(r.key_pin_ok, Some(true));
         assert_eq!(r.inclusion_ok, Some(true));
         assert_eq!(r.size_matches, Some(true));
+        assert_eq!(r.consistency_ok, Some(true));
         assert!(r.overall_ok, "clean bundle must verify: {:?}", r.notes);
     }
 
@@ -537,6 +593,55 @@ mod tests {
         }
         let r = verify_bundle(&b);
         assert_eq!(r.inclusion_ok, Some(false));
+        assert!(!r.overall_ok);
+    }
+
+    #[test]
+    fn rewritten_history_fails_consistency() {
+        // The auditor's stored root for size 2 no longer matches: the signed
+        // log rewrote one of the first two events. Signatures alone still
+        // verify (the attacker re-signed), but consistency must fail.
+        let mut b = sample_bundle(false);
+        if let Some(c) = b.consistency.as_mut() {
+            c.old_root = "ab".repeat(32);
+        }
+        let r = verify_bundle(&b);
+        assert_eq!(r.ed25519_ok, Some(true));
+        assert_eq!(r.consistency_ok, Some(false));
+        assert!(!r.overall_ok);
+    }
+
+    #[test]
+    fn truncation_fails_consistency() {
+        // auditor saw a larger log than the one now signed
+        let mut b = sample_bundle(false);
+        if let Some(c) = b.consistency.as_mut() {
+            c.old_size = 5;
+        }
+        let r = verify_bundle(&b);
+        assert_eq!(r.consistency_ok, Some(false));
+        assert!(!r.overall_ok);
+    }
+
+    #[test]
+    fn huge_old_size_fails_cleanly() {
+        let mut b = sample_bundle(false);
+        if let Some(c) = b.consistency.as_mut() {
+            c.old_size = u64::MAX;
+        }
+        let r = verify_bundle(&b);
+        assert_eq!(r.consistency_ok, Some(false));
+        assert!(!r.overall_ok);
+    }
+
+    #[test]
+    fn malformed_consistency_hex_fails_cleanly() {
+        let mut b = sample_bundle(false);
+        if let Some(c) = b.consistency.as_mut() {
+            c.proof = vec!["zz".into()];
+        }
+        let r = verify_bundle(&b);
+        assert_eq!(r.consistency_ok, Some(false));
         assert!(!r.overall_ok);
     }
 }

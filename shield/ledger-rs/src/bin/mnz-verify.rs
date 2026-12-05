@@ -79,6 +79,10 @@ fn print_report(r: &VerifyReport) {
     eprintln!("  [{}] pinned key match", mark(r.key_pin_ok));
     eprintln!("  [{}] inclusion proof", mark(r.inclusion_ok));
     eprintln!("  [{}] size matches checkpoint", mark(r.size_matches));
+    eprintln!(
+        "  [{}] consistency (append-only since old root)",
+        mark(r.consistency_ok)
+    );
     for n in &r.notes {
         eprintln!("      note: {n}");
     }

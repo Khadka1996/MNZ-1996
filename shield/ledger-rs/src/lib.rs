@@ -152,6 +152,93 @@ pub fn verify_inclusion(leaf: &Hash, i: usize, n: usize, proof: &[Hash], root: &
     matches!(root_from_proof(leaf, i, n, proof), Some(r) if &r == root)
 }
 
+// ------------ consistency proofs (RFC 6962 §2.1.2 / RFC 9162 §2.1.4) ------------
+// A consistency proof shows the tree of size m is a PREFIX of the tree of size
+// n: nothing in the first m entries was changed, removed or reordered. The
+// verifier needs only the two roots plus O(log n) hashes, never the log.
+
+fn subproof(m: usize, leaves: &[Hash], b: bool, out: &mut Vec<Hash>) {
+    let n = leaves.len();
+    if m == n {
+        if !b {
+            out.push(merkle_root(leaves));
+        }
+        return;
+    }
+    let k = largest_pow2_below(n);
+    if m <= k {
+        subproof(m, &leaves[..k], b, out);
+        out.push(merkle_root(&leaves[k..]));
+    } else {
+        subproof(m - k, &leaves[k..], false, out);
+        out.push(merkle_root(&leaves[..k]));
+    }
+}
+
+/// `PROOF(m, D[n])` for the tree over `leaves` (size n). Empty when `m == 0`
+/// or `m == n` (the verifier then checks both roots directly).
+/// Panics if `m > leaves.len()`, like `inclusion_proof` on a bad index.
+pub fn consistency_proof(leaves: &[Hash], m: usize) -> Vec<Hash> {
+    assert!(m <= leaves.len(), "old size out of range");
+    let mut out = Vec::new();
+    if m != 0 && m != leaves.len() {
+        subproof(m, leaves, true, &mut out);
+    }
+    out
+}
+
+/// Mirror of `subproof`: consume `proof` from the end and return the
+/// `(old_root, new_root)` it implies, or `None` if it is malformed.
+fn roots_from_subproof(
+    m: usize,
+    n: usize,
+    proof: &[Hash],
+    b: bool,
+    old_root: &Hash,
+) -> Option<(Hash, Hash)> {
+    if m == n {
+        return match (b, proof) {
+            (true, []) => Some((*old_root, *old_root)),
+            (false, [h]) => Some((*h, *h)),
+            _ => None,
+        };
+    }
+    let (last, rest) = proof.split_last()?;
+    let k = largest_pow2_below(n);
+    if m <= k {
+        let (o, nw) = roots_from_subproof(m, k, rest, b, old_root)?;
+        Some((o, node_hash(&nw, last)))
+    } else {
+        let (o, nw) = roots_from_subproof(m - k, n - k, rest, false, old_root)?;
+        Some((node_hash(last, &o), node_hash(last, &nw)))
+    }
+}
+
+/// True iff `proof` shows the size-`m` tree with `old_root` is a prefix of the
+/// size-`n` tree with `new_root`. Truncation (`m > n`) is rejected outright.
+pub fn verify_consistency(
+    m: usize,
+    n: usize,
+    old_root: &Hash,
+    new_root: &Hash,
+    proof: &[Hash],
+) -> bool {
+    if m > n {
+        return false;
+    }
+    if m == 0 {
+        // The empty tree is a prefix of every tree; it still has a fixed root.
+        return proof.is_empty() && *old_root == merkle_root(&[]);
+    }
+    if m == n {
+        return proof.is_empty() && old_root == new_root;
+    }
+    matches!(
+        roots_from_subproof(m, n, proof, true, old_root),
+        Some((o, nw)) if &o == old_root && &nw == new_root
+    )
+}
+
 // ---------------- the append-only ledger ----------------
 #[derive(Default)]
 pub struct Ledger {
@@ -194,6 +281,25 @@ impl Ledger {
 
     pub fn seqs(&self) -> Vec<u64> {
         self.events.iter().map(|e| e.seq_no).collect()
+    }
+
+    /// RFC 6962 proof that the first `old_size` entries are unchanged.
+    pub fn consistency_proof(&self, old_size: usize) -> Vec<Hash> {
+        consistency_proof(&self.leaves(), old_size)
+    }
+
+    /// Append-only check against an auditor's stored `(old_size, old_root)`.
+    pub fn consistency_ok(&self, old_size: usize, old_root: &Hash) -> bool {
+        if old_size > self.size() {
+            return false; // truncated: no proof can exist
+        }
+        verify_consistency(
+            old_size,
+            self.size(),
+            old_root,
+            &self.root(),
+            &self.consistency_proof(old_size),
+        )
     }
 }
 
@@ -252,13 +358,11 @@ impl SignedCheckpoint {
     /// embedded public key. (Does not, by itself, say the key is trusted — the
     /// caller matches `public_key` against the expected witness key.)
     pub fn verify(&self) -> bool {
-        let vk = match VerifyingKey::from_bytes(&self.public_key) {
-            Ok(v) => v,
-            Err(_) => return false,
-        };
-        let sig = Signature::from_bytes(&self.signature);
-        vk.verify_strict(&self.checkpoint.signing_bytes(), &sig)
-            .is_ok()
+        verify_ed25519_sig(
+            &self.public_key,
+            &self.checkpoint.signing_bytes(),
+            &self.signature,
+        )
     }
 
     /// True if this checkpoint still matches the live ledger (root/size/tip).
@@ -267,6 +371,52 @@ impl SignedCheckpoint {
             && self.checkpoint.root == led.root()
             && self.checkpoint.chain_tip == led.chain_tip()
     }
+}
+
+// ---------------------- the two signature-verification primitives ----------------------
+// Every checkpoint verification goes through exactly these two functions, and
+// the Wycheproof suite (tests/wycheproof.rs) runs these same functions — so the
+// adversarial vectors test the code path that guards real checkpoints.
+
+/// Ed25519 verification, stricter than RFC 8032 requires:
+///
+/// * ed25519-dalek's `verify_strict` rejects non-canonical encodings,
+///   malleable `S`, and small-order (weak) public keys — including the
+///   identity key, which would otherwise allow universal forgery;
+/// * additionally, the public key must be **torsion-free** (in the prime-order
+///   subgroup). Mixed-order keys pass `verify_strict`, but verifiers using the
+///   cofactored vs. cofactorless equation can disagree on them, so a malicious
+///   signer could show different auditors different verdicts. Found by the
+///   Wycheproof suite (ed25519 tcId 160–180); see tests/wycheproof.rs.
+///
+/// Takes untrusted byte slices; wrong lengths return `false`, never panic.
+pub fn verify_ed25519_sig(public_key: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    let (Ok(pk), Ok(sig)) = (<[u8; 32]>::try_from(public_key), <[u8; 64]>::try_from(sig)) else {
+        return false;
+    };
+    let Ok(vk) = VerifyingKey::from_bytes(&pk) else {
+        return false;
+    };
+    if !vk.to_edwards().is_torsion_free() {
+        return false;
+    }
+    vk.verify_strict(msg, &Signature::from_bytes(&sig)).is_ok()
+}
+
+/// ML-DSA-65 (FIPS 204, pure mode) verification with context string `ctx`
+/// (at most 255 bytes, per FIPS 204). Takes untrusted byte slices; wrong
+/// lengths or malformed keys return `false`, never panic.
+pub fn verify_mldsa65_sig(public_key: &[u8], msg: &[u8], sig: &[u8], ctx: &[u8]) -> bool {
+    let (Ok(pk), Ok(sig)) = (
+        <[u8; ml_dsa_65::PK_LEN]>::try_from(public_key),
+        <[u8; ml_dsa_65::SIG_LEN]>::try_from(sig),
+    ) else {
+        return false;
+    };
+    let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk) else {
+        return false;
+    };
+    ctx.len() <= 255 && pk.verify(msg, &sig, ctx)
 }
 
 /// Holds an Ed25519 signing key and issues signed checkpoints.
@@ -396,30 +546,21 @@ impl HybridSignedCheckpoint {
     }
 
     pub fn verify_ed25519(&self) -> bool {
-        let msg = self.checkpoint.signing_bytes();
-        let vk = match VerifyingKey::from_bytes(&self.ed25519_pub) {
-            Ok(v) => v,
-            Err(_) => return false,
-        };
-        let sig = Signature::from_bytes(&self.ed25519_sig);
-        vk.verify_strict(&msg, &sig).is_ok()
+        verify_ed25519_sig(
+            &self.ed25519_pub,
+            &self.checkpoint.signing_bytes(),
+            &self.ed25519_sig,
+        )
     }
 
     pub fn verify_mldsa(&self) -> bool {
-        let msg = self.checkpoint.signing_bytes();
-        let pk_arr: [u8; ml_dsa_65::PK_LEN] = match self.mldsa_pub.as_slice().try_into() {
-            Ok(a) => a,
-            Err(_) => return false,
-        };
-        let sig_arr: [u8; ml_dsa_65::SIG_LEN] = match self.mldsa_sig.as_slice().try_into() {
-            Ok(a) => a,
-            Err(_) => return false,
-        };
-        let pk = match ml_dsa_65::PublicKey::try_from_bytes(pk_arr) {
-            Ok(p) => p,
-            Err(_) => return false,
-        };
-        pk.verify(&msg, &sig_arr, b"")
+        // empty context: the message is already domain-tagged (SHIELD-v1-CKPT)
+        verify_mldsa65_sig(
+            &self.mldsa_pub,
+            &self.checkpoint.signing_bytes(),
+            &self.mldsa_sig,
+            b"",
+        )
     }
 
     /// True if this checkpoint still matches the live ledger (root/size/tip).
@@ -750,7 +891,158 @@ mod tests {
                     .collect();
                 assert_eq!(got, exp, "proof n={n} i={i}");
             }
+            let cons = case["consistency"].as_array().unwrap();
+            assert_eq!(cons.len(), n + 1, "consistency cases n={n}");
+            for cj in cons {
+                let m = u(&cj["old_size"]) as usize;
+                assert_eq!(hx(&merkle_root(&leaves[..m])), s(&cj["old_root"]));
+                let got: Vec<String> = consistency_proof(&leaves, m).iter().map(hx).collect();
+                let exp: Vec<String> = cj["proof"].as_array().unwrap().iter().map(s).collect();
+                assert_eq!(got, exp, "consistency proof m={m} n={n}");
+                assert!(led.consistency_ok(m, &merkle_root(&leaves[..m])));
+            }
         }
+    }
+
+    /// RFC 9162 §2.1.4.2 verification, transcribed step by step. Used only as an
+    /// INDEPENDENT oracle: our verifier mirrors our generator, and a mirror can
+    /// share a bug with the thing it mirrors. Valid for 0 < first < second.
+    fn rfc9162_verify(first: usize, second: usize, fh: &Hash, sh: &Hash, proof: &[Hash]) -> bool {
+        if proof.is_empty() {
+            return false;
+        }
+        let mut path: Vec<Hash> = Vec::new();
+        if first.is_power_of_two() {
+            path.push(*fh);
+        }
+        path.extend_from_slice(proof);
+        let (mut fnn, mut sn) = (first - 1, second - 1);
+        while fnn & 1 == 1 {
+            fnn >>= 1;
+            sn >>= 1;
+        }
+        let (mut fr, mut sr) = (path[0], path[0]);
+        for c in &path[1..] {
+            if sn == 0 {
+                return false;
+            }
+            if fnn & 1 == 1 || fnn == sn {
+                fr = node_hash(c, &fr);
+                sr = node_hash(c, &sr);
+                if fnn & 1 == 0 {
+                    while fnn & 1 == 0 && fnn != 0 {
+                        fnn >>= 1;
+                        sn >>= 1;
+                    }
+                }
+            } else {
+                sr = node_hash(&sr, c);
+            }
+            fnn >>= 1;
+            sn >>= 1;
+        }
+        &fr == fh && &sr == sh && sn == 0
+    }
+
+    /// Every (m, n) with n <= 48: honest proofs verify under BOTH our verifier
+    /// and the RFC 9162 oracle; every corrupted / mis-sized / mis-rooted proof
+    /// and every truncation is rejected by both.
+    #[test]
+    fn exhaustive_consistency_small_trees() {
+        const MAX: usize = 48;
+        let all: Vec<Hash> = (0..MAX)
+            .map(|i| sha3(&[b"leaf", &(i as u64).to_be_bytes()]))
+            .collect();
+        let roots: Vec<Hash> = (0..=MAX).map(|n| merkle_root(&all[..n])).collect();
+        let flip = |h: &Hash, bit: usize| {
+            let mut x = *h;
+            x[bit / 8] ^= 1 << (bit % 8);
+            x
+        };
+        for n in 0..=MAX {
+            for m in 0..=n {
+                let p = consistency_proof(&all[..n], m);
+                let (o, nw) = (&roots[m], &roots[n]);
+                assert!(verify_consistency(m, n, o, nw, &p), "honest m={m} n={n}");
+                if m == 0 || m == n {
+                    assert!(p.is_empty());
+                    continue;
+                }
+                assert!(rfc9162_verify(m, n, o, nw, &p), "oracle m={m} n={n}");
+                for j in 0..p.len() {
+                    for bit in [0usize, 7, 128, 255] {
+                        let mut q = p.clone();
+                        q[j] = flip(&q[j], bit);
+                        assert!(!verify_consistency(m, n, o, nw, &q), "flip m={m} n={n}");
+                        assert!(!rfc9162_verify(m, n, o, nw, &q), "oracle flip m={m} n={n}");
+                    }
+                }
+                let mut longer = p.clone();
+                longer.push(p[0]);
+                for bad in [&p[..p.len() - 1], &p[1..], &longer[..]] {
+                    assert!(!verify_consistency(m, n, o, nw, bad), "len m={m} n={n}");
+                }
+                assert!(!verify_consistency(m, n, &flip(o, 9), nw, &p));
+                assert!(!verify_consistency(m, n, o, &flip(nw, 9), &p));
+                // the proof must not transfer to any other (m', n') pair
+                // (bounded: this part is O(MAX^4) and runs unoptimized in CI)
+                const TRANSFER_MAX: usize = 24;
+                for n2 in (1..=TRANSFER_MAX).filter(|_| n <= TRANSFER_MAX) {
+                    for m2 in 1..n2 {
+                        if (m2, n2) != (m, n)
+                            && verify_consistency(m2, n2, &roots[m2], &roots[n2], &p)
+                        {
+                            assert_eq!(consistency_proof(&all[..n2], m2), p);
+                        }
+                    }
+                }
+            }
+            if n > 0 {
+                assert!(!verify_consistency(n, n - 1, &roots[n], &roots[n - 1], &[]));
+            }
+        }
+        assert!(verify_consistency(0, 5, &merkle_root(&[]), &roots[5], &[]));
+        assert!(!verify_consistency(0, 5, &roots[1], &roots[5], &[]));
+        assert!(!verify_consistency(
+            0,
+            5,
+            &merkle_root(&[]),
+            &roots[5],
+            &[roots[1]]
+        ));
+    }
+
+    /// Tamper scenarios at the ledger level: truncation, a rewritten past event
+    /// followed by fresh appends (a fork), and an honest append-only extension.
+    #[test]
+    fn consistency_detects_truncation_and_fork() {
+        let mut led = Ledger::new();
+        for i in 0..8 {
+            led.append(ev(i, "auth.login", "info", "ok"));
+        }
+        let (old_size, old_root) = (led.size(), led.root());
+
+        // honest growth verifies
+        let mut grown = Ledger::new();
+        for i in 0..13 {
+            grown.append(ev(i, "auth.login", "info", "ok"));
+        }
+        assert!(grown.consistency_ok(old_size, &old_root));
+
+        // truncation is rejected
+        let mut cut = Ledger::new();
+        for i in 0..5 {
+            cut.append(ev(i, "auth.login", "info", "ok"));
+        }
+        assert!(!cut.consistency_ok(old_size, &old_root));
+
+        // fork: rewrite a past event, then keep appending
+        let mut fork = Ledger::new();
+        for i in 0..13 {
+            let pl = if i == 2 { "forged" } else { "ok" };
+            fork.append(ev(i, "auth.login", "info", pl));
+        }
+        assert!(!fork.consistency_ok(old_size, &old_root));
     }
 
     /// Exhaustive check over every small tree shape: honest proofs verify; the

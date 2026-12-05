@@ -7,7 +7,7 @@
   <img src="https://img.shields.io/badge/status-experimental-f0b429" alt="status: experimental">
   <img src="https://img.shields.io/badge/license-Apache--2.0%20%2F%20MIT-3a5a9a" alt="license">
   <img src="https://img.shields.io/badge/crypto-no%20roll--your--own-2e7d32" alt="no roll-your-own crypto">
-  <img src="https://img.shields.io/badge/tamper%20suite-10%2F10%20detected-2e7d32" alt="tamper suite 10/10">
+  <img src="https://img.shields.io/badge/tamper%20suite-12%2F12%20detected-2e7d32" alt="tamper suite 12/12">
   <img src="https://img.shields.io/badge/claims-provable%2C%20not%20%22unbreakable%22-20345e" alt="provable claims">
 </p>
 
@@ -39,11 +39,12 @@ push. Everything else is a design document only.
 | Tamper-evident ledger — Python reference | ✅ **Built** | [`shield/ledger`](shield/ledger) |
 | Tamper-evident ledger — Rust core | ✅ **Built** | [`shield/ledger-rs`](shield/ledger-rs) |
 | Python ↔ Rust parity (published test vectors) | ✅ **Built** | [`shield/testvectors`](shield/testvectors) |
-| Tamper suite (10/10) + end-to-end demo | ✅ **Built** | `shield/ledger` |
+| Tamper suite (12/12) + end-to-end demo | ✅ **Built** | `shield/ledger` |
 | Checkpoint signing — Ed25519 | ✅ **Built** | `shield/ledger-rs` |
 | Checkpoint signing — hybrid Ed25519 + ML-DSA (FIPS 204) | ✅ **Built** | `shield/ledger-rs` |
 | Offline verifier CLI (`mnz-verify`) | ✅ **Built** | `shield/ledger-rs` |
-| Full RFC 6962 consistency *proofs* | 🟡 Partial (prefix-recompute check only) | — |
+| RFC 6962 inclusion + consistency proofs (cross-checked vs RFC 9162 algorithm) | ✅ **Built** | `shield/ledger`, `shield/ledger-rs` |
+| Wycheproof: Ed25519 + ML-DSA-65 (420 adversarial cases) | ✅ **Passing** | [`shield/testvectors/wycheproof`](shield/testvectors/wycheproof) |
 | Ingest API, agent, witnesses, policy engine, AI analyst, dashboard | 📝 Design only | [`shield/docs`](shield/docs) |
 | Honeytokens / deception grid | 📝 Design only | [`shield/docs/DECEPTION.md`](shield/docs/DECEPTION.md) |
 | MNZ-1996-HASH (original hash) | 🔬 Research design only — no code, multi-year | [`crypto/docs`](crypto/docs) |
@@ -104,7 +105,7 @@ MNZ-1996
     ├── docs/           Shield architecture, threat model, goals...   [design]
     ├── ledger/         Python reference + tamper suite + demo         [built]
     ├── ledger-rs/      Rust core + signing + mnz-verify CLI           [built]
-    └── testvectors/    published Python→Rust parity vectors           [built]
+    └── testvectors/    Python→Rust parity vectors + pinned Wycheproof [built]
 ```
 
 Planned components (`honeytokens`, `intel`, `policy`, `agent`, the crypto
@@ -119,14 +120,15 @@ crates) do not have directories yet — they will appear when built.
 ```bash
 cd shield/ledger
 python3 demo.py          # end-to-end: an attacker edits the log, the verifier catches it
-python3 test_tamper.py   # the full tamper suite (10/10 attacks detected)
+python3 test_tamper.py       # the full tamper suite (12/12 detected)
+python3 test_consistency.py  # consistency proofs, every (m, n) up to 64
 ```
 
 **Rust core**, proven byte-identical to the reference via the published vectors:
 
 ```bash
 cd shield/ledger-rs
-cargo test                                    # parity vectors, proofs, signing, verifier
+cargo test                                    # parity vectors, proofs, signing, verifier, Wycheproof
 cargo run --bin mnz-verify -- sample | \
   cargo run --bin mnz-verify -- verify -      # offline verification => VERIFIED
 ```
@@ -140,11 +142,14 @@ flowchart LR
   CH --> T(("tip → witness"))
 ```
 
-Current result: **10/10 tamper attempts detected** (modify, delete, reorder,
-replay, truncate, history-rewrite, forged proof, substitution, out-of-range
-proof replay). Signed checkpoints use Ed25519 or a **hybrid Ed25519 + ML-DSA**
-signature that is valid only if both verify, and the `mnz-verify` CLI checks a
-signed checkpoint plus an inclusion proof with no server and no network.
+Current result: **12/12 tamper checks pass** — an honest-log baseline plus 11
+attacks, all detected (modify, delete, reorder, replay, truncate,
+history-rewrite, forged inclusion proof, substitution, out-of-range proof
+replay, fork-then-append, forged consistency proof). Signed checkpoints use
+Ed25519 or a **hybrid Ed25519 + ML-DSA** signature that is valid only if both
+verify, and the `mnz-verify` CLI checks a signed checkpoint, an inclusion proof
+and an RFC 6962 consistency proof (append-only since the auditor's last
+snapshot) with no server and no network.
 
 ## Hard rules (see [RULES.md](RULES.md))
 

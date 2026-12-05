@@ -4,7 +4,7 @@ MNZ-1996-SHIELD — Ledger reference implementation (zero third-party deps).
 A tamper-evident security-event log:
   * canonical, length-prefixed encoding (one unambiguous byte form per event)
   * domain-separated SHA3-256 (vetted stdlib crypto — never hand-rolled)
-  * RFC 6962-style Merkle transparency tree (inclusion proofs)
+  * RFC 6962-style Merkle transparency tree (inclusion + consistency proofs)
   * per-host hash chain + contiguous sequence numbers (reorder/replay/gap detect)
 
 Status: EXPERIMENTAL reference. The production core is Rust (see ARCHITECTURE.md);
@@ -135,6 +135,72 @@ def verify_inclusion(leaf: bytes, i: int, n: int, proof: list[bytes], root: byte
         return False
 
 
+# ---------------- consistency proofs (RFC 6962 §2.1.2 / RFC 9162 §2.1.4) ----------------
+# A consistency proof shows the tree of size m is a PREFIX of the tree of size n:
+# nothing in the first m entries was changed, removed or reordered — and the
+# verifier needs only the two roots plus O(log n) hashes, never the log itself.
+
+def _subproof(m: int, leaves: list[bytes], b: bool) -> list[bytes]:
+    n = len(leaves)
+    if m == n:
+        return [] if b else [merkle_root(leaves)]
+    k = _largest_pow2_below(n)
+    if m <= k:
+        return _subproof(m, leaves[:k], b) + [merkle_root(leaves[k:])]
+    return _subproof(m - k, leaves[k:], False) + [merkle_root(leaves[:k])]
+
+
+def consistency_proof(leaves: list[bytes], m: int) -> list[bytes]:
+    """PROOF(m, D[n]) for the tree over `leaves` (size n). Empty when m == 0 or
+    m == n (both roots are then checked directly by the verifier)."""
+    n = len(leaves)
+    if not (0 <= m <= n):
+        raise IndexError("old size out of range")
+    if m == 0 or m == n:
+        return []
+    return _subproof(m, leaves, True)
+
+
+def _roots_from_subproof(m: int, n: int, proof: list[bytes], b: bool,
+                         old_root: bytes) -> tuple[bytes, bytes]:
+    """Mirror of _subproof: consume `proof` from the end and return the
+    (old_root, new_root) it implies. Raises ValueError on a malformed proof."""
+    if m == n:
+        if b:
+            if proof:
+                raise ValueError("proof too long")
+            return old_root, old_root
+        if len(proof) != 1:
+            raise ValueError("proof has wrong length")
+        return proof[0], proof[0]
+    if not proof:
+        raise ValueError("proof too short")
+    k = _largest_pow2_below(n)
+    if m <= k:
+        o, nw = _roots_from_subproof(m, k, proof[:-1], b, old_root)
+        return o, node_hash(nw, proof[-1])
+    o, nw = _roots_from_subproof(m - k, n - k, proof[:-1], False, old_root)
+    return node_hash(proof[-1], o), node_hash(proof[-1], nw)
+
+
+def verify_consistency(m: int, n: int, old_root: bytes, new_root: bytes,
+                       proof: list[bytes]) -> bool:
+    """True iff `proof` shows the size-m tree with `old_root` is a prefix of the
+    size-n tree with `new_root`. Rejects truncation (m > n) outright."""
+    if not (0 <= m <= n):
+        return False
+    if m == 0:
+        # The empty tree is a prefix of every tree; it still has a fixed root.
+        return not proof and old_root == merkle_root([])
+    if m == n:
+        return not proof and old_root == new_root
+    try:
+        o, nw = _roots_from_subproof(m, n, proof, True, old_root)
+    except ValueError:
+        return False
+    return o == old_root and nw == new_root
+
+
 # ---------------- the append-only ledger ----------------
 class Ledger:
     """Append-only. The object itself is honest; the tamper suite attacks the
@@ -173,10 +239,15 @@ class Ledger:
         expected = list(range(start, start + len(s)))
         return s != expected  # gap or reorder
 
+    def consistency_proof(self, old_size: int) -> list[bytes]:
+        """RFC 6962 proof that the first `old_size` entries are unchanged."""
+        return consistency_proof([leaf_hash(e) for e in self._events], old_size)
+
     def consistency_ok(self, old_size: int, old_root: bytes) -> bool:
-        """append-only check: the first `old_size` events must still hash to the
-        old root (MVP form; full RFC 6962 consistency proofs are future work)."""
+        """Append-only check against an auditor's stored (old_size, old_root):
+        the log proves it with an RFC 6962 consistency proof, which the
+        verifier checks using only the two roots (see verify_consistency)."""
         if old_size > self.size():
-            return False  # truncated
-        prefix = [leaf_hash(e) for e in self._events[:old_size]]
-        return merkle_root(prefix) == old_root
+            return False  # truncated: no proof can exist
+        return verify_consistency(old_size, self.size(), old_root, self.root(),
+                                  self.consistency_proof(old_size))

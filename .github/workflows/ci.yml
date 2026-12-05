@@ -24,6 +24,10 @@ jobs:
         working-directory: shield/ledger
         run: python3 test_tamper.py
 
+      - name: Consistency proofs (exhaustive, vs RFC 9162 reference algorithm)
+        working-directory: shield/ledger
+        run: python3 test_consistency.py
+
       - name: Reference implementation import check
         working-directory: shield/ledger
         run: python3 -c "import mnz1996_ledger; print('mnz1996_ledger imports OK')"
@@ -48,6 +52,10 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Pinned Wycheproof vectors are unmodified
+        working-directory: shield/testvectors/wycheproof
+        run: sha256sum -c SHA256SUMS
+
       - name: Formatting (rustfmt)
         working-directory: shield/ledger-rs
         run: cargo fmt --check
@@ -56,9 +64,13 @@ jobs:
         working-directory: shield/ledger-rs
         run: cargo clippy --all-targets --locked -- -D warnings
 
-      - name: Test (parity vectors + tamper checks)
+      - name: Test (parity vectors + tamper checks + consistency proofs)
         working-directory: shield/ledger-rs
-        run: cargo test --locked
+        run: cargo test --locked --lib --bins
+
+      - name: Wycheproof — Ed25519 + ML-DSA-65 (420 adversarial cases)
+        working-directory: shield/ledger-rs
+        run: cargo test --locked --test wycheproof -- --nocapture
 
       - name: Serde-free crypto core builds and tests
         working-directory: shield/ledger-rs

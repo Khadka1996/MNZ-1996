@@ -19,13 +19,14 @@ snapshot (root / chain-tip / size) detecting it.
 | Domain-tagged SHA3-256 (`SHIELD-v1-LEAF/NODE/EVENT`) | cross-purpose hash confusion |
 | RFC 6962-style Merkle tree + inclusion proofs | modify / substitute / forged proof |
 | Per-host hash chain + contiguous sequence numbers | reorder / replay / deleted-event gap |
-| Consistency check vs stored root | truncation / history rewrite |
+| RFC 6962 consistency proofs vs stored (size, root) | truncation / history rewrite / fork |
 
 ## Run
 
 ```bash
 python3 demo.py            # end-to-end story: an attacker edits the log, the verifier catches it
 python3 test_tamper.py     # the full tamper suite — prevented/detected/missed scorecard
+python3 test_consistency.py  # every (m, n) up to 64, cross-checked vs RFC 9162 §2.1.4.2
 ```
 Both exit non-zero on failure, so they fail CI (RULES / TEST-PLAN).
 
@@ -42,7 +43,8 @@ the witnessed root — the math, not trust, exposes the change.
 | File | Purpose |
 |---|---|
 | `mnz1996_ledger.py` | `Event`, canonical encoding, hashing, Merkle log, proofs, `Ledger` |
-| `test_tamper.py` | the tamper suite + scorecard (10 attacks) |
+| `test_tamper.py` | the tamper suite + scorecard (baseline + 11 attacks) |
+| `test_consistency.py` | exhaustive consistency-proof tests + independent RFC 9162 oracle |
 | `demo.py` | end-to-end story: attacker edits the log, verifier names the records |
 | `gen_vectors.py` | writes / `--check`s the published parity vectors |
 
@@ -53,8 +55,6 @@ crypto, never hand-rolled. See [../../DEPENDENCY-POLICY.md](../../DEPENDENCY-POL
 
 ## Known limits (honest)
 
-- Consistency is the MVP "recompute the prefix" form; full RFC 6962 consistency
-  *proofs* are future work.
 - No signing here by design: this reference stays stdlib-only. Checkpoint
   signing (Ed25519 and hybrid Ed25519 + ML-DSA) lives in the Rust core,
   [`../ledger-rs`](../ledger-rs). This reference covers the hash-integrity layer.

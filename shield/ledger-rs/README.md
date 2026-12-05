@@ -8,7 +8,8 @@ digests, so both implementations agree (Goal G10).
 ## Build & test
 
 ```bash
-cargo test            # includes cross-implementation parity vectors
+cargo test                       # unit tests + parity vectors + Wycheproof
+cargo test --test wycheproof -- --nocapture   # just the 420 Wycheproof cases
 cargo build --release
 ```
 
@@ -19,7 +20,9 @@ cargo build --release
 | `Event` + `canonical()` | frozen, length-prefixed encoding (matches the reference) |
 | `Event::leaf_hash`, `node_hash` | domain-tagged SHA3-256 (`SHIELD-v1-LEAF/NODE`) |
 | `merkle_root`, `inclusion_proof`, `verify_inclusion` | RFC 6962-style transparency tree |
-| `Ledger` | append-only log: `root()`, `chain_tip()`, `seqs()`, `checkpoint()` |
+| `consistency_proof`, `verify_consistency` | RFC 6962 §2.1.2 append-only proofs (old tree is a prefix of new) |
+| `Ledger` | append-only log: `root()`, `chain_tip()`, `seqs()`, `checkpoint()`, `consistency_proof()`, `consistency_ok()` |
+| `verify_ed25519_sig`, `verify_mldsa65_sig` | the only two signature checks; every checkpoint uses them; Wycheproof-tested |
 | `Checkpoint`, `CheckpointSigner`, `SignedCheckpoint` | **Ed25519-signed** commitment to `root`/`size`/`chain_tip` |
 | `HybridCheckpointSigner`, `HybridSignedCheckpoint` | **Ed25519 + ML-DSA** (post-quantum) hybrid signature |
 
@@ -46,6 +49,25 @@ stays secure if *either* algorithm is later broken — an attacker must break bo
 ```bash
 cargo test   # sign/verify, tampered-field, wrong-key, drift, and "both-required" hybrid tests
 ```
+
+## Consistency proofs
+
+A consistency proof shows the tree of size *m* is an exact prefix of the tree of
+size *n*: nothing in the first *m* entries was changed, removed or reordered. An
+auditor keeps only `(size, root)` from last time and checks the new signed root
+with O(log n) hashes. Our verifier mirrors the generator; the tests also run
+the iterative algorithm from RFC 9162 §2.1.4.2 as an **independent oracle**
+over every `(m, n)` up to 48, and the proofs match the Python reference
+byte-for-byte (published vectors).
+
+## Wycheproof
+
+`tests/wycheproof.rs` runs the pinned C2SP Wycheproof vectors (Ed25519: 210,
+ML-DSA-65 verify: 210) against `verify_ed25519_sig` / `verify_mldsa65_sig`.
+Policy: `valid` must verify, `invalid` and `acceptable` must be rejected.
+The first run found that `verify_strict` accepts **mixed-order** Ed25519 public
+keys (tcId 160–180), on which different verifiers can disagree; we now also
+require a torsion-free key. Details: [`../testvectors/wycheproof`](../testvectors/wycheproof).
 
 ## Dependency policy
 
@@ -75,13 +97,17 @@ cargo run --bin mnz-verify -- sample --tamper | \
 
 It verifies: the Ed25519 signature, the ML-DSA signature (hybrid requires
 **both**), optional key pinning (the keys must be the *expected* ones, not just
-*some* valid key), and that the event is included under the signed root. The
+*some* valid key), that the event is included under the signed root, and —
+optionally — a consistency proof that the signed tree extends the
+`(old_size, old_root)` the auditor recorded earlier (append-only). The
 bundle format and logic live in `src/bundle.rs` (feature `bundle`, on by
 default); build the crypto core without it via `--no-default-features`.
 
 ## Status
 
 EXPERIMENTAL — not for production use. In place: hash-integrity, Ed25519
-checkpoints, hybrid Ed25519 + ML-DSA checkpoints, and the offline verifier CLI.
+checkpoints, hybrid Ed25519 + ML-DSA checkpoints, RFC 6962 inclusion and
+consistency proofs, Wycheproof-tested signature verification, and the offline
+verifier CLI.
 Keys here live in memory for tests; in production they belong in an HSM/TPM/KMS
 and rotate (KEY-MANAGEMENT.md).
