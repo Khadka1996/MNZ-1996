@@ -1,0 +1,16 @@
+# cargo-mutants configuration (mutation testing: `cargo mutants`).
+#
+# Every mutant excluded below was reviewed and is EQUIVALENT: the mutated code
+# cannot change any observable result, so no test can kill it. All other
+# mutants in src/lib.rs and src/bundle.rs are caught by the test suite.
+#
+# Run on a copy that includes ../testvectors (the Wycheproof test reads it),
+# e.g. copy shield/ somewhere and run `cargo mutants --in-place` in the copy.
+
+exclude_re = [
+  # (hi << 4) | lo == (hi << 4) ^ lo, since lo < 16 never overlaps hi << 4.
+  'replace \| with \^ in from_hex',
+  # Test fixture only: sample event timestamps and the tamper flip (any
+  # changed nibble still corrupts the root).
+  'in sample_bundle',
+]

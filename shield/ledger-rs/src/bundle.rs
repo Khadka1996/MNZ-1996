@@ -233,9 +233,9 @@ fn none_is_false(x: Option<bool>) -> bool {
     matches!(x, Some(false))
 }
 
-/// Verify a bundle offline. Overall pass requires: at least one signature
-/// present and valid, no present check failing, and (if pinning/inclusion are
-/// present) those passing too.
+/// Verify a bundle offline. Overall pass requires: the signatures the signed
+/// `alg` demands are present and valid, and every optional check that is
+/// present (pinning, inclusion, consistency) passes.
 pub fn verify_bundle(b: &Bundle) -> VerifyReport {
     let mut r = VerifyReport::default();
 
@@ -363,15 +363,10 @@ pub fn verify_bundle(b: &Bundle) -> VerifyReport {
     }
 
     // ---- overall ----
-    let any_sig_ok = r.ed25519_ok == Some(true) || r.mldsa_ok == Some(true);
-    // if both halves of a hybrid are present, require BOTH
-    let hybrid_both = ed.is_some() && ml.is_some();
-    let sig_ok = if hybrid_both {
-        r.ed25519_ok == Some(true) && r.mldsa_ok == Some(true)
-    } else {
-        any_sig_ok
-    };
-
+    // Every check that ran must have passed, the signatures present must be
+    // exactly the ones the signed alg requires, and Ed25519 (required by every
+    // supported alg) must have verified. With a hybrid alg, ML-DSA is then
+    // present, so it has run, so it must also have passed.
     let no_failures = ![
         r.ed25519_ok,
         r.mldsa_ok,
@@ -384,7 +379,7 @@ pub fn verify_bundle(b: &Bundle) -> VerifyReport {
     .into_iter()
     .any(none_is_false);
 
-    r.overall_ok = sig_ok && no_failures;
+    r.overall_ok = r.alg_ok == Some(true) && r.ed25519_ok == Some(true) && no_failures;
     r
 }
 
@@ -770,5 +765,95 @@ mod tests {
             i.tree_size = usize::MAX;
         }
         assert!(!verify_bundle(&b).overall_ok);
+    }
+
+    // ---- gaps found by mutation testing (cargo-mutants) ----
+
+    #[test]
+    fn ed25519_alg_with_a_valid_mldsa_half_still_fails() {
+        // Both signatures are genuine, but the signed alg says Ed25519-only:
+        // an extra signature is a policy mismatch, not a bonus.
+        use crate::HybridCheckpointSigner;
+        let led = {
+            let mut l = Ledger::new();
+            l.append(sample_event(0));
+            l
+        };
+        let signed = HybridCheckpointSigner::new(&[1u8; 32])
+            .unwrap()
+            .sign(led.checkpoint(1, 5)); // alg = "ed25519"
+        let b = Bundle {
+            checkpoint: WireCheckpoint::from_checkpoint(&signed.checkpoint),
+            signatures: WireSignatures {
+                ed25519: Some(WireEd25519 {
+                    public_key: to_hex(&signed.ed25519_pub),
+                    signature: to_hex(&signed.ed25519_sig),
+                }),
+                mldsa: Some(WireMlDsa {
+                    public_key: to_hex(&signed.mldsa_pub),
+                    signature: to_hex(&signed.mldsa_sig),
+                }),
+            },
+            inclusion: None,
+            consistency: None,
+            trusted_keys: None,
+        };
+        let r = verify_bundle(&b);
+        assert_eq!((r.ed25519_ok, r.mldsa_ok), (Some(true), Some(true)));
+        assert_eq!(r.alg_ok, Some(false));
+        assert!(r.notes.iter().any(|n| n.contains("do not match alg")));
+        assert!(!r.overall_ok);
+    }
+
+    fn sample_event(i: u64) -> Event {
+        Event {
+            version: 1,
+            tenant_id: "acme".into(),
+            host_id: "auth-01".into(),
+            seq_no: i,
+            agent_time: 1700 + i,
+            ingest_time: 1701 + i,
+            event_type: "auth.login".into(),
+            severity: "info".into(),
+            payload: "ok".into(),
+        }
+    }
+
+    #[test]
+    fn inclusion_with_event_and_leaf_must_agree() {
+        let mut b = sample_bundle(false);
+        let inc = b.inclusion.as_mut().unwrap();
+        let ev: Event = inc.event.as_ref().unwrap().into();
+        // matching leaf: fine
+        inc.leaf = Some(to_hex(&ev.leaf_hash()));
+        let r = verify_bundle(&b);
+        assert_eq!((r.inclusion_ok, r.size_matches), (Some(true), Some(true)));
+        assert!(r.overall_ok);
+        // a leaf that does not match the event: rejected, reason given
+        b.inclusion.as_mut().unwrap().leaf = Some("11".repeat(32));
+        let r = verify_bundle(&b);
+        assert_eq!(r.inclusion_ok, Some(false));
+        assert_eq!(r.size_matches, Some(true), "size itself still matches");
+        assert!(r
+            .notes
+            .iter()
+            .any(|n| n.contains("does not match the event")));
+        assert!(!r.overall_ok);
+    }
+
+    #[test]
+    fn failure_notes_name_the_reason() {
+        let mut b = sample_bundle(false);
+        b.consistency.as_mut().unwrap().old_root = "ab".repeat(32);
+        b.inclusion.as_mut().unwrap().tree_size = 2;
+        let r = verify_bundle(&b);
+        assert!(r
+            .notes
+            .iter()
+            .any(|n| n.contains("consistency proof from size")));
+        assert!(r.notes.iter().any(|n| n.contains("inclusion tree_size 2")));
+        // and a clean bundle carries no failure notes
+        let clean = verify_bundle(&sample_bundle(false));
+        assert!(clean.notes.is_empty(), "{:?}", clean.notes);
     }
 }

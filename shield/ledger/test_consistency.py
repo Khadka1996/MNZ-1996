@@ -27,7 +27,8 @@ def leaves_for(n: int) -> list[bytes]:
 def rfc9162_verify(first: int, second: int, first_hash: bytes, second_hash: bytes,
                    proof: list[bytes]) -> bool:
     """RFC 9162 §2.1.4.2, transcribed step by step (only for 0 < first < second)."""
-    assert 0 < first < second
+    if not 0 < first < second:
+        raise ValueError("oracle defined only for 0 < first < second")
     if not proof:
         return False
     path = list(proof)
@@ -131,6 +132,17 @@ def main() -> int:
         if n > 0 and verify_consistency(n, n - 1, roots[n], roots[n - 1], []):
             fail(f"truncation accepted n={n}")
         checked += 1
+
+    # same size: only the identical root with an empty proof is consistent —
+    # a same-length history rewrite must fail (gap found by mutation testing)
+    for n in range(1, MAX_N + 1):
+        if not verify_consistency(n, n, roots[n], roots[n], []):
+            fail(f"m == n identical roots rejected n={n}")
+        if verify_consistency(n, n, roots[n], flip(roots[n], 3), []):
+            fail(f"m == n with different roots accepted n={n}")
+        if verify_consistency(n, n, roots[n], roots[n], [roots[1]]):
+            fail(f"m == n with non-empty proof accepted n={n}")
+        checked += 3
 
     # empty tree: only the genuine empty root is accepted as size 0
     if not verify_consistency(0, 5, merkle_root([]), roots[5], []):

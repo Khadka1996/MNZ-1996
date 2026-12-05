@@ -8,24 +8,33 @@
 //!
 //! Exit code: 0 = verified, 1 = failed/invalid, 2 = usage error.
 
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::process::exit;
 
 use mnz1996_ledger::bundle::{sample_bundle, verify_bundle, Bundle, VerifyReport};
 
+/// Largest bundle accepted (a real bundle is ~16 KB). Bounds memory use on
+/// hostile input instead of reading an unbounded file or stream.
+const MAX_INPUT: u64 = 16 * 1024 * 1024;
+
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    match args.get(1).map(String::as_str) {
+    // args_os, not args: std::env::args() panics on a non-UTF-8 argument,
+    // which let a crafted file name crash the verifier (found via semgrep).
+    // args[0] (the program path) is never read or trusted; only args[1..]
+    // are used, as plain data.
+    let args: Vec<OsString> = std::env::args_os().collect(); // nosemgrep
+    match args.get(1).and_then(|a| a.to_str()) {
         Some("sample") => {
             let tamper = args.iter().any(|a| a == "--tamper");
             println!("{}", sample_bundle(tamper).to_json());
         }
         Some("verify") => {
-            let src = args.get(2).map(String::as_str).unwrap_or("-");
-            let json = match read_input(src) {
+            let src = args.get(2).cloned().unwrap_or_else(|| OsString::from("-"));
+            let json = match read_input(&src) {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("error reading {src}: {e}");
+                    eprintln!("error reading {}: {e}", src.to_string_lossy());
                     exit(2);
                 }
             };
@@ -52,16 +61,21 @@ fn main() {
     }
 }
 
-fn read_input(src: &str) -> Result<String, String> {
-    if src == "-" {
-        let mut s = String::new();
-        std::io::stdin()
-            .read_to_string(&mut s)
-            .map_err(|e| e.to_string())?;
-        Ok(s)
+fn read_input(src: &OsStr) -> Result<String, String> {
+    let reader: Box<dyn Read> = if src == "-" {
+        Box::new(std::io::stdin())
     } else {
-        std::fs::read_to_string(src).map_err(|e| e.to_string())
+        Box::new(std::fs::File::open(src).map_err(|e| e.to_string())?)
+    };
+    let mut buf = Vec::new();
+    reader
+        .take(MAX_INPUT + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() as u64 > MAX_INPUT {
+        return Err(format!("input exceeds {MAX_INPUT} bytes"));
     }
+    String::from_utf8(buf).map_err(|_| "input is not valid UTF-8".to_string())
 }
 
 fn mark(x: Option<bool>) -> &'static str {

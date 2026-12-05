@@ -1,0 +1,160 @@
+# MNZ-1996 — Security Test Report
+
+**Scope:** MNZ-1996-SHIELD tamper-evident ledger: Python reference
+(`shield/ledger`), Rust core and `mnz-verify` offline verifier
+(`shield/ledger-rs`), as tagged **v0.1.1**.
+**Not in scope:** components that are still design documents (ingest API,
+agent, witnesses, policy engine, deception grid, MNZ-1996-HASH). They cannot be
+tested until they exist.
+
+> **Status: experimental, not production-ready.** Every result below is
+> reproducible, but nothing here has had an independent audit yet. See
+> [Production readiness](#production-readiness).
+
+## 1. Summary
+
+| Area | Result |
+|---|---|
+| Tamper attacks on the stored log | **12/12 detected** (baseline + 11 attacks) |
+| Consistency proofs vs RFC 9162 reference algorithm | **3,550,837 checks, 0 failures** (every (m, n) up to 64) |
+| Large-tree proofs (up to 100,000 entries) | **1,400 checks, 0 failures** |
+| Wycheproof adversarial signature vectors | **Ed25519 210/210, ML-DSA-65 210/210** |
+| Fuzzing the offline verifier | **10,000+ mutated bundles: 0 crashes, 0 hangs, 0 forgeries accepted** (after fixes) |
+| Mutation testing (`cargo-mutants`) | **203 mutants: 186 caught, 0 missed** (17 do not compile) |
+| Python ↔ Rust parity | byte-identical on all published vectors |
+| Minimum Rust version | verified on exactly 1.88 |
+| Dependency vulnerabilities (RustSec + OSV) | **0** across 46 crates |
+| Supply-chain policy (`cargo-deny`) | advisories, bans, licenses, sources: **all ok** |
+| Secrets in git history (`gitleaks`) | **0** |
+| Static analysis (`semgrep`, 248 rules; `bandit`; `clippy -D warnings`) | **0 findings** |
+
+All of this runs in CI on every push except the long runs (mutation testing,
+100k-entry trees), which are run by hand. The commands are in
+[§6](#6-reproduce-it-yourself).
+
+## 2. What happens when someone tries to compromise it
+
+Each row is an attack we actually ran, with the outcome we observed.
+
+### Attacker who can edit the stored log (disk / database access)
+
+| Attack | Outcome | Caught by |
+|---|---|---|
+| Modify an event's content | **Detected** | root changes; inclusion proof fails |
+| Delete an event | **Detected** | root, size, sequence-number gap |
+| Reorder events | **Detected** | root, hash-chain tip, sequence numbers |
+| Replay / duplicate an event | **Detected** | root, duplicate sequence number |
+| Truncate the newest records | **Detected** | consistency check rejects `old_size > new_size` |
+| Rewrite a past event (e.g. downgrade an alert) | **Detected** | consistency proof fails against the auditor's root |
+| Rewrite history, then keep appending (fork) | **Detected** | consistency proof fails although the log grew |
+| Rewrite history keeping the same length | **Detected** | same-size check requires the identical root |
+| Substitute an event with the same sequence number | **Detected** | root and hash-chain tip |
+
+### Attacker who forges proofs or signatures
+
+| Attack | Outcome | Caught by |
+|---|---|---|
+| Forge an inclusion proof (flip any bit of any node) | **Rejected** | exhaustive tests, trees of 1–40 |
+| Reuse a valid proof for another index, incl. out of range | **Rejected** | bounds check (fixed in audit) |
+| Forge, shorten, lengthen or transfer a consistency proof | **Rejected** | exhaustive tests + independent RFC 9162 oracle |
+| Tamper with a signed checkpoint's root/size/tip/counter | **Rejected** | Ed25519 and ML-DSA both fail |
+| Sign with a different key | **Rejected** | key pinning |
+| Strip the ML-DSA half of a hybrid signature (downgrade) | **Rejected** | signed `alg` decides required signatures (fixed) |
+| Add an unexpected signature to an Ed25519-only checkpoint | **Rejected** | alg policy |
+| Wycheproof: malleable, non-canonical, truncated, small-order-key signatures | **Rejected** | `verify_strict` + torsion-free key check |
+| Ed25519 mixed-order public keys (verifiers can disagree) | **Rejected** | torsion-free key check (fixed) |
+| ML-DSA: bad hints, norm violations, wrong lengths, oversized context | **Rejected** | `fips204` + length checks |
+
+### Attacker who sends hostile input to the verifier
+
+| Attack | Outcome |
+|---|---|
+| Tree size 2^64 − 1 in a bundle | **Rejected instantly** (was an infinite loop; fixed) |
+| Misspelled or unknown JSON field (e.g. `trusted_key`) | **Rejected** (was silently ignored, disabling pinning; fixed) |
+| Non-UTF-8 file name / arguments | **Clean error, exit 2** (was a panic; fixed) |
+| 17 MB input | **Rejected** (16 MiB cap; was unbounded; fixed) |
+| Non-hex / non-ASCII / odd-length hex | **Rejected without panic** (fixed in audit) |
+| Deep JSON nesting, binary garbage, empty input, wrong types | **Clean rejection** |
+
+## 3. Bugs found and fixed
+
+Every fix ships with a regression test, so it cannot silently come back.
+
+| # | Severity | Issue | Found by |
+|---|---|---|---|
+| 1 | High | Inclusion proof verified for out-of-range indices; empty tree underflowed | manual audit |
+| 2 | High | **Verifier hang (DoS)** on tree sizes near 2^64 (`k << 1` wrapped to 0) | fuzzer |
+| 3 | High | **Hybrid → Ed25519 downgrade**: ML-DSA half could be stripped | fuzz-result review |
+| 4 | Medium | Ed25519 accepted mixed-order public keys (cross-verifier disagreement) | Wycheproof |
+| 5 | Medium | Unknown JSON fields silently ignored (a typo disabled key pinning) | fuzzer |
+| 6 | Medium | Verifier panicked on non-ASCII hex; accepted `+f` | manual audit |
+| 7 | Medium | Verifier panicked on non-UTF-8 arguments; input size unbounded | semgrep-led review |
+| 8 | Medium | Dependency advisory RUSTSEC-2026-0620 (curve25519-dalek 4) | cargo-audit |
+| 9 | Low | Declared minimum Rust 1.74; dependencies need 1.88 | MSRV check |
+| 10 | Low | Vector self-checks used `assert` (removed by `python -O`) | bandit |
+| 11 | Test gap | No test for same-size history rewrite, per-field checkpoint drift, alg/leaf edge cases | cargo-mutants |
+
+## 4. OWASP-style API checklist (shieldfy/API-Security-Checklist)
+
+MNZ-1996 **has no network API yet**, so most of this checklist cannot apply
+today. It is adopted as the acceptance checklist for the ingest API
+(ARCHITECTURE.md) before that API ships.
+
+| Checklist section | Applies today? | Status |
+|---|---|---|
+| Authentication, Access (TLS, HSTS, throttling), OAuth | No (no API) | Planned: mTLS ingest, per-key rate limits |
+| Input validation | **Yes** (verifier input) | Strict JSON (unknown fields rejected), strict hex, size cap, overflow-safe sizes, fuzzed |
+| Processing (no entity expansion, DEBUG off) | **Yes** | JSON only, no XML/YAML; release builds; no debug output paths |
+| Output (generic errors, no secrets, proper status) | **Yes** (CLI) | Exit codes 0/1/2; no secret material ever printed |
+| CI & CD (tests, static analysis, dependency checks) | **Yes** | Unit/integration/fuzz/Wycheproof tests, clippy, semgrep, bandit, cargo-audit, cargo-deny, gitleaks |
+| CI & CD: code review, no self-approval | Not yet | Single maintainer; needs branch protection + second reviewer |
+| Monitoring, IDS, alerting | No (no service) | Planned with the agent/witness layer |
+| Secrets management (rotation, HSM) | Partly | No secrets in repo (gitleaks); HSM/rotation designed in KEY-MANAGEMENT.md, not built |
+| Zero trust (mTLS, request signing) | Partly | Checkpoints are signed (hybrid PQ); mTLS planned |
+
+## 5. What is NOT covered (honest limits)
+
+- **No independent audit or third-party reproduction yet.**
+- **Constant-time / side-channel testing (dudect) not run.** We rely on the
+  vetted libraries' own guarantees.
+- **Coverage-guided fuzzing** (cargo-fuzz/libFuzzer) not set up; our fuzzer is
+  black-box and mutation-based.
+- **Unbuilt components** (agent, witnesses, API) have no tests because they
+  have no code. A compromised host *before* events reach the log, colluding
+  insiders, and kernel-level attackers are outside what the ledger alone can
+  stop (THREAT-MODEL.md, "Residual loopholes").
+- Known, reviewed: duplicate crate versions (two RustCrypto generations, from
+  `fips204` 0.4). Not vulnerabilities; tracked in `deny.toml`.
+
+## Production readiness
+
+**No — not yet.** The ledger core is well tested, but production use needs at
+least:
+
+1. An independent security audit of the ledger and verifier.
+2. Constant-time testing (dudect) and coverage-guided fuzzing.
+3. The witness layer, so checkpoints live outside the operator's control.
+4. Key management in an HSM/KMS with rotation (designed, not built).
+5. Code review by a second maintainer, branch protection, signed releases.
+6. Real-world use by early adopters, with issues fixed in public.
+
+Until then: **do not use MNZ-1996 to protect real systems or funds.**
+
+## 6. Reproduce it yourself
+
+```bash
+# Python reference (stdlib only)
+cd shield/ledger
+python3 test_tamper.py && python3 test_consistency.py && python3 demo.py
+python3 gen_vectors.py --check
+
+# Rust core + verifier
+cd ../ledger-rs
+cargo test --locked                       # unit, CLI, Wycheproof, parity
+cargo test --no-default-features --locked
+cargo build --release --locked
+python3 fuzz/fuzz_verify.py target/release/mnz-verify 2000 1
+cargo audit && cargo deny --locked check
+# mutation testing: copy shield/ elsewhere, then in the copy's ledger-rs:
+#   cargo mutants --in-place --file src/lib.rs --file src/bundle.rs
+```

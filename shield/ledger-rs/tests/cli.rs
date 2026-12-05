@@ -1,0 +1,65 @@
+//! End-to-end tests of the real `mnz-verify` binary on hostile input.
+//! Exit codes: 0 = verified, 1 = not verified, 2 = usage/input error.
+//! 101 (a Rust panic) must never happen.
+#![cfg(feature = "bundle")]
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+const BIN: &str = env!("CARGO_BIN_EXE_mnz-verify");
+
+fn run(args: &[std::ffi::OsString], stdin: &[u8]) -> i32 {
+    let mut child = Command::new(BIN)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn mnz-verify");
+    // the verifier may stop reading early (input cap) — ignore broken pipes
+    let _ = child.stdin.take().unwrap().write_all(stdin);
+    child.wait().unwrap().code().expect("exited by signal")
+}
+
+fn os(s: &str) -> std::ffi::OsString {
+    s.into()
+}
+
+fn sample(tamper: bool) -> Vec<u8> {
+    let mut c = Command::new(BIN);
+    c.arg("sample");
+    if tamper {
+        c.arg("--tamper");
+    }
+    c.output().unwrap().stdout
+}
+
+#[test]
+fn genuine_verifies_and_tampered_fails() {
+    assert_eq!(run(&[os("verify"), os("-")], &sample(false)), 0);
+    assert_eq!(run(&[os("verify"), os("-")], &sample(true)), 1);
+}
+
+#[test]
+fn hostile_inputs_exit_cleanly_never_panic() {
+    let cases: Vec<(&str, Vec<u8>, i32)> = vec![
+        ("empty", vec![], 1),
+        ("not json", b"hello".to_vec(), 1),
+        ("non-UTF-8 bytes", vec![0xff, 0xfe, b'{', b'}'], 2),
+        ("deep nesting", vec![b'['; 100_000], 1),
+        ("oversized (17 MB)", vec![b' '; 17 * 1024 * 1024], 2),
+    ];
+    for (name, input, want) in cases {
+        assert_eq!(run(&[os("verify"), os("-")], &input), want, "{name}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_arguments_do_not_panic() {
+    use std::os::unix::ffi::OsStringExt;
+    let bad = std::ffi::OsString::from_vec(b"bad\xff.json".to_vec());
+    assert_eq!(run(&[os("verify"), bad.clone()], b""), 2);
+    assert_eq!(run(&[bad], b""), 2);
+    assert_eq!(run(&[], b""), 2);
+}

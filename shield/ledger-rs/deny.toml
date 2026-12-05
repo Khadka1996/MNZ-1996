@@ -1,0 +1,44 @@
+# cargo-deny supply-chain policy (DEPENDENCY-POLICY.md, Tier C).
+# Run: cargo deny check   (also enforced in CI)
+
+[graph]
+all-features = true
+
+[advisories]
+# Any RustSec advisory (vulnerability, unmaintained, unsound, yanked) fails.
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+# Permissive, OSI-approved licenses only, compatible with our Apache-2.0 OR MIT.
+allow = [
+  "Apache-2.0",
+  "MIT",
+  "BSD-3-Clause",
+  "Unicode-3.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+# Duplicate versions are reported (they grow the audit surface), not fatal.
+# Known and reviewed: digest/sha2/block-buffer/crypto-common/cpufeatures 0.10
+# vs 0.11 come from fips204 0.4 (pinned: it is the version Wycheproof-verified
+# 420/420) using the older RustCrypto stack while ed25519-dalek 3 uses the
+# newer one; syn 2 vs 3 is serde_derive (build-time only). Upgrading our own
+# sha3 would ADD a copy, since fips204 shares sha3 0.10 with us.
+multiple-versions = "warn"
+wildcards = "deny"
+# Dependency policy: never pull in a second implementation of core crypto.
+deny = [
+  { crate = "openssl", reason = "Tier A crypto comes from the pinned pure-Rust crates" },
+  { crate = "ring", reason = "Tier A crypto comes from the pinned pure-Rust crates" },
+]
+
+[sources]
+# Only the official registry; no git or alternative registries.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

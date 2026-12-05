@@ -765,6 +765,61 @@ mod tests {
         assert!(sc.verify());
     }
 
+    // ---- gaps found by mutation testing (cargo-mutants) ----
+
+    /// Each committed field must be checked on its own: a checkpoint that is
+    /// wrong in only size, only root, or only chain_tip must not match.
+    #[test]
+    fn matches_ledger_checks_every_field_independently() {
+        let led = filled_ledger();
+        let sc = seeded_signer().sign(led.checkpoint(1, 1_700_000));
+        let hy = HybridCheckpointSigner::new(&[7u8; 32])
+            .unwrap()
+            .sign(led.checkpoint_hybrid(1, 1_700_000));
+        assert!(sc.matches_ledger(&led) && hy.matches_ledger(&led));
+        for field in 0..3 {
+            let (mut a, mut b) = (sc.clone(), hy.clone());
+            for c in [&mut a.checkpoint, &mut b.checkpoint] {
+                match field {
+                    0 => c.size += 1,
+                    1 => c.root[0] ^= 1,
+                    _ => c.chain_tip[0] ^= 1,
+                }
+            }
+            assert!(!a.matches_ledger(&led), "ed25519 field {field}");
+            assert!(!b.matches_ledger(&led), "hybrid field {field}");
+        }
+        // drift by appending is caught for the hybrid type too
+        let mut grown = filled_ledger();
+        grown.append(ev(99, "data.export", "critical", "late"));
+        assert!(!hy.matches_ledger(&grown));
+    }
+
+    #[test]
+    fn seqs_reports_sequence_numbers_in_order() {
+        let mut led = Ledger::new();
+        for i in [3u64, 4, 9] {
+            led.append(ev(i, "auth.login", "info", "ok"));
+        }
+        assert_eq!(led.seqs(), vec![3, 4, 9]);
+        assert!(Ledger::new().seqs().is_empty());
+    }
+
+    #[test]
+    fn mldsa_public_key_is_the_verifying_key() {
+        let signer = HybridCheckpointSigner::new(&[7u8; 32]).unwrap();
+        let pk = signer.mldsa_public_key();
+        assert_eq!(pk.len(), ml_dsa_65::PK_LEN);
+        let sc = signer.sign(filled_ledger().checkpoint_hybrid(1, 2));
+        assert_eq!(sc.mldsa_pub, pk);
+        assert!(verify_mldsa65_sig(
+            &pk,
+            &sc.checkpoint.signing_bytes(),
+            &sc.mldsa_sig,
+            b""
+        ));
+    }
+
     // ---- hybrid Ed25519 + ML-DSA checkpoint signing ----
     #[test]
     fn hybrid_sign_and_verify() {
@@ -1029,6 +1084,26 @@ mod tests {
             if n > 0 {
                 assert!(!verify_consistency(n, n - 1, &roots[n], &roots[n - 1], &[]));
             }
+        }
+        // same size: only the identical root, with an empty proof, is consistent
+        // (a same-length history rewrite must fail). Gap found by cargo-mutants.
+        for n in 1..=MAX {
+            assert!(verify_consistency(n, n, &roots[n], &roots[n], &[]));
+            assert!(!verify_consistency(
+                n,
+                n,
+                &roots[n],
+                &flip(&roots[n], 3),
+                &[]
+            ));
+            assert!(!verify_consistency(n, n, &roots[n], &roots[n], &[roots[1]]));
+            assert!(!verify_consistency(
+                n,
+                n,
+                &roots[n],
+                &roots[n - 1],
+                &[roots[n]]
+            ));
         }
         assert!(verify_consistency(0, 5, &merkle_root(&[]), &roots[5], &[]));
         assert!(!verify_consistency(0, 5, &roots[1], &roots[5], &[]));

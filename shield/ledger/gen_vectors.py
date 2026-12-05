@@ -6,6 +6,9 @@ every value exactly (Goal G10, RULES §11: publish all test vectors).
 
   python3 gen_vectors.py          # (re)write ../testvectors/ledger-v1.json
   python3 gen_vectors.py --check  # fail if the committed file is out of date
+
+Self-checks use explicit `if`/raise, not `assert`, so they still run under
+`python -O` (which strips asserts) and a bad vector can never be published.
 """
 
 from __future__ import annotations
@@ -67,14 +70,16 @@ def build() -> dict:
         proofs = []
         for i in range(n):
             p = inclusion_proof(leaves, i)
-            assert verify_inclusion(leaves[i], i, n, p, merkle_root(leaves))
+            if not verify_inclusion(leaves[i], i, n, p, merkle_root(leaves)):
+                raise SystemExit(f"self-check failed: inclusion n={n} i={i}")
             proofs.append([h.hex() for h in p])
         root = merkle_root(leaves)
         consistency = []
         for m in range(n + 1):
             cp = consistency_proof(leaves, m)
             old_root = merkle_root(leaves[:m])
-            assert verify_consistency(m, n, old_root, root, cp)
+            if not verify_consistency(m, n, old_root, root, cp):
+                raise SystemExit(f"self-check failed: consistency m={m} n={n}")
             consistency.append({
                 "old_size": m,
                 "old_root": old_root.hex(),

@@ -17,7 +17,8 @@ import copy, json, random, subprocess, sys
 
 BIN, N, SEED = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 rnd = random.Random(SEED)
-orig_text = subprocess.run([BIN, "sample"], capture_output=True, text=True, check=True).stdout
+# argv list, no shell: no injection is possible; BIN is the developer's own build.
+orig_text = subprocess.run([BIN, "sample"], capture_output=True, text=True, check=True).stdout  # nosemgrep
 ORIG = json.loads(orig_text)
 
 def run(data: bytes):
