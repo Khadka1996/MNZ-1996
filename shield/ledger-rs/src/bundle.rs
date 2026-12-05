@@ -21,13 +21,23 @@ fn to_hex(b: &[u8]) -> String {
     s
 }
 
+/// Strict hex decoder for untrusted input: ASCII hex digits only (no sign,
+/// whitespace or multi-byte chars), even length. Never panics.
 fn from_hex(s: &str) -> Result<Vec<u8>, String> {
-    if s.len() % 2 != 0 {
+    let b = s.as_bytes();
+    if b.len() % 2 != 0 {
         return Err("hex string has odd length".into());
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| e.to_string()))
+    fn nib(c: u8) -> Result<u8, String> {
+        match c {
+            b'0'..=b'9' => Ok(c - b'0'),
+            b'a'..=b'f' => Ok(c - b'a' + 10),
+            b'A'..=b'F' => Ok(c - b'A' + 10),
+            _ => Err("invalid hex character".into()),
+        }
+    }
+    b.chunks_exact(2)
+        .map(|p| Ok((nib(p[0])? << 4) | nib(p[1])?))
         .collect()
 }
 
@@ -214,9 +224,9 @@ pub fn verify_bundle(b: &Bundle) -> VerifyReport {
     let ml = b.signatures.mldsa.as_ref();
 
     // ---- signatures ----
-    if ed.is_some() && ml.is_some() {
+    if let (Some(ed_w), Some(ml_w)) = (ed, ml) {
         // hybrid
-        match build_hybrid(&cp, ed.unwrap(), ml.unwrap()) {
+        match build_hybrid(&cp, ed_w, ml_w) {
             Ok(h) => {
                 r.ed25519_ok = Some(h.verify_ed25519());
                 r.mldsa_ok = Some(h.verify_mldsa());
@@ -234,8 +244,10 @@ pub fn verify_bundle(b: &Bundle) -> VerifyReport {
             Ok(s) => {
                 r.ed25519_ok = Some(s.verify());
                 if cp.alg != ALG_ED25519 {
-                    r.notes
-                        .push(format!("warning: alg is '{}', expected '{}'", cp.alg, ALG_ED25519));
+                    r.notes.push(format!(
+                        "warning: alg is '{}', expected '{}'",
+                        cp.alg, ALG_ED25519
+                    ));
                 }
             }
             Err(e) => r.notes.push(format!("ed25519 parse error: {e}")),
@@ -255,14 +267,16 @@ pub fn verify_bundle(b: &Bundle) -> VerifyReport {
             let got = ed.map(|e| e.public_key.to_lowercase());
             if got.as_deref() != Some(exp.to_lowercase().as_str()) {
                 ok = false;
-                r.notes.push("ed25519 public key does not match pinned key".into());
+                r.notes
+                    .push("ed25519 public key does not match pinned key".into());
             }
         }
         if let Some(exp) = &tk.mldsa {
             let got = ml.map(|m| m.public_key.to_lowercase());
             if got.as_deref() != Some(exp.to_lowercase().as_str()) {
                 ok = false;
-                r.notes.push("ML-DSA public key does not match pinned key".into());
+                r.notes
+                    .push("ML-DSA public key does not match pinned key".into());
             }
         }
         r.key_pin_ok = Some(ok);
@@ -378,9 +392,21 @@ pub fn sample_bundle(tamper: bool) -> Bundle {
 
     let mut led = Ledger::new();
     let script = [
-        ("auth.login", "info", "user=alice result=success src=10.0.0.5"),
-        ("auth.login", "warn", "user=admin result=FAILED src=203.0.113.9"),
-        ("data.export", "critical", "user=admin rows=48210 dst=203.0.113.9"),
+        (
+            "auth.login",
+            "info",
+            "user=alice result=success src=10.0.0.5",
+        ),
+        (
+            "auth.login",
+            "warn",
+            "user=admin result=FAILED src=203.0.113.9",
+        ),
+        (
+            "data.export",
+            "critical",
+            "user=admin rows=48210 dst=203.0.113.9",
+        ),
     ];
     for (i, (t, s, p)) in script.iter().enumerate() {
         led.append(Event {
@@ -482,6 +508,35 @@ mod tests {
         });
         let r = verify_bundle(&b);
         assert_eq!(r.key_pin_ok, Some(false));
-        assert!(!r.overall_ok, "signature valid but wrong pinned key must fail");
+        assert!(
+            !r.overall_ok,
+            "signature valid but wrong pinned key must fail"
+        );
+    }
+
+    // ---- regression tests from the pre-publication audit ----
+    #[test]
+    fn hex_rejects_non_ascii_without_panic() {
+        // 4 bytes, but slicing at byte 2 would split the 2-byte 'é'
+        assert!(from_hex("aéa").is_err());
+    }
+
+    #[test]
+    fn hex_rejects_non_canonical_forms() {
+        assert!(from_hex("+f").is_err());
+        assert!(from_hex("-1").is_err());
+        assert!(from_hex(" f").is_err());
+        assert_eq!(from_hex("0aFf").unwrap(), vec![0x0a, 0xff]);
+    }
+
+    #[test]
+    fn bundle_with_zero_tree_size_fails_cleanly() {
+        let mut b = sample_bundle(false);
+        if let Some(inc) = b.inclusion.as_mut() {
+            inc.tree_size = 0;
+        }
+        let r = verify_bundle(&b);
+        assert_eq!(r.inclusion_ok, Some(false));
+        assert!(!r.overall_ok);
     }
 }

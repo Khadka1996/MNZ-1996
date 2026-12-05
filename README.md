@@ -7,7 +7,7 @@
   <img src="https://img.shields.io/badge/status-experimental-f0b429" alt="status: experimental">
   <img src="https://img.shields.io/badge/license-Apache--2.0%20%2F%20MIT-3a5a9a" alt="license">
   <img src="https://img.shields.io/badge/crypto-no%20roll--your--own-2e7d32" alt="no roll-your-own crypto">
-  <img src="https://img.shields.io/badge/tamper%20suite-9%2F9%20detected-2e7d32" alt="tamper suite 9/9">
+  <img src="https://img.shields.io/badge/tamper%20suite-10%2F10%20detected-2e7d32" alt="tamper suite 10/10">
   <img src="https://img.shields.io/badge/claims-provable%2C%20not%20%22unbreakable%22-20345e" alt="provable claims">
 </p>
 
@@ -29,12 +29,34 @@ claims are what make developers depend on a repo.
 
 ---
 
+## Status — what exists today
+
+Honest inventory. **Built** means implemented, tested, and run in CI on every
+push. Everything else is a design document only.
+
+| Component | Status | Where |
+|---|---|---|
+| Tamper-evident ledger — Python reference | ✅ **Built** | [`shield/ledger`](shield/ledger) |
+| Tamper-evident ledger — Rust core | ✅ **Built** | [`shield/ledger-rs`](shield/ledger-rs) |
+| Python ↔ Rust parity (published test vectors) | ✅ **Built** | [`shield/testvectors`](shield/testvectors) |
+| Tamper suite (10/10) + end-to-end demo | ✅ **Built** | `shield/ledger` |
+| Checkpoint signing — Ed25519 | ✅ **Built** | `shield/ledger-rs` |
+| Checkpoint signing — hybrid Ed25519 + ML-DSA (FIPS 204) | ✅ **Built** | `shield/ledger-rs` |
+| Offline verifier CLI (`mnz-verify`) | ✅ **Built** | `shield/ledger-rs` |
+| Full RFC 6962 consistency *proofs* | 🟡 Partial (prefix-recompute check only) | — |
+| Ingest API, agent, witnesses, policy engine, AI analyst, dashboard | 📝 Design only | [`shield/docs`](shield/docs) |
+| Honeytokens / deception grid | 📝 Design only | [`shield/docs/DECEPTION.md`](shield/docs/DECEPTION.md) |
+| MNZ-1996-HASH (original hash) | 🔬 Research design only — no code, multi-year | [`crypto/docs`](crypto/docs) |
+| MNZ-1996-Sig / Words / Honey / PoW | 📝 Design only | [`crypto/docs/COMPONENTS.md`](crypto/docs/COMPONENTS.md) |
+
+Nothing here is independently audited. **Do not use it to protect real systems or funds.**
+
 ## Two pillars
 
 | Pillar | What it is | Maturity |
 |---|---|---|
-| **MNZ-1996-CRYPTO** | Original hash research (`MNZ-1996-HASH`) + post-quantum signature tooling (`MNZ-1996-Sig`) | Research |
-| **MNZ-1996-SHIELD** | Layered defensive platform: tamper-evident ledger, deception grid, policy-governed response | MVP in design |
+| **MNZ-1996-CRYPTO** | Original hash research (`MNZ-1996-HASH`) + post-quantum signature tooling (`MNZ-1996-Sig`) | Research / design |
+| **MNZ-1996-SHIELD** | Layered defensive platform: tamper-evident ledger, deception grid, policy-governed response | Ledger + signing + verifier built; rest in design |
 
 The two pillars are **independent**. Shield must stay secure even if an
 experimental crypto component turns out to be flawed. They integrate only
@@ -44,7 +66,11 @@ independent review.
 
 ---
 
-## Architecture at a glance
+## Target architecture
+
+> This is the **target** design. Today only the **Ledger** and the **Offline
+> verifier** exist (see Status above); the rest is specified in
+> [`shield/docs`](shield/docs) but not built.
 
 ```mermaid
 flowchart TB
@@ -69,44 +95,40 @@ flowchart TB
 
 > **AI proposes. Policy authorizes. The executor enforces. Humans govern.**
 
-## Components
+## Repository layout (what is actually here)
 
 ```
 MNZ-1996
-├── crypto/
-│   ├── mnz-1996-hash     original sponge hash (256 / 512 / 1024 / XOF)   [research]
-│   ├── mnz-1996-sig      post-quantum signatures via NIST standards       [engineering]
-│   ├── mnz-1996-words    human-readable encoding of hashes                [tool]
-│   └── mnz-1996-honey    honey encryption for wallet backups              [research]
+├── crypto/docs/        hash research design + component briefs      [design only]
 └── shield/
-    ├── ledger           tamper-evident security-event log  ← FIRST MVP
-    ├── honeytokens      decoy credentials & deception grid
-    ├── intel            detection / correlation / AI-assisted analysis
-    ├── policy           deterministic action authorization
-    └── agent            Rust telemetry collector (constrained)
+    ├── docs/           Shield architecture, threat model, goals...   [design]
+    ├── ledger/         Python reference + tamper suite + demo         [built]
+    ├── ledger-rs/      Rust core + signing + mnz-verify CLI           [built]
+    └── testvectors/    published Python→Rust parity vectors           [built]
 ```
 
-> `mnz-1996-pow` (memory-hard proof-of-work) is **deferred** until the core
-> research matures, and is kept entirely separate.
+Planned components (`honeytokens`, `intel`, `policy`, `agent`, the crypto
+crates) do not have directories yet — they will appear when built.
 
 ---
 
-## Try it — the tamper-evident ledger (first MVP)
+## Try it — the tamper-evident ledger
 
-A zero-dependency Python **reference implementation** (stdlib SHA-3 only) with a
-runnable tamper suite. The production core will be Rust; this is the readable
-spec companion and cross-implementation checker (Goal G10).
+**Python reference** (zero dependencies, stdlib SHA-3 only):
 
 ```bash
 cd shield/ledger
 python3 demo.py          # end-to-end: an attacker edits the log, the verifier catches it
-python3 test_tamper.py   # the full tamper suite (9/9 attacks detected)
+python3 test_tamper.py   # the full tamper suite (10/10 attacks detected)
 ```
 
-The **production core** is in Rust and proven byte-identical to this reference:
+**Rust core**, proven byte-identical to the reference via the published vectors:
 
 ```bash
-cd shield/ledger-rs && cargo test   # includes cross-implementation parity vectors
+cd shield/ledger-rs
+cargo test                                    # parity vectors, proofs, signing, verifier
+cargo run --bin mnz-verify -- sample | \
+  cargo run --bin mnz-verify -- verify -      # offline verification => VERIFIED
 ```
 
 ```mermaid
@@ -118,8 +140,11 @@ flowchart LR
   CH --> T(("tip → witness"))
 ```
 
-Current result: **9/9 tamper attempts detected** (modify, delete, reorder,
-replay, truncate, history-rewrite, forged proof, substitution).
+Current result: **10/10 tamper attempts detected** (modify, delete, reorder,
+replay, truncate, history-rewrite, forged proof, substitution, out-of-range
+proof replay). Signed checkpoints use Ed25519 or a **hybrid Ed25519 + ML-DSA**
+signature that is valid only if both verify, and the `mnz-verify` CLI checks a
+signed checkpoint plus an inclusion proof with no server and no network.
 
 ## Hard rules (see [RULES.md](RULES.md))
 
@@ -150,6 +175,8 @@ replay, truncate, history-rewrite, forged proof, substitution).
 | [shield/docs/DECEPTION.md](shield/docs/DECEPTION.md) | The legal "expose the attacker" design |
 | [shield/docs/KEY-MANAGEMENT.md](shield/docs/KEY-MANAGEMENT.md) | Key inventory, rotation, compromise runbook |
 | [shield/docs/TEST-PLAN.md](shield/docs/TEST-PLAN.md) | Test layers, tamper suite, scorecard |
+| [shield/ledger/README.md](shield/ledger/README.md) | Python reference ledger |
+| [shield/ledger-rs/README.md](shield/ledger-rs/README.md) | Rust core, signing, `mnz-verify` |
 
 ---
 

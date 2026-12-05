@@ -32,6 +32,10 @@ jobs:
         working-directory: shield/ledger
         run: python3 demo.py
 
+      - name: Published test vectors are up to date
+        working-directory: shield/ledger
+        run: python3 gen_vectors.py --check
+
   ledger-rs:
     name: Rust ledger core (incl. parity with Python)
     runs-on: ubuntu-latest
@@ -41,10 +45,24 @@ jobs:
 
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Formatting (rustfmt)
+        working-directory: shield/ledger-rs
+        run: cargo fmt --check
+
+      - name: Lints (clippy, warnings are errors)
+        working-directory: shield/ledger-rs
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Test (parity vectors + tamper checks)
         working-directory: shield/ledger-rs
         run: cargo test --locked
+
+      - name: Serde-free crypto core builds and tests
+        working-directory: shield/ledger-rs
+        run: cargo test --no-default-features --locked
 
       - name: Release build
         working-directory: shield/ledger-rs
@@ -62,3 +80,19 @@ jobs:
           else
             echo "OK: tampered bundle correctly rejected"
           fi
+
+  supply-chain:
+    name: Dependency audit (RustSec advisories)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Audit Cargo.lock against the RustSec database
+        working-directory: shield/ledger-rs
+        run: cargo audit

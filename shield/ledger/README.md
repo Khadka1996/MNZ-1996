@@ -1,9 +1,11 @@
 # MNZ-1996-SHIELD — Ledger (reference implementation)
 
 A tamper-evident security-event log. This is the **readable reference** in
-zero-dependency Python; the production core will be Rust (see
-[../docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md)). Both must produce identical
-hashes — this reference is the cross-implementation checker (Goal G10).
+zero-dependency Python; the production core is Rust, in
+[`../ledger-rs`](../ledger-rs). Both produce identical bytes and hashes: this
+reference generates the published vectors in
+[`../testvectors`](../testvectors), and the Rust test suite reproduces every
+value (Goal G10).
 
 ## What it guarantees
 
@@ -40,7 +42,9 @@ the witnessed root — the math, not trust, exposes the change.
 | File | Purpose |
 |---|---|
 | `mnz1996_ledger.py` | `Event`, canonical encoding, hashing, Merkle log, proofs, `Ledger` |
-| `test_tamper.py` | the tamper suite + scorecard |
+| `test_tamper.py` | the tamper suite + scorecard (10 attacks) |
+| `demo.py` | end-to-end story: attacker edits the log, verifier names the records |
+| `gen_vectors.py` | writes / `--check`s the published parity vectors |
 
 ## Dependency policy
 
@@ -51,6 +55,7 @@ crypto, never hand-rolled. See [../../DEPENDENCY-POLICY.md](../../DEPENDENCY-POL
 
 - Consistency is the MVP "recompute the prefix" form; full RFC 6962 consistency
   *proofs* are future work.
-- No signatures yet — checkpoints will be hybrid Ed25519 + ML-DSA
-  (KEY-MANAGEMENT.md). This reference proves the hash-integrity layer only.
+- No signing here by design: this reference stays stdlib-only. Checkpoint
+  signing (Ed25519 and hybrid Ed25519 + ML-DSA) lives in the Rust core,
+  [`../ledger-rs`](../ledger-rs). This reference covers the hash-integrity layer.
 - Reference implementation: clarity over speed.

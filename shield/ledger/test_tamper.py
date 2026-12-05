@@ -117,6 +117,16 @@ def main() -> int:
     detected = (t.root() != GOOD_ROOT) or (t.chain_tip() != GOOD_TIP)
     record("substitute event (same seq_no)", detected)
 
+    # ---- 9. OUT-OF-RANGE index: valid proof replayed for a fake position ----
+    t = build()
+    leaves3 = [leaf_hash(e) for e in t._events]
+    # index 7 (path right-right-right) and out-of-range 15 walk the same path,
+    # so without a bounds check the proof for 7 also "verifies" for 15.
+    p7 = inclusion_proof(leaves3, 7)
+    real_ok = verify_inclusion(leaves3[7], 7, len(leaves3), p7, GOOD_ROOT)
+    detected = real_ok and not verify_inclusion(leaves3[7], 15, len(leaves3), p7, GOOD_ROOT)
+    record("proof replayed for out-of-range index", detected)
+
     # ---------------- scorecard ----------------
     print("\nMNZ-1996-SHIELD Ledger — tamper scorecard")
     print("=" * 48)

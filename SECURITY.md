@@ -6,7 +6,9 @@
 ## Reporting a vulnerability
 
 - Report privately; do **not** open a public issue for a security flaw.
-- Contact: _TBD — add a security contact / encrypted channel before any release._
+- Use GitHub's **private vulnerability reporting**: open the repository's
+  **Security** tab → **Report a vulnerability**. The report is visible only to
+  the maintainers until a fix and advisory are published.
 - Include: affected component, version/commit, reproduction steps, and impact.
 - We aim to acknowledge within a few days and to coordinate a disclosure
   timeline with you.

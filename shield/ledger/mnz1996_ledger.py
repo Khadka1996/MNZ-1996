@@ -110,6 +110,10 @@ def inclusion_proof(leaves: list[bytes], i: int) -> list[bytes]:
 def root_from_proof(leaf: bytes, i: int, n: int, proof: list[bytes]) -> bytes:
     """recompute the root from a single leaf + its audit path (mirror of
     inclusion_proof). Returns the root a verifier would accept."""
+    # Reject out-of-range indices (incl. the empty tree): otherwise a proof valid
+    # for one index could "verify" for an index outside the tree.
+    if not (0 <= i < n):
+        raise IndexError("leaf index out of range")
     if n == 1:
         if proof:
             raise ValueError("proof too long")
