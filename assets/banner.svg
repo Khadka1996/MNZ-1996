@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-label="EVEREST — provable security infrastructure">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1020"/>
+      <stop offset="0.55" stop-color="#101a3a"/>
+      <stop offset="1" stop-color="#0a2540"/>
+    </linearGradient>
+    <linearGradient id="ice" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#e8f4ff"/>
+      <stop offset="1" stop-color="#8fb7e0"/>
+    </linearGradient>
+    <linearGradient id="peak" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5b8bd4"/>
+      <stop offset="1" stop-color="#20345e"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="300" fill="url(#bg)"/>
+
+  <!-- subtle grid -->
+  <g stroke="#1b2a52" stroke-width="1" opacity="0.5">
+    <line x1="0" y1="75" x2="1200" y2="75"/>
+    <line x1="0" y1="150" x2="1200" y2="150"/>
+    <line x1="0" y1="225" x2="1200" y2="225"/>
+  </g>
+
+  <!-- mountain range -->
+  <polygon points="760,300 880,120 940,180 1010,70 1200,300" fill="url(#peak)" opacity="0.9"/>
+  <polygon points="620,300 760,150 860,230 940,160 1040,300" fill="url(#peak)"/>
+  <!-- snow caps -->
+  <polygon points="1010,70 980,110 1000,112 990,128 1030,128 1010,70" fill="url(#ice)"/>
+  <polygon points="760,150 735,190 752,190 744,205 790,205 760,150" fill="url(#ice)"/>
+
+  <!-- wordmark -->
+  <text x="80" y="150" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="92" font-weight="700" fill="#f4f8ff" letter-spacing="4">EVEREST</text>
+  <text x="84" y="196" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="26" font-weight="400" fill="#9db7e8">Provable security infrastructure</text>
+
+  <!-- status pill -->
+  <rect x="84" y="218" width="300" height="34" rx="17" fill="#13203f" stroke="#3a5a9a"/>
+  <circle cx="106" cy="235" r="6" fill="#f0b429"/>
+  <text x="120" y="241" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="16" fill="#cfe0ff">EXPERIMENTAL — not for production</text>
+</svg>
