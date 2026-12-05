@@ -1,11 +1,11 @@
-# EVEREST-CRYPTO — Component Briefs
+# MNZ-1996-CRYPTO — Component Briefs
 
 Short briefs for the crypto-pillar components other than the core hash (which
 has its own SECURITY-TARGETS.md and PERMUTATION-DESIGN.md).
 
 ---
 
-## EVEREST-Sig — post-quantum signatures  [priority 2, engineering]
+## MNZ-1996-Sig — post-quantum signatures  [priority 2, engineering]
 
 **The real quantum threat to blockchains is signatures (ECDSA), not hashes.**
 This is engineering on established standards, not new cryptography, so it can
@@ -23,7 +23,7 @@ years under review.
 
 ---
 
-## EVEREST-Words — human-readable hash encoding  [priority 3, tool]
+## MNZ-1996-Words — human-readable hash encoding  [priority 3, tool]
 
 Turns a hash into words (like `apple-bat-river-stone`) so people compare and
 transcribe fingerprints reliably. **Display/encoding only — adds no
@@ -38,7 +38,7 @@ not the words — Kerckhoffs's principle).
 
 ---
 
-## EVEREST-Honey — honey encryption for backups  [priority 4, research]
+## MNZ-1996-Honey — honey encryption for backups  [priority 4, research]
 
 Protects wallet seeds / secrets so a **wrong** password yields a *plausible
 fake* (e.g. a valid-looking seed phrase) instead of an error, so brute-forcing
@@ -54,7 +54,7 @@ hallucinate" idea.
 
 ---
 
-## EVEREST-PoW — memory-hard proof-of-work  [priority 5, DEFERRED]
+## MNZ-1996-PoW — memory-hard proof-of-work  [priority 5, DEFERRED]
 
 Kept **completely separate** from the hash. Hashing and memory-hard computation
 have different security objectives, and ASIC resistance is *not* guaranteed just

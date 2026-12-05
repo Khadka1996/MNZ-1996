@@ -1,4 +1,4 @@
-# EVEREST-SHIELD — Test Plan
+# MNZ-1996-SHIELD — Test Plan
 
 Principle: **build it, then attack everything.** Every goal (GOALS.md) ships
 with a test. All attack testing runs **only in our own isolated lab** (local

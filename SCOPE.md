@@ -1,4 +1,4 @@
-# EVEREST — Scope
+# MNZ-1996 — Scope
 
 ## Mission
 
@@ -8,7 +8,7 @@ independent so a flaw in one cannot compromise the other.
 
 ## In scope
 
-- An original, well-documented **hash construction** (`EVEREST-HASH`),
+- An original, well-documented **hash construction** (`MNZ-1996-HASH`),
   published *with* the cryptanalysis attempted against it.
 - **Blockchain-ready post-quantum signature tooling** built on NIST
   standards (ML-DSA / FIPS 204, SLH-DSA / FIPS 205).
@@ -16,8 +16,8 @@ independent so a flaw in one cannot compromise the other.
 - A **deception grid** that exposes and slows attackers legally.
 - A **policy-governed response** system where AI proposes and deterministic
   rules authorize.
-- Human-readable hash encoding (`EVEREST-Words`).
-- Honey-encryption research for wallet backups (`EVEREST-Honey`).
+- Human-readable hash encoding (`MNZ-1996-Words`).
+- Honey-encryption research for wallet backups (`MNZ-1996-Honey`).
 
 ## Out of scope
 
@@ -36,18 +36,18 @@ independent so a flaw in one cannot compromise the other.
 |---|---|---|
 | `shield/ledger` | 1 | Build first — evidence/accountability base for everything else |
 | `shield/honeytokens` | 2 | Deception grid |
-| `everest-hash` | 1 (crypto track) | Design & validate in parallel; experimental for years |
-| `everest-sig` | 2 (crypto track) | Integrate NIST standards; ships real value early |
-| `everest-words` | 3 | Encoding tool |
-| `everest-honey` | 4 | Separate encryption research |
-| `everest-pow` | 5 | Deferred |
+| `mnz-1996-hash` | 1 (crypto track) | Design & validate in parallel; experimental for years |
+| `mnz-1996-sig` | 2 (crypto track) | Integrate NIST standards; ships real value early |
+| `mnz-1996-words` | 3 | Encoding tool |
+| `mnz-1996-honey` | 4 | Separate encryption research |
+| `mnz-1996-pow` | 5 | Deferred |
 
 ## Target users (Shield)
 
 1. Small and medium companies — easy deployment, short feedback cycles.
 2. Security operations centres — once the base is proven.
 3. Government / critical infrastructure — **long-term only**, and
-   monitoring is passive; EVEREST never actuates OT/ICS processes.
+   monitoring is passive; MNZ-1996 never actuates OT/ICS processes.
 
 ## Honest limits we state publicly
 

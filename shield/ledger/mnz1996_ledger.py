@@ -1,5 +1,5 @@
 """
-EVEREST-SHIELD — Ledger reference implementation (zero third-party deps).
+MNZ-1996-SHIELD — Ledger reference implementation (zero third-party deps).
 
 A tamper-evident security-event log:
   * canonical, length-prefixed encoding (one unambiguous byte form per event)
@@ -11,7 +11,7 @@ Status: EXPERIMENTAL reference. The production core is Rust (see ARCHITECTURE.md
 this file is the readable spec companion and cross-implementation checker (Goal G10).
 
 Dependency policy: uses ONLY Python's standard-library SHA-3 (OpenSSL-backed).
-See everest/DEPENDENCY-POLICY.md — Tier A: use vetted crypto, do not reimplement.
+See mnz-1996/DEPENDENCY-POLICY.md — Tier A: use vetted crypto, do not reimplement.
 """
 
 from __future__ import annotations

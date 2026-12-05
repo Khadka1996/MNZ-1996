@@ -1,4 +1,4 @@
-# EVEREST-SHIELD — Deception: the legal "expose the attacker"
+# MNZ-1996-SHIELD — Deception: the legal "expose the attacker"
 
 This is the lawful, effective version of the instinct to "hit the attacker
 back." We never touch a machine we don't own. Instead we lay wires on **our

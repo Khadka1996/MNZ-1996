@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-label="EVEREST — provable security infrastructure">
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-label="MNZ-1996 — provable security infrastructure">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#0b1020"/>
@@ -32,7 +32,7 @@
   <polygon points="760,150 735,190 752,190 744,205 790,205 760,150" fill="url(#ice)"/>
 
   <!-- wordmark -->
-  <text x="80" y="150" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="92" font-weight="700" fill="#f4f8ff" letter-spacing="4">EVEREST</text>
+  <text x="80" y="150" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="92" font-weight="700" fill="#f4f8ff" letter-spacing="4">MNZ-1996</text>
   <text x="84" y="196" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="26" font-weight="400" fill="#9db7e8">Provable security infrastructure</text>
 
   <!-- status pill -->

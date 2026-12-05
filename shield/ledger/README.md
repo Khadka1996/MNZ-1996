@@ -1,4 +1,4 @@
-# EVEREST-SHIELD — Ledger (reference implementation)
+# MNZ-1996-SHIELD — Ledger (reference implementation)
 
 A tamper-evident security-event log. This is the **readable reference** in
 zero-dependency Python; the production core will be Rust (see
@@ -31,7 +31,7 @@ Exit code is non-zero if any tamper goes undetected, so it fails CI
 
 | File | Purpose |
 |---|---|
-| `everest_ledger.py` | `Event`, canonical encoding, hashing, Merkle log, proofs, `Ledger` |
+| `mnz1996_ledger.py` | `Event`, canonical encoding, hashing, Merkle log, proofs, `Ledger` |
 | `test_tamper.py` | the tamper suite + scorecard |
 
 ## Dependency policy

@@ -1,6 +1,6 @@
 # Security Policy
 
-> EVEREST is **experimental research — not for production use.** Do not protect
+> MNZ-1996 is **experimental research — not for production use.** Do not protect
 > real funds or production systems with it before independent review.
 
 ## Reporting a vulnerability
@@ -13,14 +13,14 @@
 
 ## Scope
 
-In scope: the EVEREST hash, signature tooling, Shield ledger/agent/policy/
+In scope: the MNZ-1996 hash, signature tooling, Shield ledger/agent/policy/
 deception, and the offline verifier.
 Out of scope: third-party dependencies (report upstream), and anything in
 SCOPE.md's "out of scope" list.
 
 ## Cryptanalysis bounty (planned)
 
-We invite researchers to attack EVEREST-HASH and EVEREST-P, including
+We invite researchers to attack MNZ-1996-HASH and MNZ-1996-P, including
 reduced-round versions, and will reward demonstrated breaks. **We publish
 unsuccessful experiments and discovered weaknesses, not only successes**
 (RULES §1). AI-assisted findings are welcome but every result must be

@@ -1,4 +1,4 @@
-# EVEREST-SHIELD — Threat Model
+# MNZ-1996-SHIELD — Threat Model
 
 ## Core assumption
 
@@ -46,7 +46,7 @@ work against all.
 | 12 | Insider | multi-person approval, witnesses, nothing deletable | insider behavior | HR process |
 | 13 | Mobile / IoT | — | later | MDM, IoT security |
 | 14 | Containers | hardened images, no privileged containers, no docker socket | later | K8s security |
-| 15 | Web3 | anchor contract minimal + audited | — | EVEREST crypto |
+| 15 | Web3 | anchor contract minimal + audited | — | MNZ-1996 crypto |
 | 16 | Physical | TPM/HSM keys | — | physical security |
 | 17 | OT / critical infra | — | **long-term, passive only** | OT specialists |
 | 18 | APT campaigns | — | detection mapped to MITRE ATT&CK | — |

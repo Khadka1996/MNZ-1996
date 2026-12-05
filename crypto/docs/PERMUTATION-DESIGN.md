@@ -1,4 +1,4 @@
-# EVEREST-P — Permutation Design Document
+# MNZ-1996-P — Permutation Design Document
 
 > A complete design document **precedes** writing rounds of code. Every value
 > below is a **draft/provisional** starting point, confirmed or changed by the
@@ -22,14 +22,14 @@ row3  [ w24  w25  w26  w27  w28  w29  w30  w31 ]
 
 ```
 message → pad(+domain tag) → 128-byte blocks
-  ABSORB: XOR block into rate; run EVEREST-P        (repeat per block)
-  SQUEEZE: read 128 bytes; run EVEREST-P if more needed
+  ABSORB: XOR block into rate; run MNZ-1996-P        (repeat per block)
+  SQUEEZE: read 128 bytes; run MNZ-1996-P if more needed
 → output (1024 bits, or any length for XOF)
 ```
 Capacity (1024 bits) is never touched directly by input or output; it is the
 source of security and removes length-extension.
 
-## 3. One round of EVEREST-P (ARX candidate)
+## 3. One round of MNZ-1996-P (ARX candidate)
 
 Four steps, in exact order:
 1. **Column mix** — apply G to each of the 8 columns (independent → SIMD-parallel).
@@ -96,7 +96,7 @@ All three go through the *same* lab tests:
 - **Short-input fast path:** inputs ≤ 127 bytes fit one block → one
   permutation call → low latency for addresses, keys, tx IDs (where blockchain
   hashing actually lives).
-- **Variants:** EVEREST-256 (default), -512 (recommended high-security),
+- **Variants:** MNZ-1996-256 (default), -512 (recommended high-security),
   -1024 (research), -XOF. Each uses a distinct IV/tag so outputs are unrelated.
 - **Tree mode** (optional, large data only): 8 KB chunks hashed in parallel,
   then combined. Does not help short inputs.
@@ -104,7 +104,7 @@ All three go through the *same* lab tests:
 ## 7. Keyed / KDF — use established constructions first
 
 For the initial research implementation, use **KMAC** (keyed) and **HKDF**
-(key derivation) over the hash. Investigate a native keyed EVEREST construction
+(key derivation) over the hash. Investigate a native keyed MNZ-1996 construction
 *separately*, and never claim it secure before analysis.
 
 ## 8. Methodology — the Adversarial Lab

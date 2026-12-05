@@ -26,4 +26,4 @@ jobs:
 
       - name: Reference implementation import check
         working-directory: shield/ledger
-        run: python3 -c "import everest_ledger; print('everest_ledger imports OK')"
+        run: python3 -c "import mnz1996_ledger; print('mnz1996_ledger imports OK')"

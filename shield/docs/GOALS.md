@@ -1,4 +1,4 @@
-# EVEREST-SHIELD — Goals
+# MNZ-1996-SHIELD — Goals
 
 Every goal is **measurable** and ships with the test that proves it.
 "Fastest / most advanced" is deliberately reframed as *provable* claims,
@@ -15,7 +15,7 @@ checkable claims are what make developers depend on a repo.
 | G6 | **Shield survives attacks on itself** (the "multiple shields") | Every row of the category-19 table (THREAT-MODEL §19) has a passing test. |
 | G7 | **Crypto correctness & side-channel safety** | Wycheproof vectors pass; constant-time verified by dudect. |
 | G8 | **Supply-chain integrity** | Signed, reproducible builds; SLSA provenance verified in CI. |
-| G9 | **EVEREST-HASH analyzed, never over-claimed** | Published cryptanalysis + reduced-round results; labelled experimental until external review. |
+| G9 | **MNZ-1996-HASH analyzed, never over-claimed** | Published cryptanalysis + reduced-round results; labelled experimental until external review. |
 | G10 | **Anyone can independently verify everything** | Standalone offline verifier CLI; third parties reproduce our results. |
 
 ## What "multiple shields" means

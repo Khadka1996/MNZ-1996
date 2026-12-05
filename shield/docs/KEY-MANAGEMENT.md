@@ -1,4 +1,4 @@
-# EVEREST-SHIELD — Key Management & Rotation
+# MNZ-1996-SHIELD — Key Management & Rotation
 
 ## Key inventory
 
@@ -19,7 +19,7 @@
 1. **Hierarchy:** offline root signs operational keys; operational keys sign
    data. Stealing an operational key never yields the root.
 2. **Key-ID + algorithm-ID in every signature** → rotate keys and switch
-   algorithms (to ML-DSA, or EVEREST later) without breaking old records.
+   algorithms (to ML-DSA, or MNZ-1996 later) without breaking old records.
 3. **Overlap window:** publish the new key before retiring the old, so
    verifiers never fail mid-rotation.
 4. **Old public keys kept forever** in a key-transparency log → 2027 records

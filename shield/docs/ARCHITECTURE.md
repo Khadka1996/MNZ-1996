@@ -1,4 +1,4 @@
-# EVEREST-SHIELD — Architecture
+# MNZ-1996-SHIELD — Architecture
 
 ## Governing rule
 
@@ -114,7 +114,7 @@ Unverifiable claims → flagged "UNSUPPORTED" (red)
 | Cache | Redis | |
 | Agent | Rust | collects approved telemetry; **no unrestricted shell/network** |
 | Dashboard | Next.js + React | display only, no authority |
-| Signatures | Ed25519 + ML-DSA (hybrid); SHA-3 hashing | EVEREST-HASH only as experimental backend post-review |
+| Signatures | Ed25519 + ML-DSA (hybrid); SHA-3 hashing | MNZ-1996-HASH only as experimental backend post-review |
 | Monitoring | OpenTelemetry | |
 | Deploy | Docker + Ubuntu | |
 | Keys | dev: software; prod: TPM / HSM / KMS | |

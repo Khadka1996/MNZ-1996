@@ -1,4 +1,4 @@
-# EVEREST — Non-negotiable Rules
+# MNZ-1996 — Non-negotiable Rules
 
 These rules protect the project's credibility and legality. A change to any
 of them requires written, multi-person agreement.
@@ -15,7 +15,7 @@ of them requires written, multi-person agreement.
 
 ## 2. No offensive capability (hard legal line)
 
-**EVEREST never ships code that attacks, damages, or gains access to a
+**MNZ-1996 never ships code that attacks, damages, or gains access to a
 machine it does not own — including an attacker's machine.**
 
 Why this is absolute:
@@ -37,7 +37,7 @@ challenges, evidence capture.
 ## 3. Cryptographic safety
 
 5. Never protect real financial assets or production systems with an
-   experimental EVEREST algorithm before independent review.
+   experimental MNZ-1996 algorithm before independent review.
 6. Experimental code sits behind an `experimental` feature flag and prints a
    warning at use.
 7. Constant-time by requirement, checked by tools (dudect / ctgrind), never assumed.
@@ -59,5 +59,5 @@ challenges, evidence capture.
 16. **Minimize and control dependencies; never reimplement cryptography.**
     Cryptographic primitives come from vetted, audited, constant-time libraries
     validated against Wycheproof — *not* hand-written. The sole new primitive is
-    EVEREST-HASH/EVEREST-P, treated as reviewed research. See
+    MNZ-1996-HASH/MNZ-1996-P, treated as reviewed research. See
     [DEPENDENCY-POLICY.md](DEPENDENCY-POLICY.md).

@@ -1,4 +1,4 @@
-# EVEREST-SHIELD — Attack Catalog (reference)
+# MNZ-1996-SHIELD — Attack Catalog (reference)
 
 The full attack taxonomy we work against, preserved in full. THREAT-MODEL.md
 maps these to **Resist / Detect / Out-of-scope**; this file is the complete
@@ -96,7 +96,7 @@ reuse · key reuse · side-channel · timing · power analysis · EM analysis ·
 injection · cache attack · Rowhammer · meet-in-the-middle · differential ·
 linear · algebraic · related-key · chosen-prefix collision · quantum search ·
 Shor's algorithm
-> Most relevant to EVEREST-HASH: collision, preimage, second-preimage,
+> Most relevant to MNZ-1996-HASH: collision, preimage, second-preimage,
 > differential, linear, rotational, algebraic, related-key, side-channel.
 
 ## 11. AI / ML
@@ -161,7 +161,7 @@ manipulation · industrial ransomware · safety-system manipulation · OT DoS ·
 remote-maintenance compromise · industrial firmware compromise · BMS compromise
 · power-grid control attacks · water-treatment compromise · industrial data
 manipulation · physical-process disruption
-> EVEREST is **passive monitoring only** here, long-term — never actuates OT.
+> MNZ-1996 is **passive monitoring only** here, long-term — never actuates OT.
 
 ## 18. APT & campaigns
 APT · targeted intrusion · multi-stage intrusion · LotL campaign · watering-hole

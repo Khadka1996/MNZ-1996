@@ -1,4 +1,4 @@
-# EVEREST — Dependency Policy
+# MNZ-1996 — Dependency Policy
 
 ## The principle
 
@@ -22,8 +22,8 @@ secure RNG.
 - Rationale: these are where a subtle bug (timing leak, nonce reuse, carry
   error) silently destroys all security, and where public scrutiny matters most.
 
-### Tier B — The ONE exception: EVEREST's own research crypto
-`EVEREST-HASH` / `EVEREST-P` (and later `EVEREST-Honey`).
+### Tier B — The ONE exception: MNZ-1996's own research crypto
+`MNZ-1996-HASH` / `MNZ-1996-P` (and later `MNZ-1996-Honey`).
 - This is the legitimate place we write new cryptography.
 - Treated as **research**: published spec + test vectors, attacked for years,
   labelled experimental, **never used in Shield or production before
@@ -47,11 +47,11 @@ Web framework, DB driver, queue, serialization, etc.
 > Before adding a dependency: is it Tier A (use the vetted standard — do not
 > reimplement), Tier B (our reviewed research primitive only), or Tier C
 > (minimize, pin, audit)? If a proposed in-house component is cryptographic and
-> not EVEREST-HASH/P, the answer is **no**.
+> not MNZ-1996-HASH/P, the answer is **no**.
 
 ## Consequence for the stack
 
 ARCHITECTURE.md's stack (Node/Express, PostgreSQL, Redis/NATS, Rust crypto core)
 stands, read through this policy: dependencies are **few, pinned, audited, and
 reproducible**, crypto comes from **vetted Tier-A libraries**, and the only new
-primitive is the clearly-labelled experimental EVEREST hash.
+primitive is the clearly-labelled experimental MNZ-1996 hash.

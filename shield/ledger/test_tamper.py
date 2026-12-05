@@ -1,5 +1,5 @@
 """
-EVEREST-SHIELD — Ledger tamper suite (Goal G1 / G6).
+MNZ-1996-SHIELD — Ledger tamper suite (Goal G1 / G6).
 
 Builds a log, has an auditor record the root/tip/size externally, then performs
 every category-19 "attacks on logging" edit against the data at rest and asserts
@@ -12,7 +12,7 @@ Run:  python3 test_tamper.py
 from __future__ import annotations
 import copy
 import sys
-from everest_ledger import (
+from mnz1996_ledger import (
     Event, Ledger, leaf_hash, inclusion_proof, verify_inclusion,
 )
 
@@ -118,7 +118,7 @@ def main() -> int:
     record("substitute event (same seq_no)", detected)
 
     # ---------------- scorecard ----------------
-    print("\nEVEREST-SHIELD Ledger — tamper scorecard")
+    print("\nMNZ-1996-SHIELD Ledger — tamper scorecard")
     print("=" * 48)
     width = max(len(n) for n, _ in results)
     missed = 0
