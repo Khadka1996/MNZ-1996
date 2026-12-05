@@ -108,7 +108,7 @@ Unverifiable claims → flagged "UNSUPPORTED" (red)
 | Component | Technology | Note |
 |---|---|---|
 | Crypto core | **Rust** lib (hash, Merkle, signing) | one trusted impl; used by agent, verifier, Node (napi-rs) |
-| Backend API | Node.js + Express | |
+| Backend API | Node.js (active LTS) + **Fastify** | faster than Express; schema-based request validation also hardens inputs (security win) |
 | Database | PostgreSQL, **append-only role** (no UPDATE/DELETE on event tables) | |
 | Streaming | NATS or Redis Streams | Kafka only when scale needs it |
 | Cache | Redis | |

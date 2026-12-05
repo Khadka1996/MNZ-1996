@@ -49,6 +49,33 @@ Web framework, DB driver, queue, serialization, etc.
 > (minimize, pin, audit)? If a proposed in-house component is cryptographic and
 > not MNZ-1996-HASH/P, the answer is **no**.
 
+## Versions: modern and stable, not bleeding-edge
+
+"Fastest / most advanced" means the **right architecture and tool**, not the
+newest possible version. For security infrastructure, bleeding-edge is a
+liability:
+
+- A brand-new major release has fewer eyes, more undiscovered bugs, and
+  less-mature security patches — the same supply-chain risk as an unvetted
+  dependency (RULES §16).
+- Performance comes from design (Rust core, async I/O, Merkle proofs, SIMD),
+  not from running an alpha/beta/nightly.
+
+Rules:
+- Use **current, actively-maintained, stable / LTS** versions. No
+  alpha/beta/nightly in anything that touches security.
+- **Pin** exact versions (lockfiles, hashes); upgrade deliberately, not
+  automatically.
+- Prefer a mature library with a long track record over a newer "faster" one,
+  unless the speed is measured *and* the maturity is acceptable.
+- Rust: current stable toolchain. Node: active LTS. Solidity: a current stable
+  pinned compiler, never `^`-floating.
+
+Chosen stack reflects this: **Rust** (stable) for core/agent/verifier,
+**Node LTS + Fastify** for the API (faster than Express, schema validation
+hardens inputs), **TypeScript + Next.js** for the dashboard, **Solidity/Yul**
+for on-chain, **Python/SageMath** for the cryptanalysis lab.
+
 ## Consequence for the stack
 
 ARCHITECTURE.md's stack (Node/Express, PostgreSQL, Redis/NATS, Rust crypto core)
