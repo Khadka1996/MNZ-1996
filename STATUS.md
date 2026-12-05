@@ -23,12 +23,12 @@ whole crypto pillar) does not exist as code yet.
 | Canonical, length-prefixed, domain-tagged encoding (ARCHITECTURE) | ✅ | custom u64-length-prefixed form, not CBOR/JCS; frozen by vectors |
 | Merkle tree, inclusion proofs (ARCHITECTURE) | ✅ | exhaustive + fuzz + mutation tested |
 | Consistency proofs, RFC 6962 (ARCHITECTURE) | ✅ | cross-checked vs RFC 9162 algorithm |
-| Per-host hash chain + sequence numbers | 🟡 | gap/duplicate check exists in Python only, not in the Rust core |
+| Per-host hash chain + sequence numbers | ✅ | gap / duplicate / backwards check per (tenant, host) in Rust and Python; parity vectors |
 | Python ↔ Rust byte parity (G10) | ✅ | published vectors |
 | Signed checkpoints, Ed25519 / hybrid Ed25519+ML-DSA | ✅ | Wycheproof 420/420 |
-| Key-ID inside every signature (KEY-MANAGEMENT rule 2) | ❌ | checkpoints carry `alg` and public key, no key-ID |
-| Stable ML-DSA key across restarts | ❌ | ML-DSA key is random per signer; `fips204` supports seeded keygen, not wired up |
-| Monotonic checkpoint counter enforced | ❌ | field exists; nothing rejects a rollback |
+| Key-ID inside every signature (KEY-MANAGEMENT rule 2) | ✅ | SHA3 key fingerprint bound into signed bytes; verifier checks it names the embedded keys |
+| Stable ML-DSA key across restarts | ✅ | keys derived from stored 32-byte seeds; Wycheproof seeded-keygen vectors pass |
+| Monotonic checkpoint counter enforced | ✅ | `check_progression`: rejects rollback, equivocation, shrink, time reversal, key change |
 | **Persistent storage** (PostgreSQL append-only role) | ❌ | ledger is in-memory only |
 | Offline verifier CLI `mnz-verify` | ✅ | strict, fuzzed, hostile-input tested |
 | Agent event signatures, forward-secure epoch keys | ❌ | events are unsigned today |
@@ -68,7 +68,7 @@ whole crypto pillar) does not exist as code yet.
 
 | Test layer | Status |
 |---|---|
-| Wycheproof / known-answer | ✅ Ed25519 + ML-DSA-65 |
+| Wycheproof / known-answer | ✅ Ed25519 + ML-DSA-65 (verify + seeded keygen) |
 | Ledger tamper suite | 🟡 12/12 for data-at-rest attacks; the rows needing an agent, clock, witnesses or updates (timestamp skew, clock desync, agent termination/impersonation, fake heartbeat, flooding, policy rollback, split-view, witness compromise, malicious update) need those components first |
 | Fuzzing | 🟡 black-box verifier fuzzer in CI; coverage-guided `cargo-fuzz` not set up |
 | Mutation testing | ✅ 186/186 viable mutants caught |

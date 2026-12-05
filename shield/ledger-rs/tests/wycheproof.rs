@@ -14,7 +14,7 @@
 //!     identity key — a "universal forgery" key); a checkpoint key must never
 //!     be one of these.
 
-use mnz1996_ledger::{verify_ed25519_sig, verify_mldsa65_sig};
+use mnz1996_ledger::{verify_ed25519_sig, verify_mldsa65_sig, HybridCheckpointSigner};
 use serde_json::Value;
 
 fn hex(s: &str) -> Vec<u8> {
@@ -133,4 +133,51 @@ fn wycheproof_mldsa65_verify() {
         false,
     );
     assert!(t.valid > 50 && t.invalid > 100);
+}
+
+/// Seeded ML-DSA key generation must match FIPS 204 exactly: every 32-byte
+/// seed in Wycheproof's sign_seed file must yield the published public key
+/// (through the same `from_seeds` path the ledger uses), and every valid
+/// reference signature must verify under the derived key.
+#[test]
+fn wycheproof_mldsa65_seeded_keygen() {
+    let doc = load(
+        "ml-dsa-65 seed",
+        include_str!("../../testvectors/wycheproof/mldsa_65_sign_seed_test.json"),
+    );
+    let (mut keys, mut sigs) = (0usize, 0usize);
+    for g in doc["testGroups"].as_array().unwrap() {
+        let seed = hex(g["privateSeed"].as_str().unwrap());
+        let Ok(seed) = <[u8; 32]>::try_from(seed.as_slice()) else {
+            continue; // 31/33/0-byte seeds: rejected by the type, not callable
+        };
+        let pk = HybridCheckpointSigner::from_seeds(&[1u8; 32], &seed).mldsa_public_key();
+        assert_eq!(
+            pk,
+            hex(g["publicKey"].as_str().unwrap()),
+            "seed -> public key"
+        );
+        keys += 1;
+        for c in g["tests"].as_array().unwrap() {
+            // cases giving only `mu` test FIPS 204's external-mu interface,
+            // which this crate never uses; cases with a message are checked
+            let (Some(msg), "valid") = (c["msg"].as_str(), c["result"].as_str().unwrap()) else {
+                continue;
+            };
+            let ctx = c.get("ctx").and_then(Value::as_str).map(hex);
+            assert!(
+                verify_mldsa65_sig(
+                    &pk,
+                    &hex(msg),
+                    &hex(c["sig"].as_str().unwrap()),
+                    ctx.as_deref().unwrap_or(b""),
+                ),
+                "tcId {}",
+                c["tcId"]
+            );
+            sigs += 1;
+        }
+    }
+    eprintln!("ml-dsa-65 seeded keygen: {keys} keys matched, {sigs} reference signatures verified");
+    assert!(keys >= 39 && sigs > 60);
 }

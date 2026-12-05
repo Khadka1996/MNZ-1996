@@ -1,5 +1,244 @@
 {
  "format": "mnz1996-ledger-vectors",
+ "sequence_cases": [
+  {
+   "name": "clean, interleaved hosts",
+   "events": [
+    {
+     "tenant_id": "t",
+     "host_id": "a",
+     "seq_no": 0
+    },
+    {
+     "tenant_id": "t",
+     "host_id": "b",
+     "seq_no": 0
+    },
+    {
+     "tenant_id": "t",
+     "host_id": "a",
+     "seq_no": 1
+    },
+    {
+     "tenant_id": "t",
+     "host_id": "b",
+     "seq_no": 1
+    }
+   ],
+   "anomalies": []
+  },
+  {
+   "name": "gap (deleted events)",
+   "events": [
+    {
+     "tenant_id": "t",
+     "host_id": "a",
+     "seq_no": 0
+    },
+    {
+     "tenant_id": "t",
+     "host_id": "a",
+     "seq_no": 3
+    },
+    {
+     "tenant_id": "t",
+     "host_id": "a",
+     "seq_no": 4
+    }
+   ],
+   "anomalies": [
+    {
+     "index": 1,
+     "tenant_id": "t",
+     "host_id": "a",
+     "kind": "gap",
+     "expected": 1,
+     "got": 3
+    }
+   ]
+  },
+  {
+   "name": "duplicate (replay)",
+   "events": [
+    {
+     "tenant_id": "t",
+     "host_id": "a",
+     "seq_no": 0
+    },
+    {
+     "tenant_id": "t",
+     "host_id": "a",
+     "seq_no": 1
+    },
+    {
+     "tenant_id": "t",
+     "host_id": "a",
+     "seq_no": 1
+    },
+    {
+     "tenant_id": "t",
+     "host_id": "a",
+     "seq_no": 2
+    }
+   ],
+   "anomalies": [
+    {
+     "index": 2,
+     "tenant_id": "t",
+     "host_id": "a",
+     "kind": "duplicate",
+     "expected": 2,
+     "got": 1
+    }
+   ]
+  },
+  {
+   "name": "backwards (reorder)",
+   "events": [
+    {
+     "tenant_id": "t",
+     "host_id": "a",
+     "seq_no": 0
+    },
+    {
+     "tenant_id": "t",
+     "host_id": "a",
+     "seq_no": 1
+    },
+    {
+     "tenant_id": "t",
+     "host_id": "a",
+     "seq_no": 2
+    },
+    {
+     "tenant_id": "t",
+     "host_id": "a",
+     "seq_no": 0
+    },
+    {
+     "tenant_id": "t",
+     "host_id": "a",
+     "seq_no": 3
+    }
+   ],
+   "anomalies": [
+    {
+     "index": 3,
+     "tenant_id": "t",
+     "host_id": "a",
+     "kind": "backwards",
+     "expected": 3,
+     "got": 0
+    }
+   ]
+  },
+  {
+   "name": "host must start at 0",
+   "events": [
+    {
+     "tenant_id": "t",
+     "host_id": "a",
+     "seq_no": 5
+    }
+   ],
+   "anomalies": [
+    {
+     "index": 0,
+     "tenant_id": "t",
+     "host_id": "a",
+     "kind": "gap",
+     "expected": 0,
+     "got": 5
+    }
+   ]
+  },
+  {
+   "name": "tenants and hosts are independent",
+   "events": [
+    {
+     "tenant_id": "t",
+     "host_id": "a",
+     "seq_no": 0
+    },
+    {
+     "tenant_id": "t",
+     "host_id": "b",
+     "seq_no": 7
+    },
+    {
+     "tenant_id": "u",
+     "host_id": "a",
+     "seq_no": 0
+    },
+    {
+     "tenant_id": "t",
+     "host_id": "a",
+     "seq_no": 1
+    }
+   ],
+   "anomalies": [
+    {
+     "index": 1,
+     "tenant_id": "t",
+     "host_id": "b",
+     "kind": "gap",
+     "expected": 0,
+     "got": 7
+    }
+   ]
+  },
+  {
+   "name": "u64 boundary",
+   "events": [
+    {
+     "tenant_id": "t",
+     "host_id": "a",
+     "seq_no": 0
+    },
+    {
+     "tenant_id": "t",
+     "host_id": "a",
+     "seq_no": 18446744073709551615
+    },
+    {
+     "tenant_id": "t",
+     "host_id": "a",
+     "seq_no": 18446744073709551615
+    },
+    {
+     "tenant_id": "t",
+     "host_id": "a",
+     "seq_no": 3
+    }
+   ],
+   "anomalies": [
+    {
+     "index": 1,
+     "tenant_id": "t",
+     "host_id": "a",
+     "kind": "gap",
+     "expected": 1,
+     "got": 18446744073709551615
+    },
+    {
+     "index": 2,
+     "tenant_id": "t",
+     "host_id": "a",
+     "kind": "duplicate",
+     "expected": 18446744073709551615,
+     "got": 18446744073709551615
+    },
+    {
+     "index": 3,
+     "tenant_id": "t",
+     "host_id": "a",
+     "kind": "backwards",
+     "expected": 18446744073709551615,
+     "got": 3
+    }
+   ]
+  }
+ ],
  "version": 1,
  "hash": "SHA3-256",
  "domains": [

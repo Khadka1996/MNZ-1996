@@ -103,6 +103,7 @@ impl From<&WireEvent> for Event {
 pub struct WireCheckpoint {
     pub version: u64,
     pub alg: String,
+    pub key_id: String,
     pub counter: u64,
     pub size: u64,
     pub root: String,
@@ -111,10 +112,11 @@ pub struct WireCheckpoint {
 }
 
 impl WireCheckpoint {
-    fn to_checkpoint(&self) -> Result<Checkpoint, String> {
+    pub fn to_checkpoint(&self) -> Result<Checkpoint, String> {
         Ok(Checkpoint {
             version: self.version,
             alg: self.alg.clone(),
+            key_id: hash32(&self.key_id)?,
             counter: self.counter,
             size: self.size,
             root: hash32(&self.root)?,
@@ -122,10 +124,11 @@ impl WireCheckpoint {
             timestamp: self.timestamp,
         })
     }
-    fn from_checkpoint(c: &Checkpoint) -> Self {
+    pub fn from_checkpoint(c: &Checkpoint) -> Self {
         WireCheckpoint {
             version: c.version,
             alg: c.alg.clone(),
+            key_id: to_hex(&c.key_id),
             counter: c.counter,
             size: c.size,
             root: to_hex(&c.root),
@@ -225,6 +228,8 @@ pub struct VerifyReport {
     pub consistency_ok: Option<bool>,
     /// The signatures present are exactly the ones the signed `alg` requires.
     pub alg_ok: Option<bool>,
+    /// The signed key-ID names exactly the embedded public keys and alg.
+    pub key_id_ok: Option<bool>,
     pub overall_ok: bool,
     pub notes: Vec<String>,
 }
@@ -273,6 +278,7 @@ pub fn verify_bundle(b: &Bundle) -> VerifyReport {
     if let (Some(ed_w), Some(ml_w)) = (ed, ml) {
         match build_hybrid(&cp, ed_w, ml_w) {
             Ok(h) => {
+                r.key_id_ok = Some(h.key_id_ok());
                 r.ed25519_ok = Some(h.verify_ed25519());
                 r.mldsa_ok = Some(h.verify_mldsa());
             }
@@ -284,7 +290,16 @@ pub fn verify_bundle(b: &Bundle) -> VerifyReport {
         }
     } else if let Some(e) = ed {
         match build_ed(&cp, e) {
-            Ok(sc) => r.ed25519_ok = Some(sc.verify()),
+            Ok(sc) => {
+                r.key_id_ok =
+                    Some(sc.checkpoint.key_id == crate::key_id(&cp.alg, &sc.public_key, &[]));
+                // reported separately: signature validity, and key-ID binding
+                r.ed25519_ok = Some(crate::verify_ed25519_sig(
+                    &sc.public_key,
+                    &sc.checkpoint.signing_bytes(),
+                    &sc.signature,
+                ));
+            }
             Err(e) => {
                 r.ed25519_ok = Some(false);
                 r.notes.push(format!("ed25519 parse error: {e}"));
@@ -375,11 +390,15 @@ pub fn verify_bundle(b: &Bundle) -> VerifyReport {
         r.size_matches,
         r.consistency_ok,
         r.alg_ok,
+        r.key_id_ok,
     ]
     .into_iter()
     .any(none_is_false);
 
-    r.overall_ok = r.alg_ok == Some(true) && r.ed25519_ok == Some(true) && no_failures;
+    r.overall_ok = r.alg_ok == Some(true)
+        && r.key_id_ok == Some(true)
+        && r.ed25519_ok == Some(true)
+        && no_failures;
     r
 }
 
@@ -488,7 +507,8 @@ pub fn sample_bundle(tamper: bool) -> Bundle {
     let old_size = 2usize;
     let old_root = crate::merkle_root(&led.leaves()[..old_size]);
 
-    let signer = HybridCheckpointSigner::new(&[42u8; 32]).expect("keygen");
+    // fixed demo seeds: the sample is deterministic (never use these keys)
+    let signer = HybridCheckpointSigner::from_seeds(&[42u8; 32], &[43u8; 32]);
     let signed = signer.sign(led.checkpoint_hybrid(1, 1_700_000));
 
     // inclusion proof for seq#2 (the data export)
@@ -779,9 +799,8 @@ mod tests {
             l.append(sample_event(0));
             l
         };
-        let signed = HybridCheckpointSigner::new(&[1u8; 32])
-            .unwrap()
-            .sign(led.checkpoint(1, 5)); // alg = "ed25519"
+        let signed =
+            HybridCheckpointSigner::from_seeds(&[1u8; 32], &[2u8; 32]).sign(led.checkpoint(1, 5)); // alg = "ed25519"
         let b = Bundle {
             checkpoint: WireCheckpoint::from_checkpoint(&signed.checkpoint),
             signatures: WireSignatures {
@@ -855,5 +874,38 @@ mod tests {
         // and a clean bundle carries no failure notes
         let clean = verify_bundle(&sample_bundle(false));
         assert!(clean.notes.is_empty(), "{:?}", clean.notes);
+    }
+
+    #[test]
+    fn key_id_must_name_the_embedded_keys() {
+        // re-signing is impossible without the key, so simulate the attack
+        // the key-ID blocks: presenting a valid checkpoint with a key-ID that
+        // names different keys (e.g. to impersonate another log)
+        let mut b = sample_bundle(false);
+        b.checkpoint.key_id = "00".repeat(32);
+        let r = verify_bundle(&b);
+        assert!(!r.overall_ok);
+        // the key-ID is inside the signed bytes, so signatures break too
+        assert_eq!((r.ed25519_ok, r.mldsa_ok), (Some(false), Some(false)));
+        assert_eq!(r.key_id_ok, Some(false));
+    }
+
+    #[test]
+    fn sample_bundle_keys_are_deterministic() {
+        // keys and key-ID are fixed by the seeds; ML-DSA signatures are hedged
+        // (fresh randomness per signature, as FIPS 204 recommends), so the
+        // signature bytes legitimately differ between runs
+        let (a, b) = (sample_bundle(false), sample_bundle(false));
+        assert_eq!(a.checkpoint.key_id, b.checkpoint.key_id);
+        let (sa, sb) = (&a.signatures, &b.signatures);
+        assert_eq!(
+            sa.mldsa.as_ref().unwrap().public_key,
+            sb.mldsa.as_ref().unwrap().public_key
+        );
+        assert_eq!(
+            sa.ed25519.as_ref().unwrap().public_key,
+            sb.ed25519.as_ref().unwrap().public_key
+        );
+        assert!(verify_bundle(&a).overall_ok && verify_bundle(&b).overall_ok);
     }
 }

@@ -11,7 +11,7 @@
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use fips204::ml_dsa_65;
-use fips204::traits::{SerDes, Signer as MlSigner, Verifier as MlVerifier};
+use fips204::traits::{KeyGen, SerDes, Signer as MlSigner, Verifier as MlVerifier};
 use sha3::{Digest, Sha3_256};
 
 #[cfg(feature = "bundle")]
@@ -240,6 +240,28 @@ pub fn verify_consistency(
     )
 }
 
+/// What went wrong with a host's sequence numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeqAnomalyKind {
+    /// seq_no jumped ahead: events are missing (deleted before logging).
+    Gap,
+    /// seq_no repeated the previous one: a replay.
+    Duplicate,
+    /// seq_no went further backwards: reordering or replay of old events.
+    Backwards,
+}
+
+/// One sequence-number anomaly, located by its position in the log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeqAnomaly {
+    pub index: usize,
+    pub tenant_id: String,
+    pub host_id: String,
+    pub expected: u64,
+    pub got: u64,
+    pub kind: SeqAnomalyKind,
+}
+
 // ---------------- the append-only ledger ----------------
 #[derive(Default)]
 pub struct Ledger {
@@ -284,6 +306,48 @@ impl Ledger {
         self.events.iter().map(|e| e.seq_no).collect()
     }
 
+    /// Per-(tenant, host) sequence check. Each host numbers its events
+    /// 0, 1, 2, ... ; anything else is reported: a gap (events deleted before
+    /// they reached the log), a duplicate (replay), or a step backwards
+    /// (reorder). Same rules as `seq_anomalies` in the Python reference.
+    pub fn seq_anomalies(&self) -> Vec<SeqAnomaly> {
+        use std::collections::HashMap;
+        // highest sequence number accepted so far, per host
+        let mut last: HashMap<(&str, &str), u64> = HashMap::new();
+        let mut out = Vec::new();
+        for (index, e) in self.events.iter().enumerate() {
+            let key = (e.tenant_id.as_str(), e.host_id.as_str());
+            let prev = last.get(&key).copied();
+            // None = this host's counter is exhausted (prev == u64::MAX)
+            let expected = match prev {
+                None => Some(0),
+                Some(p) => p.checked_add(1),
+            };
+            let kind = match (expected, prev) {
+                (Some(x), _) if e.seq_no == x => None,
+                (Some(x), _) if e.seq_no > x => Some(SeqAnomalyKind::Gap),
+                (_, Some(p)) if e.seq_no == p => Some(SeqAnomalyKind::Duplicate),
+                _ => Some(SeqAnomalyKind::Backwards),
+            };
+            if let Some(kind) = kind {
+                out.push(SeqAnomaly {
+                    index,
+                    tenant_id: e.tenant_id.clone(),
+                    host_id: e.host_id.clone(),
+                    // u64::MAX + 1 is not representable; report MAX
+                    expected: expected.unwrap_or(u64::MAX),
+                    got: e.seq_no,
+                    kind,
+                });
+            }
+            // continue from the highest number seen, so one anomaly is
+            // reported once rather than cascading over every later event
+            let high = prev.map_or(e.seq_no, |p| p.max(e.seq_no));
+            last.insert(key, high);
+        }
+        out
+    }
+
     /// RFC 6962 proof that the first `old_size` entries are unchanged.
     pub fn consistency_proof(&self, old_size: usize) -> Vec<Hash> {
         consistency_proof(&self.leaves(), old_size)
@@ -313,6 +377,19 @@ impl Ledger {
 // (KEY-MANAGEMENT.md rule 2: algorithm-id + key material in every signature).
 
 const DOMAIN_CKPT: &[u8] = b"SHIELD-v1-CKPT";
+const DOMAIN_KEYID: &[u8] = b"SHIELD-v1-KEYID";
+
+/// Key identifier (KEY-MANAGEMENT.md rule 2): a hash of the algorithm and
+/// every public key that signs. It is inside the signed bytes, and verifiers
+/// recompute it from the embedded keys, so a signature cannot be presented
+/// under different keys or a different algorithm than the ones it names.
+pub fn key_id(alg: &str, ed25519_pub: &[u8], mldsa_pub: &[u8]) -> Hash {
+    let mut b = Vec::new();
+    put_lp(&mut b, alg.as_bytes());
+    put_lp(&mut b, ed25519_pub);
+    put_lp(&mut b, mldsa_pub);
+    sha3(&[DOMAIN_KEYID, &b])
+}
 
 /// The signing algorithm identifier carried in each checkpoint.
 pub const ALG_ED25519: &str = "ed25519";
@@ -322,6 +399,8 @@ pub const ALG_ED25519: &str = "ed25519";
 pub struct Checkpoint {
     pub version: u64,
     pub alg: String,
+    /// `key_id(alg, keys...)` of the signer; set by the signer when signing.
+    pub key_id: Hash,
     pub counter: u64, // monotonic checkpoint number (must only increase)
     pub size: u64,    // ledger size committed
     pub root: Hash,
@@ -332,11 +411,12 @@ pub struct Checkpoint {
 impl Checkpoint {
     /// Canonical, length-prefixed encoding — the exact bytes that get signed
     /// (prefixed with the domain tag).
-    fn signing_bytes(&self) -> Vec<u8> {
+    pub fn signing_bytes(&self) -> Vec<u8> {
         let mut b = Vec::new();
         b.extend_from_slice(DOMAIN_CKPT);
         put_u64(&mut b, self.version);
         put_lp(&mut b, self.alg.as_bytes());
+        b.extend_from_slice(&self.key_id);
         put_u64(&mut b, self.counter);
         put_u64(&mut b, self.size);
         b.extend_from_slice(&self.root);
@@ -359,11 +439,12 @@ impl SignedCheckpoint {
     /// embedded public key. (Does not, by itself, say the key is trusted — the
     /// caller matches `public_key` against the expected witness key.)
     pub fn verify(&self) -> bool {
-        verify_ed25519_sig(
-            &self.public_key,
-            &self.checkpoint.signing_bytes(),
-            &self.signature,
-        )
+        self.checkpoint.key_id == key_id(&self.checkpoint.alg, &self.public_key, &[])
+            && verify_ed25519_sig(
+                &self.public_key,
+                &self.checkpoint.signing_bytes(),
+                &self.signature,
+            )
     }
 
     /// True if this checkpoint still matches the live ledger (root/size/tip).
@@ -441,7 +522,8 @@ impl CheckpointSigner {
         self.sk.verifying_key().to_bytes()
     }
 
-    pub fn sign(&self, checkpoint: Checkpoint) -> SignedCheckpoint {
+    pub fn sign(&self, mut checkpoint: Checkpoint) -> SignedCheckpoint {
+        checkpoint.key_id = key_id(&checkpoint.alg, &self.public_key(), &[]);
         let sig = self.sk.sign(&checkpoint.signing_bytes());
         SignedCheckpoint {
             checkpoint,
@@ -466,6 +548,7 @@ impl Ledger {
         Checkpoint {
             version: 1,
             alg: alg.to_string(),
+            key_id: [0u8; 32], // filled in by the signer
             counter,
             size: self.size() as u64,
             root: self.root(),
@@ -493,15 +576,26 @@ pub struct HybridCheckpointSigner {
 }
 
 impl HybridCheckpointSigner {
-    /// Ed25519 from a 32-byte seed; ML-DSA keypair from the OS CSPRNG.
-    pub fn new(ed_seed: &[u8; 32]) -> Result<Self, &'static str> {
+    /// Both keys from 32-byte secret seeds (FIPS 204 `ML-DSA.KeyGen_internal`
+    /// for ML-DSA), so a signer restarts with the same keys. The two seeds
+    /// must be independent random values; store them like private keys.
+    pub fn from_seeds(ed_seed: &[u8; 32], mldsa_seed: &[u8; 32]) -> Self {
         let ed = SigningKey::from_bytes(ed_seed);
-        let (ml_pk, ml_sk) = ml_dsa_65::try_keygen()?;
-        Ok(Self {
+        let (ml_pk, ml_sk) = ml_dsa_65::KG::keygen_from_seed(mldsa_seed);
+        Self {
             ed,
             ml_sk,
             ml_pk_bytes: ml_pk.into_bytes().to_vec(),
-        })
+        }
+    }
+
+    /// The key-ID this signer stamps into hybrid checkpoints.
+    pub fn key_id(&self) -> Hash {
+        key_id(
+            ALG_HYBRID_ED25519_MLDSA65,
+            &self.ed25519_public_key(),
+            &self.ml_pk_bytes,
+        )
     }
 
     pub fn ed25519_public_key(&self) -> [u8; 32] {
@@ -512,7 +606,12 @@ impl HybridCheckpointSigner {
         self.ml_pk_bytes.clone()
     }
 
-    pub fn sign(&self, checkpoint: Checkpoint) -> HybridSignedCheckpoint {
+    pub fn sign(&self, mut checkpoint: Checkpoint) -> HybridSignedCheckpoint {
+        checkpoint.key_id = key_id(
+            &checkpoint.alg,
+            &self.ed25519_public_key(),
+            &self.ml_pk_bytes,
+        );
         let msg = checkpoint.signing_bytes();
         let ed_sig = self.ed.sign(&msg).to_bytes();
         // ML-DSA sign with empty context (the message is already domain-tagged).
@@ -541,9 +640,15 @@ pub struct HybridSignedCheckpoint {
 }
 
 impl HybridSignedCheckpoint {
-    /// Valid only if BOTH signatures verify over the exact checkpoint bytes.
+    /// Valid only if the key-ID matches the embedded keys and BOTH
+    /// signatures verify over the exact checkpoint bytes.
     pub fn verify(&self) -> bool {
-        self.verify_ed25519() && self.verify_mldsa()
+        self.key_id_ok() && self.verify_ed25519() && self.verify_mldsa()
+    }
+
+    /// The signed key-ID names exactly the embedded keys and algorithm.
+    pub fn key_id_ok(&self) -> bool {
+        self.checkpoint.key_id == key_id(&self.checkpoint.alg, &self.ed25519_pub, &self.mldsa_pub)
     }
 
     pub fn verify_ed25519(&self) -> bool {
@@ -572,6 +677,63 @@ impl HybridSignedCheckpoint {
     }
 }
 
+// ===================== checkpoint progression (anti-rollback) =====================
+
+/// Why a newer checkpoint is not a valid successor of an older one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProgressionError {
+    /// Same counter, different content: the log signed two versions of
+    /// history (equivocation). Both signed checkpoints are the evidence.
+    Equivocation,
+    /// Counter did not increase (rollback or replay of an old checkpoint).
+    CounterNotIncreasing,
+    /// Tree size shrank (truncation).
+    SizeShrank,
+    /// Timestamp went backwards.
+    TimeWentBackwards,
+    /// Signed by a different key (rotation is not supported yet).
+    KeyChanged,
+    /// The consistency proof does not show the old tree is a prefix.
+    NotAppendOnly,
+}
+
+/// Check that `next` legitimately follows `prev` from the same log: same key,
+/// strictly increasing counter, non-decreasing size and time, and a valid
+/// consistency proof from `prev`'s tree to `next`'s. Both checkpoints must
+/// already have had their signatures verified by the caller.
+pub fn check_progression(
+    prev: &Checkpoint,
+    next: &Checkpoint,
+    consistency: &[Hash],
+) -> Result<(), ProgressionError> {
+    if next.key_id != prev.key_id {
+        return Err(ProgressionError::KeyChanged);
+    }
+    if next.counter == prev.counter {
+        return if next == prev {
+            Err(ProgressionError::CounterNotIncreasing)
+        } else {
+            Err(ProgressionError::Equivocation)
+        };
+    }
+    if next.counter < prev.counter {
+        return Err(ProgressionError::CounterNotIncreasing);
+    }
+    if next.size < prev.size {
+        return Err(ProgressionError::SizeShrank);
+    }
+    if next.timestamp < prev.timestamp {
+        return Err(ProgressionError::TimeWentBackwards);
+    }
+    let (Ok(m), Ok(n)) = (usize::try_from(prev.size), usize::try_from(next.size)) else {
+        return Err(ProgressionError::NotAppendOnly);
+    };
+    if !verify_consistency(m, n, &prev.root, &next.root, consistency) {
+        return Err(ProgressionError::NotAppendOnly);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,8 +744,8 @@ mod tests {
             tenant_id: "acme".into(),
             host_id: "auth-01".into(),
             seq_no: i,
-            agent_time: 1700 + i,
-            ingest_time: 1701 + i,
+            agent_time: 1700u64.wrapping_add(i),
+            ingest_time: 1701u64.wrapping_add(i),
             event_type: typ.into(),
             severity: sev.into(),
             payload: pl.into(),
@@ -765,6 +927,164 @@ mod tests {
         assert!(sc.verify());
     }
 
+    // ---- step 1: sequence anomalies, key-ID, seeded keys, progression ----
+
+    fn hev(host: &str, seq: u64) -> Event {
+        Event {
+            host_id: host.into(),
+            ..ev(seq, "auth.login", "info", "ok")
+        }
+    }
+
+    fn led_of(evs: Vec<Event>) -> Ledger {
+        let mut l = Ledger::new();
+        for e in evs {
+            l.append(e);
+        }
+        l
+    }
+
+    #[test]
+    fn seq_anomalies_per_host() {
+        use SeqAnomalyKind::*;
+        // clean, interleaved hosts: nothing to report
+        let ok = led_of(vec![hev("a", 0), hev("b", 0), hev("a", 1), hev("b", 1)]);
+        assert!(ok.seq_anomalies().is_empty());
+
+        let kinds = |l: &Ledger| -> Vec<(usize, SeqAnomalyKind, u64, u64)> {
+            l.seq_anomalies()
+                .iter()
+                .map(|a| (a.index, a.kind, a.expected, a.got))
+                .collect()
+        };
+        // gap: host a skips 1..=2 (deleted before logging) — reported once
+        let gap = led_of(vec![hev("a", 0), hev("a", 3), hev("a", 4)]);
+        assert_eq!(kinds(&gap), vec![(1, Gap, 1, 3)]);
+        // duplicate (replay of the last event)
+        let dup = led_of(vec![hev("a", 0), hev("a", 1), hev("a", 1), hev("a", 2)]);
+        assert_eq!(kinds(&dup), vec![(2, Duplicate, 2, 1)]);
+        // backwards (reorder / old replay)
+        let back = led_of(vec![
+            hev("a", 0),
+            hev("a", 1),
+            hev("a", 2),
+            hev("a", 0),
+            hev("a", 3),
+        ]);
+        assert_eq!(kinds(&back), vec![(3, Backwards, 3, 0)]);
+        // a host must start at 0
+        let late = led_of(vec![hev("a", 5)]);
+        assert_eq!(kinds(&late), vec![(0, Gap, 0, 5)]);
+        // anomalies on one host never blame another, and tenants are separate
+        let mut t2 = hev("a", 0);
+        t2.tenant_id = "other".into();
+        let mixed = led_of(vec![hev("a", 0), hev("b", 7), t2, hev("a", 1)]);
+        assert_eq!(kinds(&mixed), vec![(1, Gap, 0, 7)]);
+        assert_eq!(mixed.seq_anomalies()[0].host_id, "b");
+        // huge seq numbers cannot overflow
+        let big = led_of(vec![hev("a", u64::MAX), hev("a", u64::MAX)]);
+        assert_eq!(big.seq_anomalies().len(), 2);
+    }
+
+    #[test]
+    fn signers_stamp_and_verifiers_check_key_id() {
+        let led = filled_ledger();
+        let ed = seeded_signer();
+        let sc = ed.sign(led.checkpoint(1, 5));
+        assert_eq!(
+            sc.checkpoint.key_id,
+            key_id(ALG_ED25519, &ed.public_key(), &[])
+        );
+        assert!(sc.verify());
+
+        let hy = HybridCheckpointSigner::from_seeds(&[7u8; 32], &[8u8; 32]);
+        let hc = hy.sign(led.checkpoint_hybrid(1, 5));
+        assert_eq!(hc.checkpoint.key_id, hy.key_id());
+        assert!(hc.key_id_ok() && hc.verify());
+
+        // a different alg or different keys give a different key-ID
+        assert_ne!(
+            key_id(ALG_ED25519, &ed.public_key(), &[]),
+            key_id(ALG_HYBRID_ED25519_MLDSA65, &ed.public_key(), &[])
+        );
+        // key-ID is length-prefixed: moving bytes between fields changes it
+        assert_ne!(key_id("a", b"bc", b""), key_id("ab", b"c", b""));
+
+        // the key-ID is signed: altering it breaks every signature
+        let mut bad = hc.clone();
+        bad.checkpoint.key_id[0] ^= 1;
+        assert!(!bad.key_id_ok() && !bad.verify_ed25519() && !bad.verify_mldsa());
+        let mut bad_ed = sc.clone();
+        bad_ed.checkpoint.key_id[0] ^= 1;
+        assert!(!bad_ed.verify());
+    }
+
+    #[test]
+    fn seeded_hybrid_keys_are_stable_and_independent() {
+        let a = HybridCheckpointSigner::from_seeds(&[7u8; 32], &[8u8; 32]);
+        let b = HybridCheckpointSigner::from_seeds(&[7u8; 32], &[8u8; 32]);
+        assert_eq!(
+            a.mldsa_public_key(),
+            b.mldsa_public_key(),
+            "restart = same key"
+        );
+        assert_eq!(a.key_id(), b.key_id());
+        let c = HybridCheckpointSigner::from_seeds(&[7u8; 32], &[9u8; 32]);
+        assert_ne!(a.mldsa_public_key(), c.mldsa_public_key());
+        assert_eq!(a.ed25519_public_key(), c.ed25519_public_key());
+        assert_ne!(a.key_id(), c.key_id(), "key-ID covers the ML-DSA key too");
+    }
+
+    #[test]
+    fn progression_accepts_honest_growth_and_rejects_rollback() {
+        use ProgressionError::*;
+        let signer = HybridCheckpointSigner::from_seeds(&[7u8; 32], &[8u8; 32]);
+        let mut led = led_of((0..5).map(|i| ev(i, "auth.login", "info", "ok")).collect());
+        let c1 = signer.sign(led.checkpoint_hybrid(1, 100)).checkpoint;
+        for i in 5..9 {
+            led.append(ev(i, "auth.login", "info", "ok"));
+        }
+        let c2 = signer.sign(led.checkpoint_hybrid(2, 200)).checkpoint;
+        let proof = led.consistency_proof(5);
+        assert_eq!(check_progression(&c1, &c2, &proof), Ok(()));
+        // no new events but a new checkpoint (e.g. hourly): fine
+        let c3 = signer.sign(led.checkpoint_hybrid(3, 300)).checkpoint;
+        assert_eq!(check_progression(&c2, &c3, &[]), Ok(()));
+
+        // rollback: presenting the older checkpoint as the newer one
+        assert_eq!(
+            check_progression(&c2, &c1, &proof),
+            Err(CounterNotIncreasing)
+        );
+        // replaying the same checkpoint
+        assert_eq!(check_progression(&c2, &c2, &[]), Err(CounterNotIncreasing));
+        // equivocation: same counter, different history
+        let mut fork = led_of((0..9).map(|i| ev(i, "auth.login", "info", "x")).collect());
+        let c2_fork = signer.sign(fork.checkpoint_hybrid(2, 200)).checkpoint;
+        assert_eq!(check_progression(&c2, &c2_fork, &[]), Err(Equivocation));
+        // fork with a higher counter: consistency proof cannot exist
+        fork.append(ev(9, "auth.login", "info", "x"));
+        let c4_fork = signer.sign(fork.checkpoint_hybrid(4, 400)).checkpoint;
+        assert_eq!(
+            check_progression(&c2, &c4_fork, &fork.consistency_proof(9)),
+            Err(NotAppendOnly)
+        );
+        // truncation, time travel, key change
+        let small = led_of((0..3).map(|i| ev(i, "auth.login", "info", "ok")).collect());
+        let c5 = signer.sign(small.checkpoint_hybrid(5, 500)).checkpoint;
+        assert_eq!(check_progression(&c2, &c5, &[]), Err(SizeShrank));
+        let c6 = signer.sign(led.checkpoint_hybrid(6, 50)).checkpoint;
+        assert_eq!(check_progression(&c2, &c6, &[]), Err(TimeWentBackwards));
+        let other = HybridCheckpointSigner::from_seeds(&[1u8; 32], &[2u8; 32]);
+        let c7 = other.sign(led.checkpoint_hybrid(7, 700)).checkpoint;
+        assert_eq!(check_progression(&c2, &c7, &[]), Err(KeyChanged));
+        // huge sizes fail cleanly
+        let mut huge = c3.clone();
+        huge.counter = 99;
+        huge.size = u64::MAX;
+        assert_eq!(check_progression(&c2, &huge, &proof), Err(NotAppendOnly));
+    }
+
     // ---- gaps found by mutation testing (cargo-mutants) ----
 
     /// Each committed field must be checked on its own: a checkpoint that is
@@ -773,8 +1093,7 @@ mod tests {
     fn matches_ledger_checks_every_field_independently() {
         let led = filled_ledger();
         let sc = seeded_signer().sign(led.checkpoint(1, 1_700_000));
-        let hy = HybridCheckpointSigner::new(&[7u8; 32])
-            .unwrap()
+        let hy = HybridCheckpointSigner::from_seeds(&[7u8; 32], &[8u8; 32])
             .sign(led.checkpoint_hybrid(1, 1_700_000));
         assert!(sc.matches_ledger(&led) && hy.matches_ledger(&led));
         for field in 0..3 {
@@ -807,7 +1126,7 @@ mod tests {
 
     #[test]
     fn mldsa_public_key_is_the_verifying_key() {
-        let signer = HybridCheckpointSigner::new(&[7u8; 32]).unwrap();
+        let signer = HybridCheckpointSigner::from_seeds(&[7u8; 32], &[8u8; 32]);
         let pk = signer.mldsa_public_key();
         assert_eq!(pk.len(), ml_dsa_65::PK_LEN);
         let sc = signer.sign(filled_ledger().checkpoint_hybrid(1, 2));
@@ -824,7 +1143,7 @@ mod tests {
     #[test]
     fn hybrid_sign_and_verify() {
         let led = filled_ledger();
-        let signer = HybridCheckpointSigner::new(&[7u8; 32]).unwrap();
+        let signer = HybridCheckpointSigner::from_seeds(&[7u8; 32], &[8u8; 32]);
         let sc = signer.sign(led.checkpoint_hybrid(1, 1_700_000));
         assert_eq!(sc.checkpoint.alg, ALG_HYBRID_ED25519_MLDSA65);
         assert!(sc.verify_ed25519(), "ed25519 half must verify");
@@ -836,7 +1155,7 @@ mod tests {
     #[test]
     fn hybrid_requires_both_signatures() {
         let led = filled_ledger();
-        let signer = HybridCheckpointSigner::new(&[7u8; 32]).unwrap();
+        let signer = HybridCheckpointSigner::from_seeds(&[7u8; 32], &[8u8; 32]);
         let sc = signer.sign(led.checkpoint_hybrid(1, 1_700_000));
 
         // corrupt ONLY the ed25519 signature -> whole thing invalid
@@ -857,7 +1176,7 @@ mod tests {
     #[test]
     fn hybrid_tampered_checkpoint_fails() {
         let led = filled_ledger();
-        let signer = HybridCheckpointSigner::new(&[7u8; 32]).unwrap();
+        let signer = HybridCheckpointSigner::from_seeds(&[7u8; 32], &[8u8; 32]);
         let sc = signer.sign(led.checkpoint_hybrid(1, 1_700_000));
 
         let mut bad = sc.clone();
@@ -870,10 +1189,9 @@ mod tests {
     #[test]
     fn hybrid_wrong_mldsa_key_fails() {
         let led = filled_ledger();
-        let sc = HybridCheckpointSigner::new(&[7u8; 32])
-            .unwrap()
+        let sc = HybridCheckpointSigner::from_seeds(&[7u8; 32], &[8u8; 32])
             .sign(led.checkpoint_hybrid(1, 1_700_000));
-        let other = HybridCheckpointSigner::new(&[7u8; 32]).unwrap();
+        let other = HybridCheckpointSigner::from_seeds(&[7u8; 32], &[9u8; 32]);
         let mut forged = sc.clone();
         forged.mldsa_pub = other.mldsa_public_key(); // different ML-DSA key
         assert!(forged.verify_ed25519(), "ed25519 half untouched");
@@ -985,6 +1303,65 @@ mod tests {
                 k *= 2;
             }
             assert_eq!(largest_pow2_below(n), k, "n={n}");
+        }
+    }
+
+    /// Sequence-anomaly parity: every scenario in the published vectors must
+    /// produce exactly the anomalies the Python reference reports.
+    #[cfg(feature = "bundle")]
+    #[test]
+    fn parity_sequence_anomalies() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../testvectors/ledger-v1.json")).unwrap();
+        let cases = v["sequence_cases"].as_array().unwrap();
+        assert!(cases.len() >= 7);
+        for c in cases {
+            let mut led = Ledger::new();
+            for e in c["events"].as_array().unwrap() {
+                led.append(Event {
+                    version: 1,
+                    tenant_id: e["tenant_id"].as_str().unwrap().into(),
+                    host_id: e["host_id"].as_str().unwrap().into(),
+                    seq_no: e["seq_no"].as_u64().unwrap(),
+                    agent_time: 1,
+                    ingest_time: 2,
+                    event_type: "x".into(),
+                    severity: "info".into(),
+                    payload: String::new(),
+                });
+            }
+            let got: Vec<String> = led
+                .seq_anomalies()
+                .iter()
+                .map(|a| {
+                    let kind = match a.kind {
+                        SeqAnomalyKind::Gap => "gap",
+                        SeqAnomalyKind::Duplicate => "duplicate",
+                        SeqAnomalyKind::Backwards => "backwards",
+                    };
+                    format!(
+                        "{} {} {} {kind} {} {}",
+                        a.index, a.tenant_id, a.host_id, a.expected, a.got
+                    )
+                })
+                .collect();
+            let want: Vec<String> = c["anomalies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| {
+                    format!(
+                        "{} {} {} {} {} {}",
+                        a["index"],
+                        a["tenant_id"].as_str().unwrap(),
+                        a["host_id"].as_str().unwrap(),
+                        a["kind"].as_str().unwrap(),
+                        a["expected"],
+                        a["got"]
+                    )
+                })
+                .collect();
+            assert_eq!(got, want, "scenario: {}", c["name"]);
         }
     }
 

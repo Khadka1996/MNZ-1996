@@ -59,6 +59,38 @@ def event_dict(e: Event) -> dict:
     }
 
 
+SEQ_SCENARIOS = [
+    # (name, [(tenant, host, seq_no), ...])
+    ("clean, interleaved hosts", [("t", "a", 0), ("t", "b", 0), ("t", "a", 1), ("t", "b", 1)]),
+    ("gap (deleted events)", [("t", "a", 0), ("t", "a", 3), ("t", "a", 4)]),
+    ("duplicate (replay)", [("t", "a", 0), ("t", "a", 1), ("t", "a", 1), ("t", "a", 2)]),
+    ("backwards (reorder)", [("t", "a", 0), ("t", "a", 1), ("t", "a", 2), ("t", "a", 0), ("t", "a", 3)]),
+    ("host must start at 0", [("t", "a", 5)]),
+    ("tenants and hosts are independent", [("t", "a", 0), ("t", "b", 7), ("u", "a", 0), ("t", "a", 1)]),
+    ("u64 boundary", [("t", "a", 0), ("t", "a", U64_MAX), ("t", "a", U64_MAX), ("t", "a", 3)]),
+]
+
+
+def sequence_cases() -> list[dict]:
+    out = []
+    for name, seq in SEQ_SCENARIOS:
+        led = Ledger()
+        for tenant, host, n in seq:
+            led.append(Event(version=1, tenant_id=tenant, host_id=host, seq_no=n,
+                             agent_time=1, ingest_time=2, type="x", severity="info",
+                             payload=""))
+        out.append({
+            "name": name,
+            "events": [{"tenant_id": t, "host_id": h, "seq_no": n} for t, h, n in seq],
+            "anomalies": [
+                {"index": i, "tenant_id": t, "host_id": h, "kind": k,
+                 "expected": x, "got": g}
+                for i, t, h, k, x, g in led.seq_anomalies()
+            ],
+        })
+    return out
+
+
 def build() -> dict:
     cases = []
     for n in [0, 1, 2, 3, 4, 5, 7, 8, 9, 13, 16, 17]:
@@ -97,6 +129,7 @@ def build() -> dict:
         })
     return {
         "format": "mnz1996-ledger-vectors",
+        "sequence_cases": sequence_cases(),
         "version": 1,
         "hash": "SHA3-256",
         "domains": ["SHIELD-v1-LEAF", "SHIELD-v1-NODE", "SHIELD-v1-EMPTY", "SHIELD-v1-EVENT"],

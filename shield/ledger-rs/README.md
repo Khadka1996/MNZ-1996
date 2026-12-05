@@ -21,7 +21,10 @@ cargo build --release
 | `Event::leaf_hash`, `node_hash` | domain-tagged SHA3-256 (`SHIELD-v1-LEAF/NODE`) |
 | `merkle_root`, `inclusion_proof`, `verify_inclusion` | RFC 6962-style transparency tree |
 | `consistency_proof`, `verify_consistency` | RFC 6962 §2.1.2 append-only proofs (old tree is a prefix of new) |
-| `Ledger` | append-only log: `root()`, `chain_tip()`, `seqs()`, `checkpoint()`, `consistency_proof()`, `consistency_ok()` |
+| `Ledger` | append-only log: `root()`, `chain_tip()`, `seqs()`, `seq_anomalies()`, `checkpoint()`, `consistency_proof()`, `consistency_ok()` |
+| `Ledger::seq_anomalies` | per-(tenant, host) sequence check: **gap** (deleted before logging), **duplicate** (replay), **backwards** (reorder / old replay); overflow-safe at 2^64 − 1 |
+| `key_id` | SHA3 key fingerprint (`SHIELD-v1-KEYID`) over alg + public keys; bound into every signed checkpoint |
+| `check_progression` | anti-rollback: a new checkpoint from the same key must raise the counter, not shrink the tree or move time back, and prove it extends the old one |
 | `verify_ed25519_sig`, `verify_mldsa65_sig` | the only two signature checks; every checkpoint uses them; Wycheproof-tested |
 | `Checkpoint`, `CheckpointSigner`, `SignedCheckpoint` | **Ed25519-signed** commitment to `root`/`size`/`chain_tip` |
 | `HybridCheckpointSigner`, `HybridSignedCheckpoint` | **Ed25519 + ML-DSA** (post-quantum) hybrid signature |
@@ -34,7 +37,13 @@ prove the log wasn't rewritten **and** that we signed that exact state.
 
 - `verify()` — signature(s) valid for these exact bytes under the embedded key(s).
 - `matches_ledger(&led)` — the checkpoint still matches the live log.
-- Each checkpoint carries `alg`, bound into the signed bytes.
+- Each checkpoint carries `alg` and `key_id`, both bound into the signed bytes.
+  `verify()` also checks that `key_id` names exactly the embedded key(s), so a
+  signature cannot be re-labelled as coming from a different key (KEY-MANAGEMENT rule 2).
+- `check_progression(prev, next, consistency)` rejects equivocation (same
+  counter, different content), a counter that does not increase, a shrinking
+  tree, time going backwards, a key change, and a missing/invalid consistency
+  proof. A witness runs this on every checkpoint it sees.
 
 ### Classical (Ed25519)
 `CheckpointSigner` → `SignedCheckpoint`, signed with **Ed25519** (`ed25519-dalek`).
@@ -45,6 +54,11 @@ Ed25519 and **ML-DSA-65** (FIPS 204, via `fips204`). It is valid only if **both*
 signatures verify (`verify()` = `verify_ed25519() && verify_mldsa()`), so it
 stays secure if *either* algorithm is later broken — an attacker must break both
 (KEY-MANAGEMENT.md). This is the recommended checkpoint type going forward.
+
+Keys are derived from two stored 32-byte seeds
+(`HybridCheckpointSigner::from_seeds`), so the same log keeps the same ML-DSA
+key across restarts. Seeded ML-DSA key generation is checked against the
+Wycheproof `mldsa_65_sign_seed_test` vectors (39 seeds → exact public keys).
 
 ```bash
 cargo test   # sign/verify, tampered-field, wrong-key, drift, and "both-required" hybrid tests
@@ -63,7 +77,7 @@ byte-for-byte (published vectors).
 ## Wycheproof
 
 `tests/wycheproof.rs` runs the pinned C2SP Wycheproof vectors (Ed25519: 210,
-ML-DSA-65 verify: 210) against `verify_ed25519_sig` / `verify_mldsa65_sig`.
+ML-DSA-65 verify: 210, ML-DSA-65 seeded keygen: 39 keys / 84 signatures) against `verify_ed25519_sig` / `verify_mldsa65_sig`.
 Policy: `valid` must verify, `invalid` and `acceptable` must be rejected.
 The first run found that `verify_strict` accepts **mixed-order** Ed25519 public
 keys (tcId 160–180), on which different verifiers can disagree; we now also

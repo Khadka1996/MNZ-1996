@@ -231,6 +231,33 @@ class Ledger:
         return len(self._events)
 
     # --- integrity checks a verifier runs against external snapshots ---
+    def seq_anomalies(self) -> list[tuple[int, str, str, str, int, int]]:
+        """Per-(tenant, host) sequence check, identical to the Rust core's
+        `Ledger::seq_anomalies`. Each host numbers events 0, 1, 2, ...
+        Returns (index, tenant, host, kind, expected, got) with kind one of
+        "gap" (events deleted before logging), "duplicate" (replay of the
+        previous event) or "backwards" (reorder / older replay)."""
+        U64_MAX = 2**64 - 1
+        last: dict[tuple[str, str], int] = {}
+        out = []
+        for index, e in enumerate(self._events):
+            key = (e.tenant_id, e.host_id)
+            prev = last.get(key)
+            expected = 0 if prev is None else (prev + 1 if prev < U64_MAX else None)
+            if expected is not None and e.seq_no == expected:
+                kind = None
+            elif expected is not None and e.seq_no > expected:
+                kind = "gap"
+            elif prev is not None and e.seq_no == prev:
+                kind = "duplicate"
+            else:
+                kind = "backwards"
+            if kind:
+                out.append((index, e.tenant_id, e.host_id, kind,
+                            U64_MAX if expected is None else expected, e.seq_no))
+            last[key] = e.seq_no if prev is None else max(prev, e.seq_no)
+        return out
+
     def seq_gaps_or_dupes(self, start: int = 0) -> bool:
         """True if sequence numbers are not contiguous & unique (deletion/replay)."""
         s = self.seqs()
