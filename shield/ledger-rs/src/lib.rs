@@ -9,6 +9,7 @@
 //! Dependency policy: SHA-3 comes from the vetted `sha3` crate (RustCrypto),
 //! never hand-rolled. See `DEPENDENCY-POLICY.md`.
 
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha3::{Digest, Sha3_256};
 
 // ---- domain separation (a tx hash can never equal a node hash, etc.) ----
@@ -185,6 +186,121 @@ impl Ledger {
     }
 }
 
+// ======================= checkpoint signing (Ed25519) =======================
+//
+// A checkpoint commits to the ledger state at a point in time (root, size,
+// chain_tip). It is signed so a witness can later prove the log is both
+// internally consistent AND the one we published. `alg` + `public_key` let a
+// future ML-DSA signature be added without breaking old checkpoints
+// (KEY-MANAGEMENT.md rule 2: algorithm-id + key material in every signature).
+
+const DOMAIN_CKPT: &[u8] = b"SHIELD-v1-CKPT";
+
+/// The signing algorithm identifier carried in each checkpoint.
+pub const ALG_ED25519: &str = "ed25519";
+
+/// An unsigned commitment to the ledger state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub version: u64,
+    pub alg: String,
+    pub counter: u64, // monotonic checkpoint number (must only increase)
+    pub size: u64,    // ledger size committed
+    pub root: Hash,
+    pub chain_tip: Hash,
+    pub timestamp: u64,
+}
+
+impl Checkpoint {
+    /// Canonical, length-prefixed encoding — the exact bytes that get signed
+    /// (prefixed with the domain tag).
+    fn signing_bytes(&self) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(DOMAIN_CKPT);
+        put_u64(&mut b, self.version);
+        put_lp(&mut b, self.alg.as_bytes());
+        put_u64(&mut b, self.counter);
+        put_u64(&mut b, self.size);
+        b.extend_from_slice(&self.root);
+        b.extend_from_slice(&self.chain_tip);
+        put_u64(&mut b, self.timestamp);
+        b
+    }
+}
+
+/// A checkpoint plus the signer's public key and signature.
+#[derive(Clone, Debug)]
+pub struct SignedCheckpoint {
+    pub checkpoint: Checkpoint,
+    pub public_key: [u8; 32],
+    pub signature: [u8; 64],
+}
+
+impl SignedCheckpoint {
+    /// Verify the signature is valid for these exact checkpoint bytes under the
+    /// embedded public key. (Does not, by itself, say the key is trusted — the
+    /// caller matches `public_key` against the expected witness key.)
+    pub fn verify(&self) -> bool {
+        let vk = match VerifyingKey::from_bytes(&self.public_key) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        let sig = Signature::from_bytes(&self.signature);
+        vk.verify_strict(&self.checkpoint.signing_bytes(), &sig).is_ok()
+    }
+
+    /// True if this checkpoint still matches the live ledger (root/size/tip).
+    pub fn matches_ledger(&self, led: &Ledger) -> bool {
+        self.checkpoint.size == led.size() as u64
+            && self.checkpoint.root == led.root()
+            && self.checkpoint.chain_tip == led.chain_tip()
+    }
+}
+
+/// Holds an Ed25519 signing key and issues signed checkpoints.
+///
+/// The secret key never leaves this struct. In production the key lives in an
+/// HSM/TPM/KMS and rotates (KEY-MANAGEMENT.md); here it is in memory for the
+/// reference/tests.
+pub struct CheckpointSigner {
+    sk: SigningKey,
+}
+
+impl CheckpointSigner {
+    /// Build a signer from a 32-byte secret seed.
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        Self { sk: SigningKey::from_bytes(seed) }
+    }
+
+    pub fn public_key(&self) -> [u8; 32] {
+        self.sk.verifying_key().to_bytes()
+    }
+
+    pub fn sign(&self, checkpoint: Checkpoint) -> SignedCheckpoint {
+        let sig = self.sk.sign(&checkpoint.signing_bytes());
+        SignedCheckpoint {
+            checkpoint,
+            public_key: self.public_key(),
+            signature: sig.to_bytes(),
+        }
+    }
+}
+
+impl Ledger {
+    /// Build an (unsigned) Ed25519 checkpoint over the current state.
+    pub fn checkpoint(&self, counter: u64, timestamp: u64) -> Checkpoint {
+        Checkpoint {
+            version: 1,
+            alg: ALG_ED25519.to_string(),
+            counter,
+            size: self.size() as u64,
+            root: self.root(),
+            chain_tip: self.chain_tip(),
+            timestamp,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,5 +399,73 @@ mod tests {
         let good_tip = led.chain_tip();
         led.events.swap(2, 4);
         assert_ne!(led.chain_tip(), good_tip);
+    }
+
+    // ---- Ed25519 checkpoint signing ----
+    fn seeded_signer() -> CheckpointSigner {
+        CheckpointSigner::from_seed(&[7u8; 32])
+    }
+
+    fn filled_ledger() -> Ledger {
+        let mut led = Ledger::new();
+        for i in 0..5 {
+            led.append(ev(i, "auth.login", "info", "ok"));
+        }
+        led
+    }
+
+    #[test]
+    fn checkpoint_sign_and_verify() {
+        let led = filled_ledger();
+        let signer = seeded_signer();
+        let sc = signer.sign(led.checkpoint(1, 1_700_000));
+        assert!(sc.verify(), "a freshly signed checkpoint must verify");
+        assert_eq!(sc.public_key, signer.public_key());
+        assert!(sc.matches_ledger(&led));
+        assert_eq!(sc.checkpoint.alg, ALG_ED25519);
+    }
+
+    #[test]
+    fn checkpoint_tampered_fields_fail_verify() {
+        let led = filled_ledger();
+        let sc = seeded_signer().sign(led.checkpoint(1, 1_700_000));
+
+        // flip a byte in the committed root -> signature no longer matches
+        let mut bad = sc.clone();
+        bad.checkpoint.root[0] ^= 0x01;
+        assert!(!bad.verify());
+
+        // change the committed size -> fails
+        let mut bad2 = sc.clone();
+        bad2.checkpoint.size += 1;
+        assert!(!bad2.verify());
+
+        // corrupt the signature -> fails
+        let mut bad3 = sc.clone();
+        bad3.signature[0] ^= 0x01;
+        assert!(!bad3.verify());
+    }
+
+    #[test]
+    fn checkpoint_wrong_key_fails_verify() {
+        let led = filled_ledger();
+        let sc = seeded_signer().sign(led.checkpoint(1, 1_700_000));
+        // substitute a different signer's public key
+        let other = CheckpointSigner::from_seed(&[9u8; 32]);
+        let mut forged = sc.clone();
+        forged.public_key = other.public_key();
+        assert!(!forged.verify());
+    }
+
+    #[test]
+    fn checkpoint_detects_ledger_drift() {
+        let mut led = filled_ledger();
+        let sc = seeded_signer().sign(led.checkpoint(1, 1_700_000));
+        assert!(sc.matches_ledger(&led));
+        // append after signing: the old checkpoint no longer matches
+        led.append(ev(5, "data.export", "critical", "rows=48210"));
+        assert!(!sc.matches_ledger(&led));
+        // but the signature itself is still valid over what it committed to
+        assert!(sc.verify());
     }
 }
