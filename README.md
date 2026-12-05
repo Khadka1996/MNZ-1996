@@ -99,7 +99,8 @@ spec companion and cross-implementation checker (Goal G10).
 
 ```bash
 cd shield/ledger
-python3 test_tamper.py
+python3 demo.py          # end-to-end: an attacker edits the log, the verifier catches it
+python3 test_tamper.py   # the full tamper suite (9/9 attacks detected)
 ```
 
 ```mermaid

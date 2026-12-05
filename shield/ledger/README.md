@@ -22,10 +22,18 @@ snapshot (root / chain-tip / size) detecting it.
 ## Run
 
 ```bash
-python3 test_tamper.py     # prints a prevented/detected/missed scorecard
+python3 demo.py            # end-to-end story: an attacker edits the log, the verifier catches it
+python3 test_tamper.py     # the full tamper suite — prevented/detected/missed scorecard
 ```
-Exit code is non-zero if any tamper goes undetected, so it fails CI
-(RULES / TEST-PLAN).
+Both exit non-zero on failure, so they fail CI (RULES / TEST-PLAN).
+
+### What the demo shows
+
+An app logs auth + data-export events; an auditor stores a tiny off-box witness
+(root + per-entry fingerprints). An attacker who breached the host rewrites one
+record and deletes another to hide a breach. The verifier then names the exact
+tampered records, and an inclusion proof for the edited record **fails** against
+the witnessed root — the math, not trust, exposes the change.
 
 ## Files
 

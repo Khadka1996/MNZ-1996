@@ -27,3 +27,7 @@ jobs:
       - name: Reference implementation import check
         working-directory: shield/ledger
         run: python3 -c "import mnz1996_ledger; print('mnz1996_ledger imports OK')"
+
+      - name: End-to-end demo (attacker edits caught)
+        working-directory: shield/ledger
+        run: python3 demo.py
