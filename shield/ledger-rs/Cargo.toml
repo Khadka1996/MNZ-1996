@@ -2,7 +2,7 @@
 name = "mnz1996-ledger"
 version = "0.1.1"
 edition = "2021"
-rust-version = "1.74"
+rust-version = "1.88"   # minimum supported Rust; verified by the CI msrv job
 description = "MNZ-1996-SHIELD tamper-evident ledger core (production implementation)."
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/Khadka1996/MNZ-1996"

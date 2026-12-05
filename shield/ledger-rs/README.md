@@ -99,7 +99,21 @@ It verifies: the Ed25519 signature, the ML-DSA signature (hybrid requires
 **both**), optional key pinning (the keys must be the *expected* ones, not just
 *some* valid key), that the event is included under the signed root, and —
 optionally — a consistency proof that the signed tree extends the
-`(old_size, old_root)` the auditor recorded earlier (append-only). The
+`(old_size, old_root)` the auditor recorded earlier (append-only).
+
+Strictness rules (each one backed by a regression test):
+
+- **The signed `alg` decides which signatures are required.** A hybrid
+  checkpoint (`ed25519+ml-dsa-65`) with either half missing fails; it is a
+  downgrade, not a warning. An `ed25519` checkpoint must not carry an ML-DSA
+  half, and an unknown `alg` fails.
+- **Unknown JSON fields are rejected**, so a typo such as `trusted_key` cannot
+  silently switch off key pinning.
+- **Attacker-chosen sizes up to 2^64 - 1 fail fast**, never hang or panic.
+
+`fuzz/fuzz_verify.py` throws thousands of mutated bundles at the real binary
+(CI runs 600 per push with a fresh seed) and fails on any crash, hang, or
+forged bundle that verifies. The
 bundle format and logic live in `src/bundle.rs` (feature `bundle`, on by
 default); build the crypto core without it via `--no-default-features`.
 

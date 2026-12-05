@@ -27,7 +27,7 @@ fn to_hex(b: &[u8]) -> String {
 /// whitespace or multi-byte chars), even length. Never panics.
 fn from_hex(s: &str) -> Result<Vec<u8>, String> {
     let b = s.as_bytes();
-    if b.len() % 2 != 0 {
+    if !b.len().is_multiple_of(2) {
         return Err("hex string has odd length".into());
     }
     fn nib(c: u8) -> Result<u8, String> {
@@ -38,7 +38,9 @@ fn from_hex(s: &str) -> Result<Vec<u8>, String> {
             _ => Err("invalid hex character".into()),
         }
     }
-    b.chunks_exact(2)
+    b.as_chunks::<2>()
+        .0
+        .iter()
         .map(|p| Ok((nib(p[0])? << 4) | nib(p[1])?))
         .collect()
 }
@@ -50,6 +52,7 @@ fn hash32(s: &str) -> Result<Hash, String> {
 
 // --------------------------------- wire structs ---------------------------------
 #[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct WireEvent {
     pub version: u64,
     pub tenant_id: String,
@@ -96,6 +99,7 @@ impl From<&WireEvent> for Event {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct WireCheckpoint {
     pub version: u64,
     pub alg: String,
@@ -132,18 +136,21 @@ impl WireCheckpoint {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct WireEd25519 {
     pub public_key: String, // 32-byte hex
     pub signature: String,  // 64-byte hex
 }
 
 #[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct WireMlDsa {
     pub public_key: String, // hex
     pub signature: String,  // hex
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
 pub struct WireSignatures {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ed25519: Option<WireEd25519>,
@@ -152,6 +159,7 @@ pub struct WireSignatures {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct WireInclusion {
     pub index: usize,
     pub tree_size: usize,
@@ -166,6 +174,7 @@ pub struct WireInclusion {
 /// Proof that the checkpoint's tree extends an earlier tree the auditor
 /// recorded. `old_size`/`old_root` are the auditor's own stored values.
 #[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct WireConsistency {
     pub old_size: u64,
     pub old_root: String,
@@ -173,6 +182,7 @@ pub struct WireConsistency {
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
 pub struct WireTrustedKeys {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ed25519: Option<String>,
@@ -181,6 +191,7 @@ pub struct WireTrustedKeys {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct Bundle {
     pub checkpoint: WireCheckpoint,
     pub signatures: WireSignatures,
@@ -212,6 +223,8 @@ pub struct VerifyReport {
     pub inclusion_ok: Option<bool>,
     pub size_matches: Option<bool>,
     pub consistency_ok: Option<bool>,
+    /// The signatures present are exactly the ones the signed `alg` requires.
+    pub alg_ok: Option<bool>,
     pub overall_ok: bool,
     pub notes: Vec<String>,
 }
@@ -237,34 +250,45 @@ pub fn verify_bundle(b: &Bundle) -> VerifyReport {
     let ed = b.signatures.ed25519.as_ref();
     let ml = b.signatures.mldsa.as_ref();
 
+    // ---- algorithm policy ----
+    // `alg` is inside the signed bytes, so it cannot be changed without
+    // breaking the signatures. It decides which signatures are REQUIRED: a
+    // hybrid checkpoint with one half stripped is a downgrade and must fail.
+    let alg_ok = match cp.alg.as_str() {
+        ALG_HYBRID_ED25519_MLDSA65 => ed.is_some() && ml.is_some(),
+        ALG_ED25519 => ed.is_some() && ml.is_none(),
+        _ => false,
+    };
+    if !alg_ok {
+        r.notes.push(format!(
+            "signatures present (ed25519: {}, ml-dsa: {}) do not match alg '{}'",
+            ed.is_some(),
+            ml.is_some(),
+            cp.alg
+        ));
+    }
+    r.alg_ok = Some(alg_ok);
+
     // ---- signatures ----
     if let (Some(ed_w), Some(ml_w)) = (ed, ml) {
-        // hybrid
         match build_hybrid(&cp, ed_w, ml_w) {
             Ok(h) => {
                 r.ed25519_ok = Some(h.verify_ed25519());
                 r.mldsa_ok = Some(h.verify_mldsa());
-                if cp.alg != ALG_HYBRID_ED25519_MLDSA65 {
-                    r.notes.push(format!(
-                        "warning: alg is '{}', expected '{}'",
-                        cp.alg, ALG_HYBRID_ED25519_MLDSA65
-                    ));
-                }
             }
-            Err(e) => r.notes.push(format!("hybrid parse error: {e}")),
+            Err(e) => {
+                r.ed25519_ok = Some(false);
+                r.mldsa_ok = Some(false);
+                r.notes.push(format!("hybrid parse error: {e}"));
+            }
         }
     } else if let Some(e) = ed {
         match build_ed(&cp, e) {
-            Ok(s) => {
-                r.ed25519_ok = Some(s.verify());
-                if cp.alg != ALG_ED25519 {
-                    r.notes.push(format!(
-                        "warning: alg is '{}', expected '{}'",
-                        cp.alg, ALG_ED25519
-                    ));
-                }
+            Ok(sc) => r.ed25519_ok = Some(sc.verify()),
+            Err(e) => {
+                r.ed25519_ok = Some(false);
+                r.notes.push(format!("ed25519 parse error: {e}"));
             }
-            Err(e) => r.notes.push(format!("ed25519 parse error: {e}")),
         }
     } else if ml.is_some() {
         r.notes
@@ -355,6 +379,7 @@ pub fn verify_bundle(b: &Bundle) -> VerifyReport {
         r.inclusion_ok,
         r.size_matches,
         r.consistency_ok,
+        r.alg_ok,
     ]
     .into_iter()
     .any(none_is_false);
@@ -643,5 +668,107 @@ mod tests {
         let r = verify_bundle(&b);
         assert_eq!(r.consistency_ok, Some(false));
         assert!(!r.overall_ok);
+    }
+
+    // ---- regressions from fuzzing / review (v0.1.1 hardening) ----
+    fn strip(b: &mut Bundle, ml: bool) {
+        if ml {
+            b.signatures.mldsa = None;
+            b.trusted_keys.as_mut().unwrap().mldsa = None;
+        } else {
+            b.signatures.ed25519 = None;
+            b.trusted_keys.as_mut().unwrap().ed25519 = None;
+        }
+    }
+
+    #[test]
+    fn hybrid_with_mldsa_stripped_is_a_downgrade_and_fails() {
+        let mut b = sample_bundle(false);
+        strip(&mut b, true); // and no ML-DSA pin to catch it
+        let r = verify_bundle(&b);
+        assert_eq!(r.ed25519_ok, Some(true), "remaining Ed25519 sig is genuine");
+        assert_eq!(r.alg_ok, Some(false));
+        assert!(
+            !r.overall_ok,
+            "hybrid checkpoint must not verify on Ed25519 alone"
+        );
+    }
+
+    #[test]
+    fn hybrid_with_ed25519_stripped_fails() {
+        let mut b = sample_bundle(false);
+        strip(&mut b, false);
+        assert!(!verify_bundle(&b).overall_ok);
+    }
+
+    #[test]
+    fn unknown_alg_fails() {
+        let mut b = sample_bundle(false);
+        b.checkpoint.alg = "ed25519+future-alg".into();
+        let r = verify_bundle(&b);
+        assert_eq!(r.alg_ok, Some(false));
+        assert!(!r.overall_ok);
+    }
+
+    #[test]
+    fn plain_ed25519_bundle_still_verifies() {
+        use crate::CheckpointSigner;
+        let mut led = Ledger::new();
+        led.append(Event {
+            version: 1,
+            tenant_id: "t".into(),
+            host_id: "h".into(),
+            seq_no: 0,
+            agent_time: 1,
+            ingest_time: 2,
+            event_type: "x".into(),
+            severity: "info".into(),
+            payload: "p".into(),
+        });
+        let sc = CheckpointSigner::from_seed(&[7u8; 32]).sign(led.checkpoint(1, 9));
+        let mut b = Bundle {
+            checkpoint: WireCheckpoint::from_checkpoint(&sc.checkpoint),
+            signatures: WireSignatures {
+                ed25519: Some(WireEd25519 {
+                    public_key: to_hex(&sc.public_key),
+                    signature: to_hex(&sc.signature),
+                }),
+                mldsa: None,
+            },
+            inclusion: None,
+            consistency: None,
+            trusted_keys: None,
+        };
+        assert!(verify_bundle(&b).overall_ok);
+        // an extra ML-DSA half on an Ed25519-only checkpoint is a mismatch
+        b.signatures.mldsa = Some(WireMlDsa {
+            public_key: "00".into(),
+            signature: "00".into(),
+        });
+        assert!(!verify_bundle(&b).overall_ok);
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected_not_ignored() {
+        // a typo in a security setting must not silently disable it
+        let json = sample_bundle(false)
+            .to_json()
+            .replace("\"trusted_keys\"", "\"trusted_key\"");
+        assert!(Bundle::from_json(&json).is_err());
+        let json2 =
+            sample_bundle(false)
+                .to_json()
+                .replacen("\"counter\"", "\"extra\": 1, \"counter\"", 1);
+        assert!(Bundle::from_json(&json2).is_err());
+    }
+
+    #[test]
+    fn huge_sizes_in_bundle_fail_fast() {
+        let mut b = sample_bundle(false);
+        b.checkpoint.size = u64::MAX;
+        if let Some(i) = b.inclusion.as_mut() {
+            i.tree_size = usize::MAX;
+        }
+        assert!(!verify_bundle(&b).overall_ok);
     }
 }

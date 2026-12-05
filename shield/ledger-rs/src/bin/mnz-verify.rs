@@ -74,6 +74,7 @@ fn mark(x: Option<bool>) -> &'static str {
 
 fn print_report(r: &VerifyReport) {
     eprintln!("mnz-verify — offline verification report");
+    eprintln!("  [{}] signatures match signed alg", mark(r.alg_ok));
     eprintln!("  [{}] Ed25519 signature", mark(r.ed25519_ok));
     eprintln!("  [{}] ML-DSA signature", mark(r.mldsa_ok));
     eprintln!("  [{}] pinned key match", mark(r.key_pin_ok));

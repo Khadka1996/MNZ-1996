@@ -85,13 +85,14 @@ pub fn node_hash(left: &Hash, right: &Hash) -> Hash {
 }
 
 // ---------------- Merkle transparency tree (RFC 6962-style) ----------------
+/// Largest power of two strictly less than `n` (`n > 1`): the highest set bit
+/// of `n - 1`. Computed directly — the old doubling loop overflowed for `n`
+/// near `usize::MAX` (`k << 1` wrapped to 0), which hung release builds and
+/// panicked debug builds on an attacker-chosen tree size. Found by fuzzing
+/// `mnz-verify`; see `huge_tree_sizes_fail_fast_without_panic`.
 fn largest_pow2_below(n: usize) -> usize {
     debug_assert!(n > 1);
-    let mut k = 1usize;
-    while k << 1 < n {
-        k <<= 1;
-    }
-    k
+    1usize << (usize::BITS - 1 - (n - 1).leading_zeros())
 }
 
 /// Merkle Tree Hash over the given leaves.
@@ -901,6 +902,34 @@ mod tests {
                 assert_eq!(got, exp, "consistency proof m={m} n={n}");
                 assert!(led.consistency_ok(m, &merkle_root(&leaves[..m])));
             }
+        }
+    }
+
+    /// Regression (found by fuzzing mnz-verify): attacker-chosen tree sizes up
+    /// to usize::MAX must be rejected quickly, never loop forever or panic.
+    #[test]
+    fn huge_tree_sizes_fail_fast_without_panic() {
+        let leaf = sha3(&[b"x"]);
+        let p = vec![leaf; 3];
+        for n in [usize::MAX, usize::MAX - 1, (1usize << 63) + 1, 1usize << 63] {
+            assert!(!verify_inclusion(&leaf, 0, n, &p, &leaf));
+            assert!(!verify_inclusion(&leaf, n - 1, n, &p, &leaf));
+            assert!(!verify_consistency(1, n, &leaf, &leaf, &p));
+            assert!(!verify_consistency(n - 1, n, &leaf, &leaf, &p));
+        }
+        // and the helper itself is exact at the boundaries
+        assert_eq!(largest_pow2_below(2), 1);
+        assert_eq!(largest_pow2_below(3), 2);
+        assert_eq!(largest_pow2_below(4), 2);
+        assert_eq!(largest_pow2_below(5), 4);
+        assert_eq!(largest_pow2_below(usize::MAX), 1usize << (usize::BITS - 1));
+        assert_eq!(largest_pow2_below(1usize << 63), 1usize << 62);
+        for n in 2..5000usize {
+            let mut k = 1usize;
+            while k * 2 < n {
+                k *= 2;
+            }
+            assert_eq!(largest_pow2_below(n), k, "n={n}");
         }
     }
 

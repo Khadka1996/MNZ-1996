@@ -84,6 +84,10 @@ jobs:
         working-directory: shield/ledger-rs
         run: cargo run --quiet --locked --bin mnz-verify -- sample | cargo run --quiet --locked --bin mnz-verify -- verify -
 
+      - name: Fuzz the offline verifier (no crash, no hang, no forgery)
+        working-directory: shield/ledger-rs
+        run: python3 fuzz/fuzz_verify.py target/release/mnz-verify 600 "$GITHUB_RUN_NUMBER"
+
       - name: Offline verifier — tampered bundle must FAIL (exit 1)
         working-directory: shield/ledger-rs
         run: |
@@ -92,6 +96,20 @@ jobs:
           else
             echo "OK: tampered bundle correctly rejected"
           fi
+
+  msrv:
+    name: Minimum supported Rust (1.88)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.88 (must match rust-version in Cargo.toml)
+        uses: dtolnay/rust-toolchain@1.88
+
+      - name: Build and test on the minimum version
+        working-directory: shield/ledger-rs
+        run: cargo test --locked
 
   supply-chain:
     name: Dependency audit (RustSec advisories)
