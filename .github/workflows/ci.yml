@@ -31,3 +31,21 @@ jobs:
       - name: End-to-end demo (attacker edits caught)
         working-directory: shield/ledger
         run: python3 demo.py
+
+  ledger-rs:
+    name: Rust ledger core (incl. parity with Python)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test (parity vectors + tamper checks)
+        working-directory: shield/ledger-rs
+        run: cargo test --locked
+
+      - name: Release build
+        working-directory: shield/ledger-rs
+        run: cargo build --release --locked

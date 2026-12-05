@@ -103,6 +103,12 @@ python3 demo.py          # end-to-end: an attacker edits the log, the verifier c
 python3 test_tamper.py   # the full tamper suite (9/9 attacks detected)
 ```
 
+The **production core** is in Rust and proven byte-identical to this reference:
+
+```bash
+cd shield/ledger-rs && cargo test   # includes cross-implementation parity vectors
+```
+
 ```mermaid
 flowchart LR
   E["Event"] --> C["canonical<br/>encode"] --> LH["domain-tagged<br/>SHA3-256 leaf"]

@@ -5,10 +5,10 @@ __pycache__/
 venv/
 .pytest_cache/
 
-# Rust (future core)
+# Rust core
 /target/
 **/target/
-Cargo.lock
+# Cargo.lock IS committed — pinned, reproducible builds (DEPENDENCY-POLICY.md)
 
 # Node (future backend)
 node_modules/

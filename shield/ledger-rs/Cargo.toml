@@ -1,0 +1,18 @@
+[package]
+name = "mnz1996-ledger"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "MNZ-1996-SHIELD tamper-evident ledger core (production implementation)."
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/Khadka1996/MNZ-1996"
+publish = false
+
+[dependencies]
+# Tier A: vetted, audited SHA-3 from RustCrypto — never hand-rolled.
+# See ../../DEPENDENCY-POLICY.md
+sha3 = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = true
