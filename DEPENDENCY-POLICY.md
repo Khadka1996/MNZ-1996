@@ -78,7 +78,7 @@ for on-chain, **Python/SageMath** for the cryptanalysis lab.
 
 ## Consequence for the stack
 
-ARCHITECTURE.md's stack (Node/Express, PostgreSQL, Redis/NATS, Rust crypto core)
+ARCHITECTURE.md's stack (Node LTS + Fastify, PostgreSQL, Redis/NATS, Rust crypto core)
 stands, read through this policy: dependencies are **few, pinned, audited, and
 reproducible**, crypto comes from **vetted Tier-A libraries**, and the only new
 primitive is the clearly-labelled experimental MNZ-1996 hash.

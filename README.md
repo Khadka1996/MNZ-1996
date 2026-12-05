@@ -52,6 +52,7 @@ push. Everything else is a design document only.
 
 Nothing here is independently audited. **Do not use it to protect real systems or funds.**
 Every attack we ran and its outcome: [SECURITY-TEST-REPORT.md](SECURITY-TEST-REPORT.md).
+Every designed capability and whether it exists yet: [STATUS.md](STATUS.md).
 
 ## Two pillars
 
