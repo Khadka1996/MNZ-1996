@@ -1,8 +1,15 @@
 //! mnz-ingest — network ingest over mutual TLS (MNZ-1996-SHIELD).
 //!
-//!   mnz-ingest --store DIR --listen ADDR --ca CA.pem --cert SERVER.pem --key SERVER-KEY.pem
-//!              [--allow-unregistered] [--rate N] [--max-conns N] [--max-rejects N]
+//!   mnz-ingest serve --store DIR --listen ADDR --ca CA.pem --cert SERVER.pem --key SERVER-KEY.pem
+//!              [--crl CRL.pem] [--allow-unregistered] [--rate N] [--max-conns N] [--max-rejects N]
 //!              [--idle-timeout SECS] [--checkpoint-every N] [--checkpoint-interval SECS]
+//!              [--reload-interval SECS] [--cert-recheck SECS]
+//!
+//! With --crl, client certificates listed in the CA's CRL are refused. The CA,
+//! certificate, key and CRL files are re-read when they change (every
+//! --reload-interval, default 5 s) and open connections re-check their
+//! certificate, so revoking a client takes effect without a restart. A CRL
+//! past its nextUpdate refuses every client: refresh it before then.
 //!
 //! Clients must present a certificate from CA.pem issued for the DNS name
 //! HOST.TENANT.mnz of the host they send for. Each accepted event is on disk
@@ -14,15 +21,16 @@ use std::process::exit;
 use std::time::Duration;
 
 use mnz1996_ledger::cli::Args;
-use mnz1996_ledger::net::{serve, server_config, IngestConfig};
+use mnz1996_ledger::net::{serve, IngestConfig, TlsFiles};
 use mnz1996_ledger::store::Store;
 
 const USAGE: &str = "mnz-ingest — network ingest over mutual TLS
 
 USAGE:
   mnz-ingest serve --store DIR --listen ADDR --ca CA.pem --cert SERVER.pem --key SERVER-KEY.pem
-             [--allow-unregistered] [--rate N] [--max-conns N] [--max-rejects N]
+             [--crl CRL.pem] [--allow-unregistered] [--rate N] [--max-conns N] [--max-rejects N]
              [--idle-timeout SECS] [--checkpoint-every N] [--checkpoint-interval SECS]
+             [--reload-interval SECS] [--cert-recheck SECS]
 ";
 
 fn die(code: i32, msg: impl std::fmt::Display) -> ! {
@@ -48,6 +56,9 @@ fn main() {
             "idle-timeout",
             "checkpoint-every",
             "checkpoint-interval",
+            "crl",
+            "reload-interval",
+            "cert-recheck",
         ],
         &["allow-unregistered"],
     )
@@ -68,16 +79,19 @@ fn main() {
         checkpoint_every: num("checkpoint-every").unwrap_or(d.checkpoint_every),
         checkpoint_interval: num("checkpoint-interval")
             .map_or(d.checkpoint_interval, Duration::from_secs),
+        reload_interval: num("reload-interval")
+            .map_or(d.reload_interval, |v| Duration::from_secs(v.max(1))),
+        cert_recheck: num("cert-recheck").map_or(d.cert_recheck, |v| Duration::from_secs(v.max(1))),
         ..d
     };
-    let tls = server_config(
-        Path::new(&req("ca")),
-        Path::new(&req("cert")),
-        Path::new(&req("key")),
-    )
-    .unwrap_or_else(|e| die(2, e));
+    let files = TlsFiles {
+        ca: req("ca").into(),
+        cert: req("cert").into(),
+        key: req("key").into(),
+        crl: a.get("crl").map(Into::into),
+    };
     let store = Store::open(Path::new(&req("store")), true).unwrap_or_else(|e| die(2, e));
-    serve(store, &req("listen"), tls, cfg, None, |m| {
+    serve(store, &req("listen"), files, cfg, None, |m| {
         eprintln!("mnz-ingest: {m}")
     })
     .unwrap_or_else(|e| die(2, e));

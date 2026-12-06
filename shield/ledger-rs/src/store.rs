@@ -4,7 +4,7 @@
 //!
 //! | file | contents |
 //! |---|---|
-//! | `keys.json` | the log's two 32-byte signing seeds (mode 0600) |
+//! | `keys.json` | the log's ML-DSA seed and its Ed25519 seed or PKCS#11 token reference (mode 0600) |
 //! | `events.jsonl` | one [`Record`] per line: the event + the agent's signature |
 //! | `checkpoints.jsonl` | one signed hybrid checkpoint per line |
 //! | `cosigs.jsonl` | witness countersignatures |
@@ -35,8 +35,9 @@ use crate::bundle::{
     WireEd25519, WireEvent, WireInclusion, WireMlDsa, WireSignatures, WireTrustedKeys,
 };
 use crate::fsutil::{
-    append_line, create_secret, now_secs, random32, read_lines, read_secret, truncate_to, Lock,
+    append_line, create_secret, now_secs, read_lines, read_secret, truncate_to, Lock,
 };
+use crate::keys::{generate_pkcs11, new_seed_hex, parse_seed, KeySource, LazyKey, Pkcs11Ref};
 use crate::{
     agent_signing_bytes, check_progression, consistency_proof, inclusion_proof, merkle_root,
     verify_agent_sig, verify_witness_sig, Checkpoint, Event, Hash, HybridCheckpointSigner,
@@ -55,6 +56,9 @@ const MAX_TYPE: usize = 64;
 
 pub const EV_HOST_REGISTERED: &str = "ledger.host-registered";
 pub const EV_REJECTED: &str = "ledger.rejected";
+/// A host's enrolment was revoked (key compromised, host retired). Its
+/// events are refused until it is enrolled again with a new key.
+pub const EV_HOST_REVOKED: &str = "ledger.host-revoked";
 pub const EV_TORN_WRITE: &str = "ledger.recovered-torn-write";
 
 // ------------------------------- wire formats -------------------------------
@@ -133,6 +137,14 @@ pub struct AgentKeyPayload {
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
+struct HostRevokedPayload {
+    tenant: String,
+    host: String,
+    reason: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct HostRegisteredPayload {
     tenant: String,
     host: String,
@@ -210,12 +222,28 @@ pub struct StoredCosig {
     pub cosignature: WireCosignature,
 }
 
+/// `keys.json`. Version 1: both halves are seeds. Version 2: the Ed25519
+/// half lives in a PKCS#11 token (HSM).
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KeysFile {
     version: u64,
-    ed25519_seed: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ed25519_seed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ed25519_pkcs11: Option<Pkcs11Ref>,
     mldsa_seed: String,
+}
+
+impl KeysFile {
+    fn ed25519_source(&self) -> Result<KeySource, String> {
+        match (self.version, &self.ed25519_seed, &self.ed25519_pkcs11) {
+            (1, Some(seed), None) => Ok(KeySource::Seed(parse_seed(seed)?)),
+            (2, None, Some(r)) => Ok(KeySource::Pkcs11(r.clone())),
+            (1 | 2, _, _) => Err("keys.json: version and key fields do not match".into()),
+            _ => Err("keys.json: unsupported version".into()),
+        }
+    }
 }
 
 // ----------------------------- admission rules -----------------------------
@@ -239,6 +267,10 @@ struct Tracker {
     /// digest of every logged agent event, by host and sequence number, so an
     /// exact re-send (agent restart, network retry) is recognised
     seen: HashMap<(HostId, u64), Hash>,
+    /// hosts whose enrolment was revoked (and not renewed)
+    revoked: std::collections::HashSet<HostId>,
+    /// every agent key any host has used: a key is never enrolled twice
+    keys_used: std::collections::HashSet<[u8; 32]>,
     ledger_seq: u64,
 }
 
@@ -298,6 +330,12 @@ impl Tracker {
             return Verdict::Reject(r);
         }
         let key = (e.tenant_id.clone(), e.host_id.clone());
+        if self.revoked.contains(&key) {
+            return Verdict::Reject(format!(
+                "host {}/{} is revoked; enrol it again with a new key",
+                key.0, key.1
+            ));
+        }
         let last = self.last.get(&key).copied();
         // An exact re-send of an event already logged (agent restart, network
         // retry) is harmless: report it, do not log it twice. Anything else
@@ -377,6 +415,7 @@ impl Tracker {
         if key_change && e.event_type == AGENT_KEY_EVENT {
             if let Some(k) = self.hosts.get(&key).copied() {
                 if let Ok(pk) = parse_key_payload(&e.payload, k.epoch) {
+                    self.keys_used.insert(pk);
                     self.hosts.insert(
                         key,
                         HostKey {
@@ -409,6 +448,12 @@ impl Tracker {
                 if self.hosts.contains_key(&key) {
                     return Err(format!("host {}/{} registered twice", key.0, key.1));
                 }
+                if self.revoked.remove(&key) {
+                    // re-enrolment after revocation: a new agent, a new
+                    // sequence; the old key can no longer sign for the host
+                    self.last.remove(&key);
+                }
+                self.keys_used.insert(pk);
                 self.last_seen.insert(key.clone(), e.ingest_time);
                 self.hosts.insert(
                     key,
@@ -417,6 +462,18 @@ impl Tracker {
                         pubkey: pk,
                     },
                 );
+            }
+            EV_HOST_REVOKED => {
+                let p: HostRevokedPayload = serde_json::from_str(&e.payload)
+                    .map_err(|err| format!("bad host revocation: {err}"))?;
+                let key = (p.tenant, p.host);
+                if self.hosts.remove(&key).is_none() {
+                    return Err(format!(
+                        "revocation of {}/{}, which is not enrolled",
+                        key.0, key.1
+                    ));
+                }
+                self.revoked.insert(key);
             }
             EV_REJECTED | EV_TORN_WRITE => {}
             other => return Err(format!("unknown ledger event type '{other}'")),
@@ -468,6 +525,7 @@ pub struct StoreReport {
 pub struct Store {
     dir: PathBuf,
     signer: HybridCheckpointSigner,
+    key_location: String,
     pub ledger: Ledger,
     records: Vec<Record>,
     checkpoints: Vec<StoredCheckpoint>,
@@ -476,16 +534,6 @@ pub struct Store {
     replay_problems: Vec<String>,
     torn: Vec<String>,
     _lock: Option<Lock>,
-}
-
-fn parse_seed(hex: &str) -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
-    let v = zeroize::Zeroizing::new(from_hex(hex)?);
-    let mut s = zeroize::Zeroizing::new([0u8; 32]);
-    if v.len() != 32 {
-        return Err("seed must be 32 bytes".into());
-    }
-    s.copy_from_slice(&v);
-    Ok(s)
 }
 
 impl Store {
@@ -497,21 +545,52 @@ impl Store {
     /// Create a new store with fresh random keys. Refuses to touch an
     /// existing store.
     pub fn init(dir: &Path) -> Result<(), String> {
+        Self::init_keys(dir, None)
+    }
+
+    /// Like [`init`](Self::init), but the Ed25519 key is generated inside a
+    /// PKCS#11 token (label `key` in token `token`) and never leaves it.
+    pub fn init_with_pkcs11(
+        dir: &Path,
+        module: &str,
+        token: &str,
+        key: &str,
+    ) -> Result<(), String> {
+        Self::init_keys(dir, Some((module, token, key)))
+    }
+
+    fn init_keys(dir: &Path, hsm: Option<(&str, &str, &str)>) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         if dir.join(Self::KEYS).exists() {
             return Err(format!("{} already contains a store", dir.display()));
         }
-        let ed = random32()?;
-        let ml = random32()?;
-        let keys = zeroize::Zeroizing::new(
-            serde_json::to_string(&KeysFile {
+        let mldsa_seed = new_seed_hex()?;
+        let file = match hsm {
+            None => KeysFile {
                 version: 1,
-                ed25519_seed: to_hex(&ed[..]),
-                mldsa_seed: to_hex(&ml[..]),
-            })
-            .map_err(|e| e.to_string())?,
-        );
+                ed25519_seed: Some(new_seed_hex()?.to_string()),
+                ed25519_pkcs11: None,
+                mldsa_seed: mldsa_seed.to_string(),
+            },
+            Some((module, token, key)) => KeysFile {
+                version: 2,
+                ed25519_seed: None,
+                ed25519_pkcs11: Some(generate_pkcs11(module, token, key)?),
+                mldsa_seed: mldsa_seed.to_string(),
+            },
+        };
+        let text = serde_json::to_string(&file).map_err(|e| e.to_string());
+        if let Some(seed) = file.ed25519_seed {
+            drop(zeroize::Zeroizing::new(seed));
+        }
+        drop(zeroize::Zeroizing::new(file.mldsa_seed));
+        let keys = zeroize::Zeroizing::new(text?);
         create_secret(&dir.join(Self::KEYS), keys.as_bytes())
+    }
+
+    /// Where the log's Ed25519 key lives, for messages.
+    pub fn key_location(&self) -> String {
+        self.key_location.clone()
     }
 
     /// Open a store. `write` takes the directory lock and repairs a final
@@ -525,13 +604,14 @@ impl Store {
         let keys_text = read_secret(&dir.join(Self::KEYS))?;
         let keys: KeysFile =
             serde_json::from_str(&keys_text).map_err(|e| format!("keys.json: {e}"))?;
-        if keys.version != 1 {
-            return Err("keys.json: unsupported version".into());
+        let ed = LazyKey::new(keys.ed25519_source()?)?;
+        let key_location = ed.describe();
+        let signer =
+            HybridCheckpointSigner::with_ed25519(Box::new(ed), &*parse_seed(&keys.mldsa_seed)?);
+        drop(zeroize::Zeroizing::new(keys.mldsa_seed));
+        if let Some(seed) = keys.ed25519_seed {
+            drop(zeroize::Zeroizing::new(seed));
         }
-        let signer = HybridCheckpointSigner::from_seeds(
-            &*parse_seed(&keys.ed25519_seed)?,
-            &*parse_seed(&keys.mldsa_seed)?,
-        );
         let mut torn = Vec::new();
         let mut read = |name: &str| -> Result<Vec<String>, String> {
             let path = dir.join(name);
@@ -560,6 +640,7 @@ impl Store {
         let mut s = Store {
             dir: dir.to_path_buf(),
             signer,
+            key_location,
             ledger: Ledger::new(),
             records: Vec::new(),
             checkpoints: Vec::new(),
@@ -745,6 +826,11 @@ impl Store {
         {
             return Err(format!("host {tenant}/{host} is already registered"));
         }
+        if self.tracker.keys_used.contains(&pk) {
+            return Err(
+                "this agent key was already enrolled once; make a new one (mnz-agent init)".into(),
+            );
+        }
         let p = serde_json::to_string(&HostRegisteredPayload {
             tenant: tenant.into(),
             host: host.into(),
@@ -752,6 +838,38 @@ impl Store {
         })
         .map_err(|e| e.to_string())?;
         self.append_ledger_event(EV_HOST_REGISTERED, "info", &p)
+    }
+
+    /// Revoke a host's enrolment (its key is compromised, or the host is
+    /// retired). The revocation is itself a logged, checkpointed event; from
+    /// then on the host's events are refused. Enrol it again with a NEW key
+    /// (`register_host`) to resume.
+    pub fn revoke_host(&mut self, tenant: &str, host: &str, reason: &str) -> Result<(), String> {
+        if reason.is_empty() || reason.chars().count() > 300 || reason.chars().any(char::is_control)
+        {
+            return Err("reason must be 1..=300 printable characters".into());
+        }
+        if !self
+            .tracker
+            .hosts
+            .contains_key(&(tenant.to_string(), host.to_string()))
+        {
+            return Err(format!("host {tenant}/{host} is not enrolled"));
+        }
+        let p = serde_json::to_string(&HostRevokedPayload {
+            tenant: tenant.into(),
+            host: host.into(),
+            reason: reason.into(),
+        })
+        .map_err(|e| e.to_string())?;
+        self.append_ledger_event(EV_HOST_REVOKED, "warn", &p)
+    }
+
+    /// Hosts whose enrolment is revoked.
+    pub fn revoked_hosts(&self) -> Vec<(String, String)> {
+        let mut v: Vec<_> = self.tracker.revoked.iter().cloned().collect();
+        v.sort();
+        v
     }
 
     pub fn key_id(&self) -> Hash {
@@ -788,7 +906,10 @@ impl Store {
         let ts = prev
             .as_ref()
             .map_or(now_secs(), |p| p.timestamp.max(now_secs()));
-        let signed = self.signer.sign(self.ledger.checkpoint_hybrid(counter, ts));
+        let signed = self
+            .signer
+            .try_sign(self.ledger.checkpoint_hybrid(counter, ts))
+            .map_err(|e| format!("signing with the {} failed: {e}", self.key_location))?;
         if let Some(p) = &prev {
             let size = usize::try_from(p.size).map_err(|_| "size overflow")?;
             if size > self.ledger.size() {
@@ -1575,5 +1696,129 @@ mod tests {
         assert_eq!(MAX_PAYLOAD, 65_536);
         assert_eq!(MAX_LINE, 1_048_576);
         assert_eq!((MAX_ID, MAX_TYPE), (128, 64));
+    }
+
+    #[test]
+    fn revoked_hosts_are_refused_until_enrolled_with_a_new_key() {
+        let d = tmpdir("revoke");
+        Store::init(&d).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        let old = [5u8; 32];
+        s.register_host("acme", "web-1", &to_hex(&agent_public_key(&old)))
+            .unwrap();
+        assert_eq!(
+            s.submit(&signed_line(&old, 0, 0, "log.line", "a"), true)
+                .unwrap(),
+            Outcome::Accepted { gap: None }
+        );
+        // reasons are checked; unknown hosts cannot be revoked
+        assert!(s.revoke_host("acme", "web-1", "").is_err());
+        assert!(s.revoke_host("acme", "web-1", "bad\nreason").is_err());
+        assert!(s.revoke_host("acme", "web-1", &"x".repeat(301)).is_err());
+        assert!(s.revoke_host("acme", "nope", "lost").is_err());
+        // exactly 300 characters is allowed, counted as characters, not bytes
+        s.revoke_host("acme", "web-1", &"é".repeat(300)).unwrap();
+        assert_eq!(s.revoked_hosts(), vec![("acme".into(), "web-1".into())]);
+        assert!(s.revoke_host("acme", "web-1", "again").is_err());
+        // the stolen key can no longer log anything, signed or not
+        let r = s
+            .submit(&signed_line(&old, 0, 1, "log.line", "b"), true)
+            .unwrap();
+        assert!(
+            matches!(&r, Outcome::Rejected(m) if m.contains("revoked")),
+            "{r:?}"
+        );
+        let mut unsigned: Submission =
+            serde_json::from_str(&signed_line(&old, 0, 2, "log.line", "c")).unwrap();
+        unsigned.auth = None;
+        let r = s
+            .submit(&serde_json::to_string(&unsigned).unwrap(), false)
+            .unwrap();
+        assert!(matches!(r, Outcome::Rejected(_)));
+        // a revoked host is not reported as silent
+        assert!(s.silent_hosts(0, u64::MAX).is_empty());
+        // re-enrolment needs a key never used before
+        assert!(s
+            .register_host("acme", "web-1", &to_hex(&agent_public_key(&old)))
+            .unwrap_err()
+            .contains("already enrolled once"));
+        let new = [7u8; 32];
+        s.register_host("acme", "web-1", &to_hex(&agent_public_key(&new)))
+            .unwrap();
+        assert!(s.revoked_hosts().is_empty());
+        // the new agent starts its own sequence at 0
+        assert_eq!(
+            s.submit(&signed_line(&new, 0, 0, "log.line", "fresh"), true)
+                .unwrap(),
+            Outcome::Accepted { gap: None }
+        );
+        // and the old key still cannot sign for the host
+        assert!(matches!(
+            s.submit(&signed_line(&old, 0, 1, "log.line", "d"), true)
+                .unwrap(),
+            Outcome::Rejected(_)
+        ));
+        s.checkpoint().unwrap();
+        // everything replays: a fresh open reaches the same state, verify passes
+        drop(s);
+        let s = Store::open(&d, false).unwrap();
+        let rep = s.verify();
+        assert!(rep.problems.is_empty(), "{:?}", rep.problems);
+        assert!(s.revoked_hosts().is_empty());
+        let mut s = Store::open(&d, true).unwrap();
+        s.revoke_host("acme", "web-1", "retired").unwrap();
+        drop(s);
+        let s = Store::open(&d, false).unwrap();
+        assert_eq!(s.revoked_hosts().len(), 1);
+    }
+
+    #[test]
+    fn keys_file_versions_are_strict() {
+        let d = tmpdir("keysv");
+        Store::init(&d).unwrap();
+        let k = d.join("keys.json");
+        let text = std::fs::read_to_string(&k).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let put = |v: &serde_json::Value| {
+            std::fs::remove_file(&k).unwrap();
+            crate::fsutil::create_secret(&k, v.to_string().as_bytes()).unwrap();
+        };
+        // version 2 needs a token reference, not a seed
+        v["version"] = 2.into();
+        put(&v);
+        assert!(Store::open(&d, false)
+            .err()
+            .unwrap()
+            .contains("do not match"));
+        v["version"] = 3.into();
+        put(&v);
+        assert!(Store::open(&d, false)
+            .err()
+            .unwrap()
+            .contains("unsupported"));
+        // a version-2 file with a token reference opens WITHOUT the token
+        // (read-only use never needs it) and fails cleanly only on signing
+        v["version"] = 2.into();
+        let seed = v["ed25519_seed"].take();
+        v.as_object_mut().unwrap().remove("ed25519_seed");
+        let pk = crate::Ed25519Signer::public_key(&crate::SeedSigner::new(
+            &parse_seed(seed.as_str().unwrap()).unwrap(),
+        ));
+        v["ed25519_pkcs11"] = serde_json::json!({
+            "module": "/nonexistent/libtoken.so",
+            "token": "t",
+            "key": "k",
+            "public_key": to_hex(&pk),
+        });
+        put(&v);
+        let s = Store::open(&d, false).unwrap();
+        assert!(s.key_location().contains("PKCS#11"));
+        assert!(s.verify().problems.is_empty());
+        drop(s);
+        let mut s = Store::open(&d, true).unwrap();
+        std::env::set_var("MNZ_PKCS11_PIN", "0000");
+        let e = s.checkpoint().unwrap_err();
+        assert!(e.contains("PKCS#11"), "{e}");
+        assert!(s.checkpoints().is_empty()); // nothing half-written
     }
 }

@@ -9,6 +9,12 @@
 //! * The protocol is JSON lines: the client sends one [`Submission`] per
 //!   line, the server answers one [`Reply`] per line after the event is on
 //!   disk (fsync), so "accepted" means durable.
+//! * **Revocation:** an optional CRL file (PEM, one or more CRLs signed by
+//!   the CA). The server re-reads its CA, certificate, key and CRL when they
+//!   change, without a restart; open connections re-check their client
+//!   certificate against the new CRL (and every `cert_recheck`), so a
+//!   revoked or expired certificate is cut off mid-connection. A CRL past its
+//!   `nextUpdate` refuses everyone (fail closed): keep it fresh.
 //! * Abuse limits: a cap on concurrent connections, a per-connection rate
 //!   (the server slows the sender down rather than dropping events), a cap on
 //!   rejections per connection, handshake and idle timeouts, and the store's
@@ -21,13 +27,16 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::pki_types::{
+    CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName, UnixTime,
+};
+use rustls::server::danger::ClientCertVerifier;
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection};
 use rustls::{StreamOwned, ALL_VERSIONS};
@@ -77,19 +86,106 @@ fn roots(ca: &Path) -> Result<RootCertStore, String> {
     Ok(roots)
 }
 
-/// Server side: our certificate + key, and the CA that client certs must
-/// chain to.
-pub fn server_config(ca: &Path, cert: &Path, key: &Path) -> Result<Arc<ServerConfig>, String> {
-    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots(ca)?), provider())
-        .build()
-        .map_err(|e| format!("client verifier: {e}"))?;
+/// All CRLs in a PEM file (at least one).
+pub fn load_crls(path: &Path) -> Result<Vec<CertificateRevocationListDer<'static>>, String> {
+    let crls = CertificateRevocationListDer::pem_file_iter(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if crls.is_empty() {
+        return Err(format!("{}: no CRLs found", path.display()));
+    }
+    Ok(crls)
+}
+
+/// The server's TLS files: re-read whenever one of them changes.
+#[derive(Clone, Debug)]
+pub struct TlsFiles {
+    /// CA that client certificates must chain to
+    pub ca: PathBuf,
+    /// server certificate chain and key
+    pub cert: PathBuf,
+    pub key: PathBuf,
+    /// optional CRLs from the CA
+    pub crl: Option<PathBuf>,
+}
+
+impl TlsFiles {
+    fn paths(&self) -> Vec<&Path> {
+        let mut v = vec![self.ca.as_path(), self.cert.as_path(), self.key.as_path()];
+        v.extend(self.crl.as_deref());
+        v
+    }
+
+    /// Cheap change detection: length + modification time of each file.
+    fn fingerprint(&self) -> Vec<Option<(u64, std::time::SystemTime)>> {
+        self.paths()
+            .iter()
+            .map(|p| {
+                std::fs::metadata(p)
+                    .ok()
+                    .and_then(|m| Some((m.len(), m.modified().ok()?)))
+            })
+            .collect()
+    }
+}
+
+/// One loaded generation of the server's TLS material.
+pub struct TlsState {
+    pub config: Arc<ServerConfig>,
+    verifier: Arc<dyn ClientCertVerifier>,
+    generation: u64,
+}
+
+fn client_verifier(files: &TlsFiles) -> Result<Arc<dyn ClientCertVerifier>, String> {
+    let mut b =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(roots(&files.ca)?), provider());
+    if let Some(crl) = &files.crl {
+        // a stale CRL is an error, not "not revoked": fail closed
+        b = b.with_crls(load_crls(crl)?).enforce_revocation_expiration();
+    }
+    b.build().map_err(|e| format!("client verifier: {e}"))
+}
+
+/// Load the server's TLS material.
+pub fn load_server_tls(files: &TlsFiles) -> Result<TlsState, String> {
+    let verifier = client_verifier(files)?;
     let cfg = ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&tls13_only())
         .map_err(|e| e.to_string())?
-        .with_client_cert_verifier(verifier)
-        .with_single_cert(load_certs(cert)?, load_key(key)?)
+        .with_client_cert_verifier(verifier.clone())
+        .with_single_cert(load_certs(&files.cert)?, load_key(&files.key)?)
         .map_err(|e| format!("server certificate: {e}"))?;
-    Ok(Arc::new(cfg))
+    Ok(TlsState {
+        config: Arc::new(cfg),
+        verifier,
+        generation: 0,
+    })
+}
+
+/// Server side: our certificate + key, and the CA that client certs must
+/// chain to (no CRL).
+pub fn server_config(ca: &Path, cert: &Path, key: &Path) -> Result<Arc<ServerConfig>, String> {
+    let files = TlsFiles {
+        ca: ca.into(),
+        cert: cert.into(),
+        key: key.into(),
+        crl: None,
+    };
+    Ok(load_server_tls(&files)?.config)
+}
+
+/// Is this client chain still acceptable now (revocation, expiry)? Runs the
+/// same verifier as the handshake.
+fn still_valid(
+    verifier: &dyn ClientCertVerifier,
+    chain: &[CertificateDer<'static>],
+) -> Result<(), String> {
+    let (ee, rest) = chain.split_first().ok_or("no client certificate")?;
+    verifier
+        .verify_client_cert(ee, rest, UnixTime::now())
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 /// Client side: the CA the server cert must chain to, and our cert + key.
@@ -207,6 +303,11 @@ pub struct IngestConfig {
     pub checkpoint_every: u64,
     /// ... or this often, if anything new arrived (0 = never)
     pub checkpoint_interval: Duration,
+    /// how often to look for changed TLS files (CA, cert, key, CRL)
+    pub reload_interval: Duration,
+    /// re-check each open connection's client certificate this often (and
+    /// at once after a reload)
+    pub cert_recheck: Duration,
 }
 
 impl Default for IngestConfig {
@@ -220,6 +321,8 @@ impl Default for IngestConfig {
             idle_timeout: Duration::from_secs(300),
             checkpoint_every: 1000,
             checkpoint_interval: Duration::from_secs(60),
+            reload_interval: Duration::from_secs(5),
+            cert_recheck: Duration::from_secs(60),
         }
     }
 }
@@ -324,29 +427,42 @@ impl Bucket {
     }
 }
 
+type SharedTls = Arc<RwLock<Arc<TlsState>>>;
+
+fn current(tls: &SharedTls) -> Arc<TlsState> {
+    match tls.read() {
+        Ok(g) => g.clone(),
+        Err(p) => p.into_inner().clone(),
+    }
+}
+
 fn handle(
     tcp: TcpStream,
-    tls: Arc<ServerConfig>,
+    tls: SharedTls,
     jobs: mpsc::Sender<Job>,
     cfg: &IngestConfig,
 ) -> Result<(), String> {
     tcp.set_read_timeout(Some(cfg.handshake_timeout))
         .and_then(|_| tcp.set_write_timeout(Some(cfg.handshake_timeout)))
         .map_err(|e| e.to_string())?;
-    let conn = ServerConnection::new(tls).map_err(|e| e.to_string())?;
+    let at_start = current(&tls);
+    let mut checked = (at_start.generation, Instant::now());
+    let conn = ServerConnection::new(at_start.config.clone()).map_err(|e| e.to_string())?;
+    drop(at_start);
     let mut s = StreamOwned::new(conn, tcp);
     while s.conn.is_handshaking() {
         s.conn
             .complete_io(&mut s.sock)
             .map_err(|e| format!("handshake: {e}"))?;
     }
-    let peer = s
+    let chain: Vec<CertificateDer<'static>> = s
         .conn
         .peer_certificates()
-        .and_then(|c| c.first())
         .ok_or("no client certificate")?
-        .clone()
-        .into_owned();
+        .iter()
+        .map(|c| c.clone().into_owned())
+        .collect();
+    let peer = chain.first().ok_or("no client certificate")?.clone();
     s.sock
         .set_read_timeout(Some(cfg.idle_timeout))
         .and_then(|_| s.sock.set_write_timeout(Some(cfg.idle_timeout)))
@@ -363,6 +479,25 @@ fn handle(
         if line.trim().is_empty() {
             continue;
         }
+        // a certificate revoked (new CRL) or expired since the handshake is
+        // cut off before its next line reaches the log
+        let now_tls = current(&tls);
+        if now_tls.generation != checked.0 || checked.1.elapsed() >= cfg.cert_recheck {
+            if let Err(e) = still_valid(&*now_tls.verifier, &chain) {
+                let reply = Reply::from_outcome(Ok(Outcome::Rejected(format!(
+                    "client certificate no longer valid: {e}"
+                ))));
+                let text = serde_json::to_string(&reply).map_err(|e| e.to_string())?;
+                let w = r.get_mut();
+                let _ = w
+                    .write_all(text.as_bytes())
+                    .and_then(|_| w.write_all(b"\n"))
+                    .and_then(|_| w.flush());
+                return Err(format!("closed: client certificate no longer valid: {e}"));
+            }
+            checked = (now_tls.generation, Instant::now());
+        }
+        drop(now_tls);
         // slow the sender down instead of dropping its events (no-op when
         // a token is available)
         std::thread::sleep(bucket.take(Instant::now()));
@@ -391,21 +526,32 @@ fn handle(
 }
 
 /// Run the ingest server until the listener fails. Sends the bound address
-/// on `ready` once listening (useful with port 0).
+/// on `ready` once listening (useful with port 0). The TLS files are loaded
+/// now (an error here is fatal) and reloaded whenever they change.
 pub fn serve(
     store: Store,
     listen: &str,
-    tls: Arc<ServerConfig>,
+    files: TlsFiles,
     cfg: IngestConfig,
     ready: Option<mpsc::Sender<SocketAddr>>,
     log: impl Fn(&str) + Send + Sync + 'static,
 ) -> Result<(), String> {
+    let tls: SharedTls = Arc::new(RwLock::new(Arc::new(load_server_tls(&files)?)));
     let listener = TcpListener::bind(listen).map_err(|e| format!("{listen}: {e}"))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let log = Arc::new(log);
     log(&format!(
-        "listening on {addr} (TLS 1.3, client certificates required)"
+        "listening on {addr} (TLS 1.3, client certificates required{})",
+        if files.crl.is_some() {
+            ", CRL checked"
+        } else {
+            ""
+        }
     ));
+    {
+        let (tls, log, every) = (tls.clone(), log.clone(), cfg.reload_interval);
+        std::thread::spawn(move || reloader(files, tls, every, move |m| log(m)));
+    }
     if let Some(r) = ready {
         let _ = r.send(addr);
     }
@@ -447,6 +593,37 @@ pub fn serve(
 // --------------------------------- client ---------------------------------
 
 type ClientStream = BufReader<StreamOwned<ClientConnection, TcpStream>>;
+
+/// Watch the TLS files; on a change, load them and swap them in. A load that
+/// fails keeps the previous material (and says so loudly).
+fn reloader(files: TlsFiles, tls: SharedTls, every: Duration, log: impl Fn(&str)) {
+    let mut seen = files.fingerprint();
+    loop {
+        std::thread::sleep(every.max(Duration::from_millis(50)));
+        let now = files.fingerprint();
+        if now == seen {
+            continue;
+        }
+        seen = now;
+        match load_server_tls(&files) {
+            Ok(mut st) => {
+                let mut g = match tls.write() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                st.generation = g.generation + 1;
+                log(&format!(
+                    "TLS files changed: reloaded (generation {}); open connections re-check their certificates",
+                    st.generation
+                ));
+                *g = Arc::new(st);
+            }
+            Err(e) => log(&format!(
+                "TLS RELOAD FAILED, still using the previous files: {e}"
+            )),
+        }
+    }
+}
 
 /// A reconnecting mTLS client: one line out, one [`Reply`] back.
 pub struct Client {

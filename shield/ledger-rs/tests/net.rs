@@ -12,11 +12,12 @@ use std::time::{Duration, Instant};
 
 use mnz1996_ledger::agent::Agent;
 use mnz1996_ledger::bundle::to_hex;
-use mnz1996_ledger::net::{client_config, serve, server_config, Client, IngestConfig};
+use mnz1996_ledger::net::{client_config, serve, Client, IngestConfig, TlsFiles};
 use mnz1996_ledger::store::Store;
 use rcgen::{
-    BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose,
+    BasicConstraints, CertificateParams, CertificateRevocationListParams, ExtendedKeyUsagePurpose,
+    IsCa, Issuer, KeyIdMethod, KeyPair, KeyUsagePurpose, RevocationReason, RevokedCertParams,
+    SerialNumber,
 };
 
 fn dir(name: &str) -> PathBuf {
@@ -53,6 +54,41 @@ fn new_ca() -> Ca {
     }
 }
 
+/// A fixed serial number per test certificate name, so a CRL can name it.
+fn serial_for(name: &str) -> u64 {
+    name.bytes().fold(1469598103934665603u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(1099511628211)
+    }) >> 1
+}
+
+/// A CRL from `ca` revoking these certificates, valid until `until_year`.
+fn crl_pem(ca: &Ca, revoked: &[&str], until_year: i32) -> String {
+    let p = CertificateRevocationListParams {
+        this_update: rcgen::date_time_ymd(2020, 1, 1),
+        next_update: rcgen::date_time_ymd(until_year, 1, 1),
+        crl_number: SerialNumber::from(1u64),
+        issuing_distribution_point: None,
+        revoked_certs: revoked
+            .iter()
+            .map(|n| RevokedCertParams {
+                serial_number: SerialNumber::from(serial_for(n)),
+                revocation_time: rcgen::date_time_ymd(2020, 1, 1),
+                reason_code: Some(RevocationReason::KeyCompromise),
+                invalidity_date: None,
+            })
+            .collect(),
+        key_identifier_method: KeyIdMethod::Sha256,
+    };
+    p.signed_by(&ca.issuer).unwrap().pem().unwrap()
+}
+
+/// Replace a file atomically (write + rename), as an operator's tool would.
+fn replace(path: &Path, text: &str) {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, text).unwrap();
+    fs::rename(&tmp, path).unwrap();
+}
+
 /// (cert pem path, key pem path) for a leaf issued by `ca`.
 fn leaf(
     ca: &Ca,
@@ -64,6 +100,7 @@ fn leaf(
 ) -> (PathBuf, PathBuf) {
     let key = KeyPair::generate().unwrap();
     let mut p = CertificateParams::new(vec![dns.to_string()]).unwrap();
+    p.serial_number = Some(SerialNumber::from(serial_for(name)));
     p.extended_key_usages = vec![if client {
         ExtendedKeyUsagePurpose::ClientAuth
     } else {
@@ -85,6 +122,8 @@ fn leaf(
 
 struct Env {
     d: PathBuf,
+    ca_issuer: Ca,
+    crl: PathBuf,
     store: PathBuf,
     ca: PathBuf,
     addr: SocketAddr,
@@ -106,6 +145,10 @@ fn eventually(what: &str, cond: impl Fn() -> bool) {
 }
 
 fn start(name: &str, cfg: IngestConfig) -> Env {
+    start_with(name, cfg, false)
+}
+
+fn start_with(name: &str, cfg: IngestConfig, with_crl: bool) -> Env {
     let d = dir(name);
     let ca = new_ca();
     let ca_path = d.join("ca.pem");
@@ -125,13 +168,22 @@ fn start(name: &str, cfg: IngestConfig) -> Env {
     s.register_host("acme", "web-1", &to_hex(&pk)).unwrap();
     drop(s);
 
-    let tls = server_config(&ca_path, &server.0, &server.1).unwrap();
+    let crl = d.join("crl.pem");
+    fs::write(&crl, crl_pem(&ca, &[], 2100)).unwrap();
+    let files = TlsFiles {
+        ca: ca_path.clone(),
+        cert: server.0.clone(),
+        key: server.1.clone(),
+        crl: with_crl.then(|| crl.clone()),
+    };
     let st = Store::open(&store, true).unwrap();
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || serve(st, "127.0.0.1:0", tls, cfg, Some(tx), |_| {}));
+    std::thread::spawn(move || serve(st, "127.0.0.1:0", files, cfg, Some(tx), |_| {}));
     let addr = rx.recv_timeout(Duration::from_secs(10)).unwrap();
     Env {
         d,
+        ca_issuer: ca,
+        crl,
         store,
         ca: ca_path,
         addr,
@@ -447,4 +499,120 @@ fn agent_to_ingest_over_the_network_with_the_real_binaries() {
     // after the server stops, the lock is gone
     run(ledger, &["checkpoint", "--store", &p(&store)]);
     let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn revoked_certificates_are_cut_off_without_a_restart() {
+    let e = start_with(
+        "crl",
+        IngestConfig {
+            reload_interval: Duration::from_millis(50),
+            ..Default::default()
+        },
+        true,
+    );
+    let lines = agent_lines(&e, 3);
+    let mut a = client(&e, &e.good);
+    assert_eq!(a.send(&lines[0]).unwrap().result, "accepted");
+
+    // the CA revokes web-1's certificate (key compromise): the OPEN
+    // connection is cut off before its next line reaches the log ...
+    replace(&e.crl, &crl_pem(&e.ca_issuer, &["web1"], 2100));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match a.send(&lines[0]) {
+            Ok(r) if r.result == "already_logged" => {} // reload not seen yet
+            Ok(r) => {
+                assert_eq!(r.result, "rejected");
+                assert!(r.reason.unwrap().contains("no longer valid"));
+                break;
+            }
+            Err(_) => break, // already disconnected and refused on reconnect
+        }
+        assert!(Instant::now() < deadline, "revocation never took effect");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // ... and it cannot connect again
+    assert!(client(&e, &e.good).send(&lines[1]).is_err());
+    let count = || {
+        fs::read_to_string(e.store.join("events.jsonl"))
+            .unwrap()
+            .lines()
+            .filter(|l| l.contains("\"log.line\""))
+            .count()
+    };
+    assert_eq!(
+        count(),
+        1,
+        "nothing from the revoked certificate after revocation"
+    );
+
+    // other certificates are unaffected (web-2 connects; its claim to be
+    // web-1 is still refused by the identity check)
+    let mut b = client(&e, &e.other_host);
+    assert_eq!(b.send(&lines[1]).unwrap().result, "rejected");
+
+    // a corrupt CRL file does not lift revocations: the previous one stays
+    replace(
+        &e.crl,
+        "-----BEGIN X509 CRL-----\ngarbage\n-----END X509 CRL-----\n",
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(client(&e, &e.good).send(&lines[1]).is_err());
+    assert_eq!(
+        client(&e, &e.other_host).send(&lines[1]).unwrap().result,
+        "rejected"
+    );
+
+    // a CRL past its nextUpdate refuses everyone (fail closed)
+    replace(&e.crl, &crl_pem(&e.ca_issuer, &[], 2021));
+    eventually("a stale CRL refuses every client", || {
+        client(&e, &e.other_host).send(&lines[1]).is_err()
+    });
+    // a fresh CRL without web-1 lets it back in
+    replace(&e.crl, &crl_pem(&e.ca_issuer, &[], 2100));
+    eventually("a fresh CRL is picked up", || {
+        client(&e, &e.good)
+            .send(&lines[1])
+            .is_ok_and(|r| r.result == "accepted")
+    });
+    let _ = fs::remove_dir_all(&e.d);
+}
+
+#[test]
+fn a_certificate_that_expires_mid_connection_is_cut_off() {
+    let e = start_with(
+        "expiry",
+        IngestConfig {
+            cert_recheck: Duration::from_millis(100),
+            ..Default::default()
+        },
+        false,
+    );
+    // a client certificate valid for only a few more seconds
+    let key = KeyPair::generate().unwrap();
+    let mut p = CertificateParams::new(vec!["web-1.acme.mnz".to_string()]).unwrap();
+    p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let now = time::OffsetDateTime::now_utc();
+    p.not_before = now - time::Duration::hours(1);
+    p.not_after = now + time::Duration::seconds(3);
+    let cert = p.signed_by(&key, &e.ca_issuer.issuer).unwrap();
+    let (c, k) = (e.d.join("short.pem"), e.d.join("short-key.pem"));
+    fs::write(&c, cert.pem()).unwrap();
+    write_secret(&k, &key.serialize_pem());
+    let lines = agent_lines(&e, 1);
+    let mut a = client(&e, &(c, k));
+    assert_eq!(a.send(&lines[0]).unwrap().result, "accepted");
+    std::thread::sleep(Duration::from_secs(4));
+    // same connection, no reload: the periodic re-check catches the expiry
+    let r = a.send(&lines[0]);
+    assert!(
+        r.as_ref().map_or(true, |r| r.result == "rejected"
+            && r.reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("no longer valid")),
+        "{r:?}"
+    );
+    let _ = fs::remove_dir_all(&e.d);
 }

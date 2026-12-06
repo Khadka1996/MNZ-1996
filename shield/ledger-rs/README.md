@@ -150,6 +150,7 @@ mnz-ledger prove --store log/ --from-size "$(mnz-witness size --dir w/)" \
   | mnz-witness observe --dir w/ - | mnz-ledger add-cosig --store log/ -
 mnz-ledger verify-store --store log/                 # full self-audit
 mnz-ledger silence --store log/ --max-silence 300    # hosts that went quiet
+mnz-ledger revoke-host --store log/ --tenant acme --host web-1 --reason "stolen"
 ```
 
 ### `mnz-ledger` — persistent store
@@ -172,6 +173,7 @@ Admission rules, applied when an event arrives and re-checked by
 | Exact re-send of the last event (agent restart) | no-op, not logged twice |
 | Sequence number jumps forward | accepted, **gap** stays visible in `verify-store` |
 | Reserved ids (`@…`) or event types (`ledger.*`), oversize fields | **rejected** |
+| Revoked host (`revoke-host`), signed or not | **rejected** until re-enrolled with a never-used key |
 
 Every rejection is appended to the log as a `ledger.rejected` event, so
 forgery attempts become evidence instead of disappearing.
@@ -279,19 +281,76 @@ mnz-agent run --state agent.json --file /var/log/auth.log --follow \
 mTLS protects the transport and who may connect. It does not replace the
 agent's event signatures, which are still checked on every event.
 
+### Revocation: a stolen host
+
+Two independent switches, both exercised in `demo-network.sh`:
+
+```bash
+# 1. the certificate (takes effect within seconds, no restart):
+./dev-certs.sh pki revoke web-1          # adds it to pki/crl.pem (signed by the CA)
+#    mnz-ingest ... --crl pki/crl.pem     re-reads the CRL, refuses new handshakes
+#    and cuts off the certificate's OPEN connections before their next line.
+
+# 2. the enrolment in the ledger (the agent key may be stolen too):
+mnz-ledger revoke-host --store log/ --tenant acme --host web-1 --reason "host compromised"
+#    a logged, checkpointed event; from then on the host's events are refused,
+#    signed or not. Re-enrol a rebuilt host with a NEW agent key (old keys
+#    are refused for good) and a new certificate.
+```
+
+`mnz-ingest` also re-reads its CA, certificate and key when they change, so
+short-lived server certificates can be renewed in place. If a reload fails
+(e.g. a corrupt CRL), the previous files stay in force and the failure is
+logged; a revocation is never silently lifted. A CRL past its `nextUpdate`
+refuses every client (fail closed): reissue it on time (`dev-certs.sh DIR crl`).
+
+### Keys in an HSM (PKCS#11)
+
+The log's Ed25519 key and a witness's key can be generated **inside** a
+PKCS#11 token (network/USB HSM, smart card, cloud HSM, SoftHSM2 for tests).
+The private key is created non-extractable and never leaves the token.
+
+```bash
+export MNZ_PKCS11_PIN_FILE=/etc/mnz/pin       # mode 0600; or MNZ_PKCS11_PIN
+mnz-ledger init --store log/ \
+  --pkcs11-module /usr/lib/softhsm/libsofthsm2.so --pkcs11-token mnz --pkcs11-key log-2026
+mnz-witness init --dir w/ --log-key-id KEYID \
+  --pkcs11-module /usr/lib/softhsm/libsofthsm2.so --pkcs11-token wit --pkcs11-key witness-a
+```
+
+- `keys.json` then holds the token reference and the pinned public key, not
+  the Ed25519 secret. Commands that only read (`verify-store`, `prove`,
+  `pubkey`, `size`) never touch the token or need the PIN.
+- Every signature from the token is verified against the pinned public key
+  before use, and the key is self-tested when first opened: a swapped key or
+  a faulty token stops signing instead of publishing bad checkpoints.
+- A failed signing writes nothing (no half checkpoint, the witness does not
+  move); a lost session is reopened once.
+- The PIN is never accepted on the command line (other users could read it
+  in the process list), and a PIN file readable by others is refused.
+- Tested against SoftHSM2 in CI (`tests/hsm.rs`): generation, signing,
+  offline verification, non-extractability, wrong PIN, loose PIN file, key
+  swap, duplicate labels.
+- **The ML-DSA half stays in `keys.json`** for now: the CI token (SoftHSM
+  2.6) has no ML-DSA. Since a checkpoint needs both signatures, the key file
+  alone no longer lets anyone forge checkpoints, but quantum-safe forgery
+  resistance still rests on that file. Choose the key location at `init`;
+  moving an existing log to a new key needs log-key rotation (not built yet).
+
 ### Honest limits of these MVPs
 
-- **Certificate revocation is not checked** (no CRL/OCSP). Short-lived client
-  certificates (1 day from `dev-certs.sh`) limit the damage; the server does
-  not itself refuse long-lived certificates.
-- `register-host` needs the store's write lock, so enrolling a host means
-  briefly stopping `mnz-ingest`.
+- Revocation is by CRL file (no OCSP), and the server does not itself refuse
+  long-lived certificates: issue short ones (1 day from `dev-certs.sh`).
+- `register-host` and `revoke-host` need the store's write lock, so they
+  mean briefly stopping `mnz-ingest` (the CRL side needs no restart).
+- No log-key rotation yet: a log's keys are fixed at `init`.
 - One ingest process per store; no high availability yet.
-- Signing keys are files (mode 0600), **not an HSM/TPM**. The seed buffers
-  this code holds are wiped with `zeroize`, but intermediate copies (JSON
-  parsing, inside the crypto libraries) are not guaranteed to be. Copies of
-  an overwritten seed can also survive on disk blocks or in backups; forward
-  security assumes they do not.
+- Keys in files (the default, the ML-DSA half, and agent keys) are mode
+  0600, not hardware-protected. The seed buffers this code holds are wiped
+  with `zeroize`, but intermediate copies (JSON parsing, inside the crypto
+  libraries) are not guaranteed to be. Copies of an overwritten seed can also
+  survive on disk blocks or in backups; forward security assumes they do not.
+  Agent keys in a TPM are not built yet.
 - **Gossip has no network transport yet:** heads are files you move over
   your own channel (or a shared directory), and there is no peer discovery.
   A split view is caught only once deceived and honest witnesses actually
@@ -310,7 +369,6 @@ agent's event signatures, which are still checked on every event.
 EXPERIMENTAL — not for production use. In place: hash-integrity, Ed25519
 checkpoints, hybrid Ed25519 + ML-DSA checkpoints, RFC 6962 inclusion and
 consistency proofs, Wycheproof-tested signature verification, the offline
-verifier CLI, and MVPs of the persistent store, mTLS network ingest, the host
-agent and witnesses with gossip.
-Keys here live in memory for tests; in production they belong in an HSM/TPM/KMS
-and rotate (KEY-MANAGEMENT.md).
+verifier CLI, and MVPs of the persistent store, mTLS network ingest with
+revocation, the host agent, witnesses with gossip, and PKCS#11 (HSM) keys for
+the log and witnesses. Key rotation is not built yet (KEY-MANAGEMENT.md).

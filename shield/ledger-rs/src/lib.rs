@@ -25,6 +25,8 @@ pub mod agent;
 pub mod cli;
 #[cfg(feature = "tools")]
 pub(crate) mod fsutil;
+#[cfg(feature = "tools")]
+pub mod keys;
 #[cfg(feature = "net")]
 pub mod net;
 #[cfg(feature = "tools")]
@@ -597,9 +599,37 @@ impl Ledger {
 /// Hybrid algorithm identifier (Ed25519 + ML-DSA-65).
 pub const ALG_HYBRID_ED25519_MLDSA65: &str = "ed25519+ml-dsa-65";
 
+/// Something that holds an Ed25519 private key and signs with it: a seed in
+/// memory ([`SeedSigner`]) or a key that never leaves a hardware token
+/// (PKCS#11, in the tools). Implementations sign `msg` exactly as given
+/// (pure Ed25519, RFC 8032).
+pub trait Ed25519Signer: Send {
+    fn public_key(&self) -> [u8; 32];
+    fn sign(&self, msg: &[u8]) -> Result<[u8; 64], String>;
+}
+
+/// An Ed25519 key held in memory, from a 32-byte secret seed.
+pub struct SeedSigner(SigningKey);
+
+impl SeedSigner {
+    pub fn new(seed: &[u8; 32]) -> Self {
+        SeedSigner(SigningKey::from_bytes(seed))
+    }
+}
+
+impl Ed25519Signer for SeedSigner {
+    fn public_key(&self) -> [u8; 32] {
+        self.0.verifying_key().to_bytes()
+    }
+    fn sign(&self, msg: &[u8]) -> Result<[u8; 64], String> {
+        Ok(self.0.sign(msg).to_bytes())
+    }
+}
+
 /// Holds both an Ed25519 key and an ML-DSA-65 key, and issues hybrid checkpoints.
 pub struct HybridCheckpointSigner {
-    ed: SigningKey,
+    ed: Box<dyn Ed25519Signer>,
+    ed_pub: [u8; 32],
     ml_sk: ml_dsa_65::PrivateKey,
     ml_pk_bytes: Vec<u8>,
 }
@@ -609,9 +639,15 @@ impl HybridCheckpointSigner {
     /// for ML-DSA), so a signer restarts with the same keys. The two seeds
     /// must be independent random values; store them like private keys.
     pub fn from_seeds(ed_seed: &[u8; 32], mldsa_seed: &[u8; 32]) -> Self {
-        let ed = SigningKey::from_bytes(ed_seed);
+        Self::with_ed25519(Box::new(SeedSigner::new(ed_seed)), mldsa_seed)
+    }
+
+    /// The Ed25519 half from any [`Ed25519Signer`] (e.g. a hardware token),
+    /// the ML-DSA half from a seed.
+    pub fn with_ed25519(ed: Box<dyn Ed25519Signer>, mldsa_seed: &[u8; 32]) -> Self {
         let (ml_pk, ml_sk) = ml_dsa_65::KG::keygen_from_seed(mldsa_seed);
         Self {
+            ed_pub: ed.public_key(),
             ed,
             ml_sk,
             ml_pk_bytes: ml_pk.into_bytes().to_vec(),
@@ -620,41 +656,48 @@ impl HybridCheckpointSigner {
 
     /// The key-ID this signer stamps into hybrid checkpoints.
     pub fn key_id(&self) -> Hash {
-        key_id(
-            ALG_HYBRID_ED25519_MLDSA65,
-            &self.ed25519_public_key(),
-            &self.ml_pk_bytes,
-        )
+        key_id(ALG_HYBRID_ED25519_MLDSA65, &self.ed_pub, &self.ml_pk_bytes)
     }
 
     pub fn ed25519_public_key(&self) -> [u8; 32] {
-        self.ed.verifying_key().to_bytes()
+        self.ed_pub
     }
 
     pub fn mldsa_public_key(&self) -> Vec<u8> {
         self.ml_pk_bytes.clone()
     }
 
-    pub fn sign(&self, mut checkpoint: Checkpoint) -> HybridSignedCheckpoint {
-        checkpoint.key_id = key_id(
-            &checkpoint.alg,
-            &self.ed25519_public_key(),
-            &self.ml_pk_bytes,
-        );
+    /// Sign a checkpoint. Fails only if the Ed25519 signer fails (e.g. a
+    /// hardware token is unreachable) or returns a signature that does not
+    /// verify under its public key; nothing unverified is ever returned.
+    pub fn try_sign(&self, mut checkpoint: Checkpoint) -> Result<HybridSignedCheckpoint, String> {
+        checkpoint.key_id = key_id(&checkpoint.alg, &self.ed_pub, &self.ml_pk_bytes);
         let msg = checkpoint.signing_bytes();
-        let ed_sig = self.ed.sign(&msg).to_bytes();
+        let ed_sig = self.ed.sign(&msg)?;
+        if !verify_ed25519_sig(&self.ed_pub, &msg, &ed_sig) {
+            return Err("the Ed25519 signer returned a signature that does not verify".into());
+        }
         // ML-DSA sign with empty context (the message is already domain-tagged).
         let ml_sig = self
             .ml_sk
             .try_sign(&msg, b"")
-            .expect("ml-dsa signing failed");
-        HybridSignedCheckpoint {
+            .map_err(|e| format!("ml-dsa signing failed: {e}"))?;
+        Ok(HybridSignedCheckpoint {
             checkpoint,
-            ed25519_pub: self.ed25519_public_key(),
+            ed25519_pub: self.ed_pub,
             ed25519_sig: ed_sig,
             mldsa_pub: self.ml_pk_bytes.clone(),
             mldsa_sig: ml_sig.to_vec(),
-        }
+        })
+    }
+
+    /// [`try_sign`](Self::try_sign) for in-memory keys, which cannot fail.
+    ///
+    /// # Panics
+    /// If an external Ed25519 signer fails; use `try_sign` with those.
+    pub fn sign(&self, checkpoint: Checkpoint) -> HybridSignedCheckpoint {
+        self.try_sign(checkpoint)
+            .expect("checkpoint signing failed")
     }
 }
 
@@ -1767,5 +1810,48 @@ mod tests {
         // a log checkpoint signature is not a witness cosignature
         let log_sig = signer.sign(cp.clone()).signature;
         assert!(!verify_witness_sig(&signer.public_key(), &cp, &log_sig));
+    }
+
+    struct BadSigner;
+    impl Ed25519Signer for BadSigner {
+        fn public_key(&self) -> [u8; 32] {
+            SeedSigner::new(&[1; 32]).public_key()
+        }
+        fn sign(&self, msg: &[u8]) -> Result<[u8; 64], String> {
+            // a faulty or swapped token: valid signature, wrong key
+            SeedSigner::new(&[9; 32]).sign(msg)
+        }
+    }
+    struct DownSigner;
+    impl Ed25519Signer for DownSigner {
+        fn public_key(&self) -> [u8; 32] {
+            [0; 32]
+        }
+        fn sign(&self, _: &[u8]) -> Result<[u8; 64], String> {
+            Err("token unreachable".into())
+        }
+    }
+
+    #[test]
+    fn external_signers_are_checked() {
+        let mut led = Ledger::new();
+        led.append(ev(0, "t", "info", "x"));
+        let cp = led.checkpoint_hybrid(1, 1);
+        // the same keys through the trait give the same checkpoint
+        let a = HybridCheckpointSigner::from_seeds(&[1; 32], &[2; 32]);
+        let b = HybridCheckpointSigner::with_ed25519(Box::new(SeedSigner::new(&[1; 32])), &[2; 32]);
+        assert_eq!(a.key_id(), b.key_id());
+        let sb = b.try_sign(cp.clone()).unwrap();
+        assert!(sb.verify() && sb.key_id_ok());
+        assert_eq!(sb.ed25519_sig, a.sign(cp.clone()).ed25519_sig);
+        // a signer whose signatures do not match its public key is refused
+        let bad = HybridCheckpointSigner::with_ed25519(Box::new(BadSigner), &[2; 32]);
+        assert!(bad
+            .try_sign(cp.clone())
+            .unwrap_err()
+            .contains("does not verify"));
+        // a failing signer is an error, not a panic
+        let down = HybridCheckpointSigner::with_ed25519(Box::new(DownSigner), &[2; 32]);
+        assert_eq!(down.try_sign(cp).unwrap_err(), "token unreachable");
     }
 }

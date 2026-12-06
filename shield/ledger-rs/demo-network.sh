@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Network demo: agent -> mnz-send --(mTLS)--> mnz-ingest -> store, then a
-# host tries to send another host's events, and a stranger tries to connect.
+# host tries to send another host's events, a stranger tries to connect, and
+# a stolen host key is revoked (certificate via CRL, enrolment in the ledger).
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --quiet --locked
@@ -15,6 +16,7 @@ say "1. certificates: a private CA, the server, and one client cert per host"
 ./dev-certs.sh "$D/pki" server localhost
 ./dev-certs.sh "$D/pki" client acme web-1
 ./dev-certs.sh "$D/pki" client acme web-2
+./dev-certs.sh "$D/pki" crl
 ./dev-certs.sh "$D/stranger" ca
 ./dev-certs.sh "$D/stranger" client acme web-1
 
@@ -23,11 +25,15 @@ say "2. ledger + enrolled agent"
 KEY=$("$B/mnz-agent" init --state "$D/agent.json" --tenant acme --host web-1 2>/dev/null)
 "$B/mnz-ledger" register-host --store "$D/store" --tenant acme --host web-1 --key "$KEY"
 
-say "3. start mnz-ingest (TLS 1.3, client certificates required)"
-"$B/mnz-ingest" serve --store "$D/store" --listen 127.0.0.1:0 --ca "$D/pki/ca.pem" \
-  --cert "$D/pki/server.pem" --key "$D/pki/server-key.pem" --checkpoint-every 2 2> "$D/ingest.log" &
-PID=$!
-for _ in $(seq 50); do grep -q "listening on" "$D/ingest.log" 2>/dev/null && break; sleep 0.1; done
+say "3. start mnz-ingest (TLS 1.3, client certificates required, CRL checked)"
+start_ingest() {
+  "$B/mnz-ingest" serve --store "$D/store" --listen 127.0.0.1:0 --ca "$D/pki/ca.pem" \
+    --cert "$D/pki/server.pem" --key "$D/pki/server-key.pem" --crl "$D/pki/crl.pem" \
+    --reload-interval 1 --checkpoint-every 2 2> "$D/ingest.log" &
+  PID=$!
+  for _ in $(seq 50); do grep -q "listening on" "$D/ingest.log" 2>/dev/null && break; sleep 0.1; done
+}
+start_ingest
 ADDR=$(sed -n 's/.*listening on \([^ ]*\).*/\1/p' "$D/ingest.log" | head -1)
 echo "listening on $ADDR"
 send() { # cert-dir host
@@ -50,4 +56,31 @@ echo "refused (TLS handshake failed)"
 say "7. the store verifies while the server is running"
 "$B/mnz-ledger" verify-store --store "$D/store"
 grep -c '"ledger.rejected"' "$D/store/events.jsonl" | xargs echo "rejections recorded as evidence:"
-say "network demo complete: only the right certificate could send for web-1"
+
+say "8. INCIDENT: web-1 is compromised. Revoke its certificate: no restart needed"
+cp "$D/agent.json" "$D/stolen-agent.json"      # what the attacker took
+./dev-certs.sh "$D/pki" revoke web-1
+for _ in $(seq 50); do grep -q "reloaded" "$D/ingest.log" && break; sleep 0.1; done
+printf 'attacker: rm -rf /var/log\n' >> "$D/auth.log"
+"$B/mnz-agent" run --state "$D/stolen-agent.json" --file "$D/auth.log" > "$D/stolen.jsonl"
+if send "$D/pki" web-1 < "$D/stolen.jsonl" 2>/dev/null; then echo "NOT REFUSED"; exit 1; fi
+echo "refused: the revoked certificate can no longer connect"
+
+say "9. revoke web-1's enrolment in the ledger too (the agent key is stolen as well)"
+kill "$PID"; wait "$PID" 2>/dev/null || true; PID=""   # revoke-host needs the store lock
+"$B/mnz-ledger" revoke-host --store "$D/store" --tenant acme --host web-1 --reason "host compromised"
+out=$("$B/mnz-ledger" append --store "$D/store" --require-auth < "$D/stolen.jsonl" 2>&1)
+echo "$out"
+echo "$out" | grep -q "accepted 0" || { echo "STOLEN KEY ACCEPTED"; exit 1; }
+
+say "10. re-enrol web-1 after rebuilding it: new agent key, new certificate"
+NEWKEY=$("$B/mnz-agent" init --state "$D/agent2.json" --tenant acme --host web-1 2>/dev/null)
+"$B/mnz-ledger" register-host --store "$D/store" --tenant acme --host web-1 --key "$NEWKEY"
+mv "$D/pki/web-1.pem" "$D/pki/web-1-revoked.pem"
+./dev-certs.sh "$D/pki" client acme web-1
+start_ingest
+ADDR=$(sed -n 's/.*listening on \([^ ]*\).*/\1/p' "$D/ingest.log" | head -1)
+printf 'sshd: Accepted publickey for alice (rebuilt host)\n' > "$D/auth2.log"
+"$B/mnz-agent" run --state "$D/agent2.json" --file "$D/auth2.log" | send "$D/pki" web-1
+"$B/mnz-ledger" verify-store --store "$D/store" 2>&1 | tail -1
+say "network demo complete: only the right certificate could send for web-1, and revocation cut off the stolen one"

@@ -8,23 +8,40 @@
 //! checkpoints signed by the log's own key that cannot both be honest. Anyone
 //! can check that evidence offline (`check_evidence`).
 //!
-//! Directory layout: `witness.key` (seed, mode 0600), `config.json` (pinned
-//! log key-ID), `state.json` (last accepted checkpoint).
+//! Directory layout: `witness.key` (seed or PKCS#11 token reference, mode
+//! 0600), `config.json` (pinned log key-ID), `state.json` (last accepted
+//! checkpoint), `history.jsonl` (every accepted checkpoint).
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::bundle::{from_hex, hash32, to_hex, Bundle, WireCosignature};
-use crate::fsutil::{atomic_write, create_secret, random32, read_secret, Lock};
+use crate::fsutil::{atomic_write, create_secret, read_secret, Lock};
+use crate::keys::{generate_pkcs11, new_seed_hex, parse_seed, KeySource, LazyKey, Pkcs11Ref};
 use crate::store::{StoredCheckpoint, StoredCosig};
-use crate::{agent_public_key, check_progression, witness_sign, Checkpoint, Hash};
+use crate::{check_progression, witness_signing_bytes, Checkpoint, Ed25519Signer, Hash};
 
+/// `witness.key`. Version 1: a seed. Version 2: a key in a PKCS#11 token.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WitnessKey {
     version: u64,
-    seed: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pkcs11: Option<Pkcs11Ref>,
+}
+
+impl WitnessKey {
+    fn source(&self) -> Result<KeySource, String> {
+        match (self.version, &self.seed, &self.pkcs11) {
+            (1, Some(seed), None) => Ok(KeySource::Seed(parse_seed(seed)?)),
+            (2, None, Some(r)) => Ok(KeySource::Pkcs11(r.clone())),
+            (1 | 2, _, _) => Err("version and key fields do not match".into()),
+            _ => Err("unsupported version".into()),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -97,7 +114,7 @@ pub fn check_evidence(e: &Evidence) -> Result<&'static str, String> {
 
 pub struct Witness {
     dir: PathBuf,
-    seed: zeroize::Zeroizing<[u8; 32]>,
+    key: LazyKey,
     pub log_key_id: Hash,
     pub state: Option<StoredCheckpoint>,
     /// every checkpoint this witness ever accepted, oldest first
@@ -153,38 +170,65 @@ pub enum Gossip {
 impl Witness {
     /// Create a witness for the log with this key-ID. Returns its public key.
     pub fn init(dir: &Path, log_key_id: &Hash) -> Result<[u8; 32], String> {
+        Self::init_key(dir, log_key_id, None)
+    }
+
+    /// Like [`init`](Self::init), with the witness key generated inside a
+    /// PKCS#11 token.
+    pub fn init_with_pkcs11(
+        dir: &Path,
+        log_key_id: &Hash,
+        module: &str,
+        token: &str,
+        key: &str,
+    ) -> Result<[u8; 32], String> {
+        Self::init_key(dir, log_key_id, Some((module, token, key)))
+    }
+
+    fn init_key(
+        dir: &Path,
+        log_key_id: &Hash,
+        hsm: Option<(&str, &str, &str)>,
+    ) -> Result<[u8; 32], String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         if dir.join("witness.key").exists() {
             return Err(format!("{} already contains a witness", dir.display()));
         }
-        let seed = random32()?;
-        let key = zeroize::Zeroizing::new(
-            serde_json::to_string(&WitnessKey {
+        let k = match hsm {
+            None => WitnessKey {
                 version: 1,
-                seed: to_hex(&seed[..]),
-            })
-            .map_err(|e| e.to_string())?,
-        );
-        create_secret(&dir.join("witness.key"), key.as_bytes())?;
+                seed: Some(new_seed_hex()?.to_string()),
+                pkcs11: None,
+            },
+            Some((module, token, key)) => WitnessKey {
+                version: 2,
+                seed: None,
+                pkcs11: Some(generate_pkcs11(module, token, key)?),
+            },
+        };
+        let public = LazyKey::new(k.source()?)?.public_key();
+        let text = zeroize::Zeroizing::new(serde_json::to_string(&k).map_err(|e| e.to_string())?);
+        if let Some(seed) = k.seed {
+            drop(zeroize::Zeroizing::new(seed));
+        }
+        create_secret(&dir.join("witness.key"), text.as_bytes())?;
         let cfg = serde_json::to_string(&WitnessConfig {
             version: 1,
             log_key_id: to_hex(log_key_id),
         })
         .map_err(|e| e.to_string())?;
         atomic_write(&dir.join("config.json"), cfg.as_bytes(), false)?;
-        Ok(agent_public_key(&seed))
+        Ok(public)
     }
 
     pub fn open(dir: &Path) -> Result<Witness, String> {
         let lock = Lock::acquire(dir)?;
         let k: WitnessKey = serde_json::from_str(&read_secret(&dir.join("witness.key"))?)
             .map_err(|e| format!("witness.key: {e}"))?;
-        let v = zeroize::Zeroizing::new(from_hex(&k.seed)?);
-        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
-        if v.len() != 32 {
-            return Err("witness.key: seed must be 32 bytes".into());
+        let key = LazyKey::new(k.source().map_err(|e| format!("witness.key: {e}"))?)?;
+        if let Some(seed) = k.seed {
+            drop(zeroize::Zeroizing::new(seed));
         }
-        seed.copy_from_slice(&v);
         let cfg_text = std::fs::read_to_string(dir.join("config.json"))
             .map_err(|e| format!("config.json: {e}"))?;
         let cfg: WitnessConfig =
@@ -216,7 +260,7 @@ impl Witness {
         }
         Ok(Witness {
             dir: dir.to_path_buf(),
-            seed,
+            key,
             log_key_id: hash32(&cfg.log_key_id)?,
             state,
             history,
@@ -225,7 +269,20 @@ impl Witness {
     }
 
     pub fn public_key(&self) -> [u8; 32] {
-        agent_public_key(&self.seed)
+        self.key.public_key()
+    }
+
+    /// Where the witness key lives, for messages.
+    pub fn key_location(&self) -> String {
+        self.key.describe()
+    }
+
+    fn sign(&self, cp: &Checkpoint) -> Result<String, String> {
+        let sig = self
+            .key
+            .sign(&witness_signing_bytes(cp))
+            .map_err(|e| format!("cannot countersign: {e}"))?;
+        Ok(to_hex(&sig))
     }
 
     /// (size, root) of the last accepted checkpoint; (0, empty root) if none.
@@ -240,14 +297,14 @@ impl Witness {
         }
     }
 
-    fn cosign(&self, cp: &Checkpoint) -> StoredCosig {
-        StoredCosig {
+    fn cosign(&self, cp: &Checkpoint) -> Result<StoredCosig, String> {
+        Ok(StoredCosig {
             counter: cp.counter,
             cosignature: WireCosignature {
                 witness_key: to_hex(&self.public_key()),
-                signature: to_hex(&witness_sign(&self.seed, cp)),
+                signature: self.sign(cp)?,
             },
-        }
+        })
     }
 
     /// Consider a bundle from the log. On success the checkpoint becomes the
@@ -270,7 +327,7 @@ impl Witness {
                 .map_err(|e| Rejected(format!("own state: {e}")))?
                 .checkpoint;
             if prev == cp {
-                return Ok(self.cosign(&cp)); // already accepted: cosign again
+                return self.cosign(&cp).map_err(Rejected); // already accepted: cosign again
             }
             // against everything ever accepted, not only the latest: a log
             // that re-signs an old counter differently is caught too
@@ -308,13 +365,16 @@ impl Witness {
                 ))
             })?;
         }
+        // sign before anything is recorded: if the key (token) fails, the
+        // witness has not moved
+        let cosig = self.cosign(&cp).map_err(Rejected)?;
         let line = serde_json::to_string(&sc).map_err(|e| Rejected(e.to_string()))?;
         crate::fsutil::append_line(&self.dir.join("history.jsonl"), &line).map_err(Rejected)?;
         let text = serde_json::to_string_pretty(&sc).map_err(|e| Rejected(e.to_string()))?;
         atomic_write(&self.dir.join("state.json"), text.as_bytes(), false).map_err(Rejected)?;
         self.history.push(sc.clone());
         self.state = Some(sc);
-        Ok(self.cosign(&cp))
+        Ok(cosig)
     }
 
     fn find_contradiction(&self, cp: &Checkpoint, sc: &StoredCheckpoint) -> Option<Evidence> {
@@ -334,15 +394,15 @@ impl Witness {
         &self.history
     }
 
-    /// This witness's signed latest view, for gossip. `None` before the
-    /// first accepted checkpoint.
-    pub fn head(&self) -> Option<WitnessHead> {
-        let sc = self.state.as_ref()?;
-        let cp = sc.to_hybrid().ok()?.checkpoint;
-        Some(WitnessHead {
+    /// This witness's signed latest view, for gossip. An error before the
+    /// first accepted checkpoint, or if the key cannot sign.
+    pub fn head(&self) -> Result<WitnessHead, String> {
+        let sc = self.state.as_ref().ok_or("no checkpoint accepted yet")?;
+        let cp = sc.to_hybrid()?.checkpoint;
+        Ok(WitnessHead {
             witness_key: to_hex(&self.public_key()),
             checkpoint: sc.clone(),
-            signature: to_hex(&witness_sign(&self.seed, &cp)),
+            signature: self.sign(&cp)?,
         })
     }
 
@@ -851,7 +911,7 @@ mod tests {
         h.signature = to_hex(&[0u8; 64]);
         assert!(a.gossip(&h, None).is_err());
         let mut h = good.clone();
-        h.witness_key = to_hex(&agent_public_key(&[9; 32]));
+        h.witness_key = to_hex(&crate::agent_public_key(&[9; 32]));
         assert!(a.gossip(&h, None).is_err());
         let mut h = good.clone();
         h.checkpoint.checkpoint.size += 1;
@@ -861,7 +921,7 @@ mod tests {
         x.observe(&bundle_for(&l, &other, 1, 1, None)).unwrap();
         assert!(a.gossip(&x.head().unwrap(), None).is_err());
         // no state yet: an empty witness has no head
-        assert!(a.head().is_none());
+        assert!(a.head().is_err());
     }
 
     #[test]
@@ -894,5 +954,50 @@ mod tests {
         let t = std::fs::read_to_string(&h).unwrap();
         std::fs::write(&h, t.replacen("\"size\":2", "\"size\":3", 1)).unwrap();
         assert!(Witness::open(&d).is_err());
+    }
+
+    #[test]
+    fn a_witness_whose_token_fails_does_not_move() {
+        let signer = HybridCheckpointSigner::from_seeds(&[1; 32], &[2; 32]);
+        let d = crate::fsutil::test_dir("tokenfail").join("w");
+        Witness::init(&d, &signer.key_id()).unwrap();
+        // swap the seed for a reference to a token that cannot be reached
+        let k = d.join("witness.key");
+        let pk = Witness::open(&d).unwrap().public_key();
+        std::fs::remove_file(&k).unwrap();
+        let v2 = serde_json::json!({
+            "version": 2,
+            "pkcs11": {
+                "module": "/nonexistent/libtoken.so",
+                "token": "t",
+                "key": "k",
+                "public_key": to_hex(&pk),
+            }
+        });
+        crate::fsutil::create_secret(&k, v2.to_string().as_bytes()).unwrap();
+        let mut w = Witness::open(&d).unwrap();
+        assert_eq!(w.public_key(), pk); // known without the token
+        assert!(w.key_location().contains("PKCS#11"));
+        std::env::set_var("MNZ_PKCS11_PIN", "0000");
+        let led = led_with(&["x", "y"]);
+        match w.observe(&bundle_for(&led, &signer, 1, 10, None)) {
+            Err(ObserveError::Rejected(m)) => assert!(m.contains("cannot countersign"), "{m}"),
+            r => panic!("{r:?}"),
+        }
+        // nothing recorded: no state, no history, nothing on disk
+        assert!(w.state.is_none() && w.history().is_empty());
+        assert!(!d.join("state.json").exists());
+        assert!(std::fs::read_to_string(d.join("history.jsonl")).map_or(true, |t| t.is_empty()));
+        assert!(w.head().is_err());
+        // a key file with mismatched version and fields is refused
+        drop(w);
+        std::fs::remove_file(&k).unwrap();
+        let bad = serde_json::json!({ "version": 1, "pkcs11": v2["pkcs11"] });
+        crate::fsutil::create_secret(&k, bad.to_string().as_bytes()).unwrap();
+        assert!(Witness::open(&d).err().unwrap().contains("do not match"));
+        std::fs::remove_file(&k).unwrap();
+        let v9 = serde_json::json!({ "version": 9, "pkcs11": v2["pkcs11"] });
+        crate::fsutil::create_secret(&k, v9.to_string().as_bytes()).unwrap();
+        assert!(Witness::open(&d).err().unwrap().contains("unsupported"));
     }
 }

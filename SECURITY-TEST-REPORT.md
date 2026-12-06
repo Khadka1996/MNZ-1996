@@ -4,8 +4,9 @@
 (`shield/ledger`), Rust core and `mnz-verify` offline verifier
 (`shield/ledger-rs`), as tagged **v0.1.1**; plus, on `main`, the MVPs of the
 persistent store (`mnz-ledger`), host agent (`mnz-agent`), witness
-(`mnz-witness`, with gossip between witnesses) and mTLS network ingest
-(`mnz-ingest`, `mnz-send`): §2b, §2c, §2d.
+(`mnz-witness`, with gossip between witnesses), mTLS network ingest
+(`mnz-ingest`, `mnz-send`), revocation, and log/witness keys in a PKCS#11
+HSM: §2b–§2e.
 **Not in scope:** components that are still design documents (external
 anchoring, policy engine, deception grid, MNZ-1996-HASH). They cannot be tested until
 they exist.
@@ -23,10 +24,10 @@ they exist.
 | Large-tree proofs (up to 100,000 entries) | **1,400 checks, 0 failures** |
 | Wycheproof adversarial signature vectors | **Ed25519 210/210, ML-DSA-65 210/210** |
 | Fuzzing the offline verifier | **10,000+ mutated bundles: 0 crashes, 0 hangs, 0 forgeries accepted** (after fixes) |
-| Mutation testing (`cargo-mutants`) | **every module, 0 unexplained survivors**: core 203 (186 caught, 17 do not compile); store/agent/witness/fsutil/cli 321 (280 caught, 2 timeouts, 35 do not compile); network 81 (69 caught, 11 do not compile); witness with gossip 68 (57 caught, 9 do not compile). Each survivor got a test or was reviewed as equivalent ([§3](#3-bugs-found-and-fixed) #17, #18) |
+| Mutation testing (`cargo-mutants`) | **every module, 0 unexplained survivors**: core 203 (186 caught, 17 do not compile); store/agent/witness/fsutil/cli 321 (280 caught, 2 timeouts, 35 do not compile); network 81 (69 caught, 11 do not compile); witness with gossip 68 (57 caught, 9 do not compile); HSM keys and revocation 148 (96 caught, 39 do not compile, 13 survivors all killed by new tests: re-run of those functions 54, 47 caught, 7 do not compile). Each survivor got a test or was reviewed as equivalent ([§3](#3-bugs-found-and-fixed) #17, #18, #19) |
 | Python ↔ Rust parity | byte-identical on all published vectors |
 | Minimum Rust version | verified on exactly 1.89 (1.89 for `File::try_lock`; dependencies need 1.88) |
-| Dependency vulnerabilities (RustSec + OSV) | **0** across 105 crates (46 without the TLS stack) |
+| Dependency vulnerabilities (RustSec + OSV) | **0** across 112 crates (46 without the TLS and HSM stacks) |
 | Supply-chain policy (`cargo-deny`) | advisories, bans, licenses, sources: **all ok** |
 | Secrets in git history (`gitleaks`) | **0** |
 | Static analysis (`semgrep`, 248 rules; `bandit`; `clippy -D warnings`) | **0 findings** |
@@ -138,6 +139,26 @@ hostile-head section of `fuzz/fuzz_tools.py` (in CI).
 | Forked history with only the deceived witness's cosignature | **Not verified** by an auditor requiring 2 of 3 witnesses |
 | Edited witness history file | **Detected** when the witness starts |
 
+### 2e. Stolen keys, HSM tokens and revocation
+
+Run by `tests/hsm.rs` against a real PKCS#11 token (SoftHSM2, in CI and
+required: the job fails if the token is missing), `tests/net.rs`, store unit
+tests and `demo-network.sh` (in CI).
+
+| Attack | Outcome |
+|---|---|
+| Copy the log's key file to forge checkpoints, with the Ed25519 key in an HSM | **Not enough**: the file has no Ed25519 secret; a checkpoint needs both signatures |
+| Read the private key out of the token | **Refused** by the token (generated sensitive and non-extractable; reading its value fails) |
+| Wrong PIN, no PIN, or a PIN file other users can read | **Nothing signed**, no checkpoint written |
+| Point the key file at another key in the token (key swap) | **Refused**: the key is self-tested against the pinned public key on open, and every signature is checked |
+| Generate a key over an existing label (silent key reuse) | **Refused** |
+| Token unreachable while the witness countersigns | **Witness does not move** (it signs before recording anything) |
+| Stolen client certificate, revoked in the CRL while connected | **Cut off** before its next line, within the reload interval; new handshakes refused |
+| Corrupt CRL written over a good one | **Previous CRL stays in force** (reload failure logged), the revocation is not lifted |
+| CRL past its `nextUpdate` | **Every client refused** (fail closed) |
+| Stolen agent key after `revoke-host` | **Rejected**, signed or unsigned; the revocation is a checkpointed log event |
+| Re-enrol a revoked host with its old (stolen) key | **Refused**: an agent key can be enrolled only once |
+
 ## 3. Bugs found and fixed
 
 Every fix ships with a regression test, so it cannot silently come back.
@@ -162,6 +183,7 @@ Every fix ships with a regression test, so it cannot silently come back.
 | 16 | Medium | **Ledger crash on hostile input:** cutting a rejection reason with `String::truncate` panicked inside a multi-byte character; serde quotes attacker-supplied field names in its errors | code review while adding ingest |
 | 17 | Test gap | 59 of 293 injected bugs in the new store/witness/agent code survived, incl. a removed "sequence went backwards" check | cargo-mutants; 15 tests added, 4 survivors reviewed as equivalent |
 | 18 | Test gap | Network and gossip code: line-length and checkpoint-schedule boundaries, the rate limiter (disabling it went unnoticed on a loaded machine), and a gossip proof with the right size but wrong root | cargo-mutants; logic extracted into unit-tested functions (token bucket, schedule), tests added, 1 survivor reviewed as equivalent |
+| 19 | Test gap | HSM and revocation code: token/key lookup with no match, malformed EC_POINT lengths, key-label limits, keys-file version mismatch, the 300-character revocation reason limit, and the certificate re-check interval | cargo-mutants; EC_POINT parsing and label checks extracted into unit-tested functions, SoftHSM and expiry tests added, 0 survivors on re-run |
 
 ## 4. OWASP-style API checklist (shieldfy/API-Security-Checklist)
 
@@ -178,8 +200,8 @@ today. It is adopted as the acceptance checklist for the ingest API
 | CI & CD (tests, static analysis, dependency checks) | **Yes** | Unit/integration/fuzz/Wycheproof tests, clippy, semgrep, bandit, cargo-audit, cargo-deny, gitleaks |
 | CI & CD: code review, no self-approval | Not yet | Single maintainer; needs branch protection + second reviewer |
 | Monitoring, IDS, alerting | Partly | Rejected events logged as evidence; silent-host and log-truncation detection; no alerting service yet |
-| Secrets management (rotation, HSM) | Partly | No secrets in repo (gitleaks); HSM/rotation designed in KEY-MANAGEMENT.md, not built |
-| Zero trust (mTLS, request signing) | Partly | Checkpoints are signed (hybrid PQ); mTLS planned |
+| Secrets management (rotation, HSM) | Partly | No secrets in repo (gitleaks); log/witness Ed25519 keys can live in a PKCS#11 HSM; PIN never on the command line; log-key rotation not built |
+| Zero trust (mTLS, request signing) | **Yes** (ingest) | mTLS with per-host certificates and CRL revocation; every event signed by the agent; checkpoints signed (hybrid PQ) |
 
 ## 5. What is NOT covered (honest limits)
 
@@ -190,8 +212,9 @@ today. It is adopted as the acceptance checklist for the ingest API
   black-box and mutation-based.
 - **Unbuilt components** (external anchoring, policy engine) have no tests
   because they have no code. The agent, store, ingest and witness are MVPs
-  with the limits listed in `shield/ledger-rs/README.md` (file keys, gossip over
-  files rather than a network protocol, no certificate revocation, one ingest process). A compromised host *before* events reach the log, colluding
+  with the limits listed in `shield/ledger-rs/README.md` (ML-DSA half and agent
+  keys in files, gossip over files rather than a network protocol, no
+  log-key rotation, CRL only (no OCSP), one ingest process). A compromised host *before* events reach the log, colluding
   insiders, and kernel-level attackers are outside what the ledger alone can
   stop (THREAT-MODEL.md, "Residual loopholes").
 - Known, reviewed: duplicate crate versions (two RustCrypto generations, from
@@ -206,7 +229,8 @@ least:
 2. Constant-time testing (dudect) and coverage-guided fuzzing.
 3. Independently operated witnesses in practice, with a network gossip
    transport and an external anchor (the mechanism exists; nobody runs it yet).
-4. Key management in an HSM/KMS with rotation (designed, not built).
+4. Log-key rotation, and the ML-DSA half in an HSM (Ed25519 in PKCS#11
+   tokens is built; rotation is designed, not built).
 5. Code review by a second maintainer, branch protection, signed releases.
 6. Real-world use by early adopters, with issues fixed in public.
 
@@ -226,6 +250,8 @@ cargo test --locked                       # unit, CLI, Wycheproof, parity, end-t
 ./demo-pipeline.sh                        # agent -> ledger -> witness -> verifier, then attacks
 ./demo-network.sh                         # the same over mTLS, with impostors refused
 ./demo-gossip.sh                          # 3 witnesses, gossip, split view convicted
+# HSM tests need a PKCS#11 library, e.g. apt install softhsm2:
+MNZ_TEST_PKCS11_MODULE=/usr/lib/softhsm/libsofthsm2.so cargo test --test hsm
 cargo test --no-default-features --locked
 cargo build --release --locked
 python3 fuzz/fuzz_verify.py target/release/mnz-verify 2000 1

@@ -1,12 +1,15 @@
 //! mnz-witness — independent checkpoint witness (MNZ-1996-SHIELD).
 //!
-//!   mnz-witness init     --dir DIR --log-key-id HEX
+//!   mnz-witness init     --dir DIR --log-key-id HEX [--pkcs11-module LIB --pkcs11-token LABEL --pkcs11-key LABEL]
 //!   mnz-witness pubkey   --dir DIR
 //!   mnz-witness size     --dir DIR          (prints the tree size it holds)
 //!   mnz-witness observe  --dir DIR [FILE|-]  (bundle in, cosignature out)
 //!   mnz-witness check-evidence [FILE|-]
 //!   mnz-witness head     --dir DIR          (signed latest view, for gossip)
 //!   mnz-witness gossip   --dir DIR --peer HEAD.json [--proof BUNDLE.json]
+//!
+//! With `--pkcs11-*` the witness key is generated inside a PKCS#11 token; the
+//! PIN comes from `MNZ_PKCS11_PIN_FILE` (mode 0600) or `MNZ_PKCS11_PIN`.
 //!
 //! observe exit codes: 0 = countersigned, 1 = refused, 3 = LOG MISBEHAVIOUR
 //! (the evidence JSON is printed on stdout), 2 = usage or I/O error.
@@ -29,7 +32,7 @@ const MAX_INPUT: u64 = 16 * 1024 * 1024;
 const USAGE: &str = "mnz-witness — independent checkpoint witness
 
 USAGE:
-  mnz-witness init     --dir DIR --log-key-id HEX
+  mnz-witness init     --dir DIR --log-key-id HEX [--pkcs11-module LIB --pkcs11-token LABEL --pkcs11-key LABEL]
   mnz-witness pubkey   --dir DIR
   mnz-witness size     --dir DIR
   mnz-witness observe  --dir DIR [FILE|-]
@@ -70,14 +73,38 @@ fn main() {
     // args_os: non-UTF-8 arguments are a clean error, never a panic. The
     // program path (argv[0]) is skipped; the rest are plain data.
     let argv = std::env::args_os().collect(); // nosemgrep
-    let a = Args::parse(argv, &["dir", "log-key-id", "peer", "proof"], &[])
-        .unwrap_or_else(|e| die(2, format!("{e}\n\n{USAGE}")));
+    let a = Args::parse(
+        argv,
+        &[
+            "dir",
+            "log-key-id",
+            "peer",
+            "proof",
+            "pkcs11-module",
+            "pkcs11-token",
+            "pkcs11-key",
+        ],
+        &[],
+    )
+    .unwrap_or_else(|e| die(2, format!("{e}\n\n{USAGE}")));
     let dir = || Path::new(a.req("dir").unwrap_or_else(|e| die(2, e))).to_path_buf();
     match a.command.as_str() {
         "init" => {
             let kid = hash32(a.req("log-key-id").unwrap_or_else(|e| die(2, e)))
                 .unwrap_or_else(|e| die(2, format!("--log-key-id: {e}")));
-            let pk = Witness::init(&dir(), &kid).unwrap_or_else(|e| die(2, e));
+            let pk = match (
+                a.get("pkcs11-module"),
+                a.get("pkcs11-token"),
+                a.get("pkcs11-key"),
+            ) {
+                (None, None, None) => Witness::init(&dir(), &kid),
+                (Some(m), Some(t), Some(k)) => Witness::init_with_pkcs11(&dir(), &kid, m, t, k),
+                _ => die(
+                    2,
+                    "--pkcs11-module, --pkcs11-token and --pkcs11-key go together",
+                ),
+            }
+            .unwrap_or_else(|e| die(2, e));
             println!("{}", to_hex(&pk));
             eprintln!("witness created; give this public key to auditors");
         }
@@ -87,9 +114,7 @@ fn main() {
         }
         "head" => {
             let w = Witness::open(&dir()).unwrap_or_else(|e| die(2, e));
-            let h = w
-                .head()
-                .unwrap_or_else(|| die(1, "no checkpoint accepted yet"));
+            let h = w.head().unwrap_or_else(|e| die(1, e));
             println!("{}", serde_json::to_string(&h).unwrap_or_default());
         }
         "gossip" => {

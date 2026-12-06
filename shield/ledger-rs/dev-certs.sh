@@ -6,14 +6,30 @@
 #   ./dev-certs.sh DIR ca                          # CA (10 years)
 #   ./dev-certs.sh DIR server NAME                 # server cert for DNS NAME (90 days)
 #   ./dev-certs.sh DIR client TENANT HOST          # client cert for HOST.TENANT.mnz (1 day)
+#   ./dev-certs.sh DIR crl                         # (re)issue DIR/crl.pem (valid 7 days)
+#   ./dev-certs.sh DIR revoke HOST                 # revoke DIR/HOST.pem, reissue DIR/crl.pem
 #
 # Client certificates live one day, as ARCHITECTURE.md asks ("24h certs"):
-# a stolen certificate stops working by itself. Renew daily.
+# a stolen certificate stops working by itself. Renew daily. To cut one off
+# sooner, revoke it: mnz-ingest --crl DIR/crl.pem picks up the new CRL within
+# seconds and drops the certificate's open connections. Reissue the CRL
+# before it expires (7 days): mnz-ingest refuses everyone on a stale CRL.
 set -euo pipefail
 umask 077
 D=$1; shift
 mkdir -p "$D"
 key() { openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$1" 2>/dev/null; }
+# minimal `openssl ca` database, only for revocation and CRLs
+cadb() {
+  [ -f "$D/index.txt" ] || : > "$D/index.txt"
+  [ -f "$D/crlnumber" ] || echo 1000 > "$D/crlnumber"
+  printf '[ca]\ndefault_ca=d\n[d]\ndatabase=%s/index.txt\ncrlnumber=%s/crlnumber\ndefault_md=sha256\ndefault_crl_days=7\n' "$D" "$D" > "$D/ca.cnf"
+}
+gencrl() {  # write to a temp file and rename: mnz-ingest never sees half a CRL
+  cadb
+  openssl ca -config "$D/ca.cnf" -keyfile "$D/ca-key.pem" -cert "$D/ca.pem" -gencrl -out "$D/crl.tmp" 2>/dev/null
+  chmod 644 "$D/crl.tmp"; mv "$D/crl.tmp" "$D/crl.pem"
+}
 case "${1:-}" in
   ca)
     key "$D/ca-key.pem"
@@ -36,5 +52,14 @@ case "${1:-}" in
     openssl x509 -req -in "$D/$host.csr" -CA "$D/ca.pem" -CAkey "$D/ca-key.pem" -CAcreateserial \
       -days 1 -sha256 -out "$D/$host.pem" -extfile <(printf 'subjectAltName=DNS:%s\nextendedKeyUsage=clientAuth\nbasicConstraints=CA:FALSE\n' "$n") 2>/dev/null
     rm -f "$D/$host.csr"; chmod 644 "$D/$host.pem" ;;
-  *) sed -n '2,12p' "$0"; exit 2 ;;
+  crl)
+    gencrl ;;
+  revoke)
+    host=$2; [ -f "$D/$host.pem" ] || { echo "no certificate $D/$host.pem" >&2; exit 2; }
+    cadb
+    openssl ca -config "$D/ca.cnf" -keyfile "$D/ca-key.pem" -cert "$D/ca.pem" \
+      -revoke "$D/$host.pem" -crl_reason keyCompromise 2>/dev/null
+    gencrl
+    echo "revoked $(openssl x509 -in "$D/$host.pem" -noout -serial); $D/crl.pem reissued" ;;
+  *) sed -n '2,17p' "$0"; exit 2 ;;
 esac

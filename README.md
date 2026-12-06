@@ -48,8 +48,9 @@ push. Everything else is a design document only.
 | Persistent append-only store + `mnz-ledger` CLI (signed checkpoints, proofs, self-audit) | ✅ **MVP** | `shield/ledger-rs` |
 | Agent MVP `mnz-agent`: tail a log, sign each event with forward-secure epoch keys, send now, heartbeats | ✅ **MVP** | `shield/ledger-rs` |
 | Witnesses `mnz-witness`: countersign only append-only growth, gossip signed heads to catch split views, output verifiable fork/equivocation evidence; k-of-n witness policy in `mnz-verify` | ✅ **MVP** (gossip over files; no network transport or external anchor yet) | `shield/ledger-rs` |
-| Network ingest `mnz-ingest` + `mnz-send`: TLS 1.3 mutual TLS, a certificate speaks only for its own host, rate/connection limits | ✅ **MVP** | `shield/ledger-rs` |
-| External anchoring, HSM-backed keys, policy engine, AI analyst, deception grid, dashboard | 📝 Design only | [`shield/docs`](shield/docs) |
+| Network ingest `mnz-ingest` + `mnz-send`: TLS 1.3 mutual TLS, a certificate speaks only for its own host, rate/connection limits, CRL revocation applied live | ✅ **MVP** | `shield/ledger-rs` |
+| Log and witness keys in a PKCS#11 HSM (non-extractable; tested with SoftHSM2); host enrolment revocation | ✅ **MVP** (Ed25519 half in the HSM; ML-DSA half and agent keys still files) | `shield/ledger-rs` |
+| External anchoring, key rotation, policy engine, AI analyst, deception grid, dashboard | 📝 Design only | [`shield/docs`](shield/docs) |
 | Honeytokens / deception grid | 📝 Design only | [`shield/docs/DECEPTION.md`](shield/docs/DECEPTION.md) |
 | MNZ-1996-HASH (original hash) | 🔬 Research design only — no code, multi-year | [`crypto/docs`](crypto/docs) |
 | MNZ-1996-Sig / Words / Honey / PoW | 📝 Design only | [`crypto/docs/COMPONENTS.md`](crypto/docs/COMPONENTS.md) |

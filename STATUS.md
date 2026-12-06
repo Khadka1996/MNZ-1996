@@ -3,7 +3,7 @@
 Every capability promised anywhere in the docs, and where it really stands.
 Updated with each release. **Current release: v0.1.1 — research prototype.**
 This file describes `main`, which is ahead of v0.1.1 (Month-1 steps 1–4,
-network ingest and witness gossip, below).
+network ingest, witness gossip, HSM keys and revocation, below).
 
 Legend: ✅ built and tested · 🟡 partial · ❌ not built (design only)
 
@@ -14,8 +14,10 @@ ledger library and offline verifier are built and tested to a high standard,
 and Month 1 of the roadmap (TEST-PLAN.md) now has working MVPs on top of
 them: a persistent store (`mnz-ledger`), a host agent with forward-secure
 signing (`mnz-agent`), network ingest over mutual TLS (`mnz-ingest`,
-`mnz-send`) and independent witnesses that gossip with each other
-(`mnz-witness`). Everything else in the design (external anchoring, HSM-backed keys, certificate revocation, policy
+`mnz-send`, with certificate and host revocation), independent witnesses
+that gossip with each other (`mnz-witness`), and log/witness keys in a
+PKCS#11 HSM. Everything else in the design (external anchoring, key
+rotation, policy
 engine, deception grid, AI analyst, dashboard, and the whole crypto pillar)
 does not exist as code yet.
 
@@ -36,7 +38,7 @@ does not exist as code yet.
 | Monotonic checkpoint counter enforced | ✅ | `check_progression`: rejects rollback, equivocation, shrink, time reversal, key change |
 | **Persistent storage** (PostgreSQL append-only role) | 🟡 | `mnz-ledger`: append-only JSON-lines files, fsync per event, OS lock, crash repair, full self-audit (`verify-store`). Not PostgreSQL; whole log held in memory |
 | Offline verifier CLI `mnz-verify` | ✅ | strict, fuzzed, hostile-input tested |
-| Agent event signatures, forward-secure epoch keys | ✅ | `mnz-agent`: SHA3 seed ratchet, next key announced under the previous key; ledger enforces the key chain. Keys are files, not HSM/TPM |
+| Agent event signatures, forward-secure epoch keys | ✅ | `mnz-agent`: SHA3 seed ratchet, next key announced under the previous key; ledger enforces the key chain; enrolment revocable (`revoke-host`). Agent keys are files, not TPM |
 | Witnesses, gossip, split-view detection | 🟡 | `mnz-witness`: append-only countersigning, rollback refusal, offline-checkable equivocation/fork/truncation/time-reversal evidence checked against every checkpoint it ever accepted; signed witness heads exchanged by `gossip` (catch up with a log proof, convict split views); `mnz-verify` enforces a k-of-n witness threshold (`demo-gossip.sh`). Gossip transport is files/your own channel (no built-in network protocol or peer discovery); no external timestamp anchor |
 | External timestamping / Ethereum anchor | ❌ | |
 
@@ -44,7 +46,7 @@ does not exist as code yet.
 
 | Component (source doc) | Status |
 |---|---|
-| Rust agent: collection, send-now, heartbeats, mTLS 24h certs (ARCHITECTURE, THREAT-MODEL) | 🟡 file tail, signing, send-now over mTLS (`mnz-send`), heartbeats, silence and truncation detection; 1-day client certs from `dev-certs.sh` (lifetime not enforced by the server); ❌ revocation, kernel sources |
+| Rust agent: collection, send-now, heartbeats, mTLS 24h certs (ARCHITECTURE, THREAT-MODEL) | 🟡 file tail, signing, send-now over mTLS (`mnz-send`), heartbeats, silence and truncation detection; 1-day client certs from `dev-certs.sh` (lifetime not enforced by the server); CRL revocation applied live, open connections cut off; ❌ OCSP, kernel sources |
 | Ingest API, Node LTS + Fastify, schema validation (ARCHITECTURE) | 🟡 built in **Rust** instead (`mnz-ingest`, decision record in DEPENDENCY-POLICY.md): TLS 1.3 mTLS, strict JSON schema (unknown fields rejected), certificate-to-host binding, rate/connection/reject limits. Fastify still planned for the public/dashboard API |
 | Streaming / cache (NATS or Redis) | ❌ |
 | Detection rules, ATT&CK mapping (THREAT-MODEL §18) | ❌ |
@@ -55,7 +57,7 @@ does not exist as code yet.
 | Deception grid, 5 honeytoken types, beacons, tarpits, PoW challenges (DECEPTION) | ❌ |
 | Behavioral fingerprinting (JA4) against IP spoofing (DECEPTION, G2) | ❌ |
 | Dashboard, Next.js, display-only | ❌ |
-| Key management: HSM/KMS, rotation, revocation list, key-transparency log, FROST 3-of-5 root (KEY-MANAGEMENT) | 🟡 agent epoch-key rotation only; ❌ everything else |
+| Key management: HSM/KMS, rotation, revocation list, key-transparency log, FROST 3-of-5 root (KEY-MANAGEMENT) | 🟡 log and witness Ed25519 keys in a PKCS#11 HSM (tested with SoftHSM2; ML-DSA half still a file); agent epoch-key rotation; host enrolment and client-certificate (CRL) revocation; ❌ log-key rotation, key-transparency log, FROST root |
 | Self-protection: Sigstore-signed releases, SLSA, SBOM, reproducible builds, anti-rollback updates (ARCHITECTURE, G8) | ❌ |
 
 ## MNZ-1996-CRYPTO
@@ -123,11 +125,17 @@ does not exist as code yet.
 6. ✅ **Several witnesses + gossip:** signed witness heads, catch-up through
    log consistency proofs, split-view conviction, k-of-n policy in
    `mnz-verify`; full witness history kept so old counters cannot be re-signed.
+7. ✅ **HSM keys + revocation:** log and witness Ed25519 keys generated
+   inside a PKCS#11 token (non-extractable, every signature checked against
+   the pinned key); client-certificate revocation by CRL, applied live to
+   open connections; host enrolment revocation in the ledger.
 
 ## Next steps, in order
 
-1. **Keys in HSM/TPM/KMS**, certificate and key revocation, log-key rotation;
-   server-side enforcement of short certificate lifetimes.
+1. **Log-key rotation** (announce the next key under the current one, witnesses
+   follow), ML-DSA in the HSM once a PKCS#11 3.2 token runs in CI, agent keys
+   in a TPM, server-side enforcement of short certificate lifetimes, admin
+   commands without stopping `mnz-ingest`.
 2. A network transport for gossip (witnesses fetching each other's heads)
    and an external timestamp/anchor.
 3. Then Month 2 onward: honeytokens, detection, policy engine, independent audit.

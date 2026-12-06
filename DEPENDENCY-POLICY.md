@@ -100,3 +100,24 @@ and only for the transport: checkpoint, agent and witness signatures still use
 the pinned pure-Rust crates. `ring` and `openssl` stay banned in `deny.toml`;
 the pure-Rust TLS provider was rejected as experimental and unaudited.
 
+## Decision record: hardware keys through PKCS#11 (2026-12-06)
+
+Log and witness signing keys can live in an HSM. The standard interface is
+**PKCS#11**: it covers network HSMs, USB HSMs and smart cards, cloud HSMs
+(through their PKCS#11 libraries) and SoftHSM2 for tests. A Rust wrapper
+avoids writing unsafe FFI by hand, so the tools use **cryptoki** (Parsec
+project, Apache-2.0, maintained, MSRV 1.77) behind the `hsm` feature. It adds
+six small crates (`cryptoki-sys`, `libloading`, `secrecy`, `bitflags`, `log`,
+`windows-link`). The token's own library is loaded at run time from the path
+in the key file, so no vendor code is linked in.
+
+Signing happens inside the token, so this is not a new crypto implementation.
+Every signature a token returns is checked with the pinned Ed25519 verifier
+before it is used.
+
+**Only the Ed25519 half of the hybrid key is in the token for now.** ML-DSA
+in PKCS#11 (v3.2) is supported by cryptoki, but the token we can test against
+in CI (SoftHSM 2.6) does not have it. Signing code we cannot test is not
+shipped. The ML-DSA seed stays in the 0600 key file until a token with ML-DSA
+can run in CI. Because a checkpoint needs **both** signatures, stealing the
+key file alone no longer lets anyone forge checkpoints.

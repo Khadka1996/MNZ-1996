@@ -14,6 +14,18 @@
 | **Tenant data keys** | Encrypt customer data at rest | KMS, wrapped by a KEK | Yearly, re-wrap |
 | **Service credentials** | Service-to-service (DB, queue, API) | Secrets manager | Short-lived, issued dynamically |
 
+## What is built today (`shield/ledger-rs`)
+
+| Key | Today |
+|---|---|
+| Checkpoint signing, Ed25519 half | 0600 seed file, **or generated inside a PKCS#11 token** (`mnz-ledger init --pkcs11-*`), non-extractable |
+| Checkpoint signing, ML-DSA half | 0600 seed file (PKCS#11 v3.2 ML-DSA not yet testable in CI) |
+| Witness keys | 0600 seed file, **or inside a PKCS#11 token** (`mnz-witness init --pkcs11-*`) |
+| Agent forward-secure key | built as designed (ratchet, old seeds overwritten); not in a TPM yet |
+| Agent identity cert | issued by your CA; `dev-certs.sh` makes 1-day client certs; **CRL revocation** live in `mnz-ingest --crl` |
+| Agent enrolment | **revocable** in the ledger (`mnz-ledger revoke-host`); re-enrolment needs a new key |
+| Log key rotation, root key, threshold signing | not built yet |
+
 ## Rules for every key
 
 1. **Hierarchy:** offline root signs operational keys; operational keys sign

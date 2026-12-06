@@ -1,14 +1,20 @@
 //! mnz-ledger — persistent tamper-evident log (MNZ-1996-SHIELD).
 //!
-//!   mnz-ledger init          --store DIR
+//!   mnz-ledger init          --store DIR [--pkcs11-module LIB --pkcs11-token LABEL --pkcs11-key LABEL]
 //!   mnz-ledger pubkey        --store DIR
 //!   mnz-ledger register-host --store DIR --tenant T --host H --key HEX
+//!   mnz-ledger revoke-host   --store DIR --tenant T --host H --reason TEXT
 //!   mnz-ledger append        --store DIR [--require-auth] [--checkpoint-every N]   (stdin: JSON lines)
 //!   mnz-ledger checkpoint    --store DIR
 //!   mnz-ledger prove         --store DIR [--counter C] [--index I] [--from-size M]
 //!   mnz-ledger add-cosig     --store DIR [FILE|-]
 //!   mnz-ledger verify-store  --store DIR
 //!   mnz-ledger silence       --store DIR --max-silence SECS [--now UNIX]
+//!
+//! With the `--pkcs11-*` options the log's Ed25519 key is generated inside a
+//! PKCS#11 token (HSM) and never leaves it; the PIN is read from
+//! `MNZ_PKCS11_PIN_FILE` (a mode-0600 file) or `MNZ_PKCS11_PIN`, and is only
+//! needed by commands that sign (init, checkpoint, append).
 //!
 //! Exit code: 0 = ok, 1 = check failed / refused, 2 = usage or I/O error.
 
@@ -23,9 +29,10 @@ use mnz1996_ledger::store::{Outcome, Store, StoredCosig, MAX_LINE};
 const USAGE: &str = "mnz-ledger — persistent tamper-evident log
 
 USAGE:
-  mnz-ledger init          --store DIR
+  mnz-ledger init          --store DIR [--pkcs11-module LIB --pkcs11-token LABEL --pkcs11-key LABEL]
   mnz-ledger pubkey        --store DIR
   mnz-ledger register-host --store DIR --tenant T --host H --key HEX
+  mnz-ledger revoke-host   --store DIR --tenant T --host H --reason TEXT
   mnz-ledger append        --store DIR [--require-auth] [--checkpoint-every N]  (JSON lines on stdin)
   mnz-ledger checkpoint    --store DIR
   mnz-ledger prove         --store DIR [--counter C] [--index I] [--from-size M]
@@ -55,6 +62,10 @@ fn main() {
             "from-size",
             "max-silence",
             "now",
+            "reason",
+            "pkcs11-module",
+            "pkcs11-token",
+            "pkcs11-key",
         ],
         &["require-auth"],
     )
@@ -69,14 +80,45 @@ fn main() {
 
     match a.command.as_str() {
         "init" => {
-            Store::init(dir).unwrap_or_else(|e| die(2, e));
-            print_pubkey(&Store::open(dir, false).unwrap_or_else(|e| die(2, e)));
+            let hsm = (
+                a.get("pkcs11-module"),
+                a.get("pkcs11-token"),
+                a.get("pkcs11-key"),
+            );
+            match hsm {
+                (None, None, None) => Store::init(dir),
+                (Some(m), Some(t), Some(k)) => Store::init_with_pkcs11(dir, m, t, k),
+                _ => die(
+                    2,
+                    "--pkcs11-module, --pkcs11-token and --pkcs11-key go together",
+                ),
+            }
+            .unwrap_or_else(|e| die(2, e));
+            let s = Store::open(dir, false).unwrap_or_else(|e| die(2, e));
+            print_pubkey(&s);
             eprintln!(
-                "created store {} (keys.json is secret: back it up offline)",
-                dir.display()
+                "created store {} (Ed25519 key: {}; keys.json is secret: back it up offline)",
+                dir.display(),
+                s.key_location()
             );
         }
         "pubkey" => print_pubkey(&Store::open(dir, false).unwrap_or_else(|e| die(2, e))),
+        "revoke-host" => {
+            let mut s = Store::open(dir, true).unwrap_or_else(|e| die(2, e));
+            let (t, h, r) = (
+                a.req("tenant").unwrap_or_else(|e| die(2, e)),
+                a.req("host").unwrap_or_else(|e| die(2, e)),
+                a.req("reason").unwrap_or_else(|e| die(2, e)),
+            );
+            s.revoke_host(t, h, r).unwrap_or_else(|e| die(1, e));
+            match s.checkpoint() {
+                Ok(c) => eprintln!(
+                    "revoked {t}/{h}; checkpoint {} records it",
+                    c.checkpoint.counter
+                ),
+                Err(e) => die(2, format!("revoked {t}/{h}, but checkpoint failed: {e}")),
+            }
+        }
         "register-host" => {
             let mut s = Store::open(dir, true).unwrap_or_else(|e| die(2, e));
             let (t, h, k) = (

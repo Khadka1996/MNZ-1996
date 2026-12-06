@@ -81,9 +81,19 @@ jobs:
         working-directory: shield/ledger-rs
         run: cargo test --locked --test tools
 
-      - name: mTLS ingest (wrong host, wrong CA, expired, no cert, limits)
+      - name: mTLS ingest (wrong host, wrong CA, expired, no cert, revoked, limits)
         working-directory: shield/ledger-rs
         run: cargo test --locked --test net
+
+      - name: Install SoftHSM2 (a software PKCS#11 token, for the HSM tests)
+        run: sudo apt-get update -q && sudo apt-get install -y -q softhsm2
+
+      - name: Log and witness keys in a PKCS#11 token (must run, never skip)
+        working-directory: shield/ledger-rs
+        env:
+          MNZ_TEST_PKCS11_MODULE: /usr/lib/softhsm/libsofthsm2.so
+          MNZ_REQUIRE_HSM_TESTS: "1"
+        run: cargo test --locked --test hsm -- --nocapture
 
       - name: Verifier-only build (no operational tools)
         working-directory: shield/ledger-rs
