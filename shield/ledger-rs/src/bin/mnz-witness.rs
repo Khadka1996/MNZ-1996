@@ -5,16 +5,24 @@
 //!   mnz-witness size     --dir DIR          (prints the tree size it holds)
 //!   mnz-witness observe  --dir DIR [FILE|-]  (bundle in, cosignature out)
 //!   mnz-witness check-evidence [FILE|-]
+//!   mnz-witness head     --dir DIR          (signed latest view, for gossip)
+//!   mnz-witness gossip   --dir DIR --peer HEAD.json [--proof BUNDLE.json]
 //!
 //! observe exit codes: 0 = countersigned, 1 = refused, 3 = LOG MISBEHAVIOUR
 //! (the evidence JSON is printed on stdout), 2 = usage or I/O error.
+//! gossip exit codes: 0 = consistent (or advanced: cosignature on stdout),
+//! 3 = LOG MISBEHAVIOUR (evidence on stdout), 4 = a proof from the log is
+//! needed (the command to get it is printed), 5 = SUSPECTED SPLIT VIEW,
+//! 1 = invalid head or proof, 2 = usage or I/O error.
 
 use std::path::Path;
 use std::process::exit;
 
 use mnz1996_ledger::bundle::{hash32, to_hex, Bundle};
 use mnz1996_ledger::cli::Args;
-use mnz1996_ledger::witness::{check_evidence, Evidence, ObserveError, Witness};
+use mnz1996_ledger::witness::{
+    check_evidence, Evidence, Gossip, ObserveError, Witness, WitnessHead,
+};
 
 const MAX_INPUT: u64 = 16 * 1024 * 1024;
 
@@ -26,6 +34,8 @@ USAGE:
   mnz-witness size     --dir DIR
   mnz-witness observe  --dir DIR [FILE|-]
   mnz-witness check-evidence [FILE|-]
+  mnz-witness head     --dir DIR
+  mnz-witness gossip   --dir DIR --peer HEAD.json [--proof BUNDLE.json]
 ";
 
 fn die(code: i32, msg: impl std::fmt::Display) -> ! {
@@ -60,7 +70,7 @@ fn main() {
     // args_os: non-UTF-8 arguments are a clean error, never a panic. The
     // program path (argv[0]) is skipped; the rest are plain data.
     let argv = std::env::args_os().collect(); // nosemgrep
-    let a = Args::parse(argv, &["dir", "log-key-id"], &[])
+    let a = Args::parse(argv, &["dir", "log-key-id", "peer", "proof"], &[])
         .unwrap_or_else(|e| die(2, format!("{e}\n\n{USAGE}")));
     let dir = || Path::new(a.req("dir").unwrap_or_else(|e| die(2, e))).to_path_buf();
     match a.command.as_str() {
@@ -74,6 +84,58 @@ fn main() {
         "pubkey" => {
             let w = Witness::open(&dir()).unwrap_or_else(|e| die(2, e));
             println!("{}", to_hex(&w.public_key()));
+        }
+        "head" => {
+            let w = Witness::open(&dir()).unwrap_or_else(|e| die(2, e));
+            let h = w
+                .head()
+                .unwrap_or_else(|| die(1, "no checkpoint accepted yet"));
+            println!("{}", serde_json::to_string(&h).unwrap_or_default());
+        }
+        "gossip" => {
+            let peer_text = read_input(a.req("peer").unwrap_or_else(|e| die(2, e)))
+                .unwrap_or_else(|e| die(2, e));
+            let peer: WitnessHead = serde_json::from_str(&peer_text)
+                .unwrap_or_else(|e| die(1, format!("invalid head: {e}")));
+            let proof = a.get("proof").map(|p| {
+                let t = read_input(p).unwrap_or_else(|e| die(2, e));
+                Bundle::from_json(&t)
+                    .unwrap_or_else(|e| die(1, format!("invalid proof bundle: {e}")))
+            });
+            let mut w = Witness::open(&dir()).unwrap_or_else(|e| die(2, e));
+            match w.gossip(&peer, proof.as_ref()) {
+                Err(e) => die(1, e),
+                Ok(Gossip::Consistent(m)) => eprintln!("consistent: {m}"),
+                Ok(Gossip::Advanced(c)) => {
+                    println!("{}", serde_json::to_string(&c).unwrap_or_default());
+                    eprintln!(
+                        "consistent: advanced to the peer's checkpoint {} and countersigned it",
+                        c.counter
+                    );
+                }
+                Ok(Gossip::NeedProof { counter, from_size }) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "counter": counter, "from_size": from_size })
+                    );
+                    eprintln!(
+                        "mnz-witness: a proof from the log is needed:\n  mnz-ledger prove --store LOG --counter {counter} --from-size {from_size}"
+                    );
+                    drop(w);
+                    exit(4);
+                }
+                Ok(Gossip::Misbehaviour(ev)) => {
+                    println!("{}", serde_json::to_string_pretty(&*ev).unwrap_or_default());
+                    eprintln!("mnz-witness: LOG MISBEHAVIOUR seen through gossip: {} — evidence on stdout", ev.kind);
+                    drop(w);
+                    exit(3);
+                }
+                Ok(Gossip::SuspectedSplitView(r)) => {
+                    eprintln!("mnz-witness: SUSPECTED SPLIT VIEW: {r}");
+                    drop(w);
+                    exit(5);
+                }
+            }
         }
         "size" => {
             let w = Witness::open(&dir()).unwrap_or_else(|e| die(2, e));

@@ -4,9 +4,10 @@
 (`shield/ledger`), Rust core and `mnz-verify` offline verifier
 (`shield/ledger-rs`), as tagged **v0.1.1**; plus, on `main`, the MVPs of the
 persistent store (`mnz-ledger`), host agent (`mnz-agent`), witness
-(`mnz-witness`) and mTLS network ingest (`mnz-ingest`, `mnz-send`): §2b, §2c.
-**Not in scope:** components that are still design documents (witness gossip,
-policy engine, deception grid, MNZ-1996-HASH). They cannot be tested until
+(`mnz-witness`, with gossip between witnesses) and mTLS network ingest
+(`mnz-ingest`, `mnz-send`): §2b, §2c, §2d.
+**Not in scope:** components that are still design documents (external
+anchoring, policy engine, deception grid, MNZ-1996-HASH). They cannot be tested until
 they exist.
 
 > **Status: experimental, not production-ready.** Every result below is
@@ -121,6 +122,22 @@ Run by `shield/ledger-rs/tests/net.rs` and `demo-network.sh` (both in CI).
 | More connections than `--max-conns` | **Refused** |
 | TLS key file readable by others | **Refused** at startup |
 
+### 2d. Split views and witness gossip
+
+Run by unit tests in `src/witness.rs`, `demo-gossip.sh` (in CI) and the
+hostile-head section of `fuzz/fuzz_tools.py` (in CI).
+
+| Attack | Outcome |
+|---|---|
+| Operator shows one witness a forked history and the others the real one | **Convicted** as soon as the witness gossips: two log-signed checkpoints, evidence checkable offline |
+| Fork where the counters do not line up (no shared counter to compare) | **Flagged as a suspected split view**: the log cannot produce a consistency proof between the two trees; the witness does not move |
+| Log re-signs an old counter with different content, after the witness moved on | **Convicted** (witness compares against every checkpoint it ever accepted, kept on disk) |
+| Forged, altered or foreign-log witness head | **Refused** (head signature, log signature and key-ID all checked) |
+| Proof bundle for the wrong checkpoint or from the wrong size | **Refused** |
+| Mutated heads (300 per CI run) | **0 crashes; the witness never moved without a log proof**; every conviction proven |
+| Forked history with only the deceived witness's cosignature | **Not verified** by an auditor requiring 2 of 3 witnesses |
+| Edited witness history file | **Detected** when the witness starts |
+
 ## 3. Bugs found and fixed
 
 Every fix ships with a regression test, so it cannot silently come back.
@@ -170,10 +187,10 @@ today. It is adopted as the acceptance checklist for the ingest API
   vetted libraries' own guarantees.
 - **Coverage-guided fuzzing** (cargo-fuzz/libFuzzer) not set up; our fuzzer is
   black-box and mutation-based.
-- **Unbuilt components** (witness gossip, policy engine) have no tests
+- **Unbuilt components** (external anchoring, policy engine) have no tests
   because they have no code. The agent, store, ingest and witness are MVPs
-  with the limits listed in `shield/ledger-rs/README.md` (file keys, single
-  witness, no certificate revocation, one ingest process). A compromised host *before* events reach the log, colluding
+  with the limits listed in `shield/ledger-rs/README.md` (file keys, gossip over
+  files rather than a network protocol, no certificate revocation, one ingest process). A compromised host *before* events reach the log, colluding
   insiders, and kernel-level attackers are outside what the ledger alone can
   stop (THREAT-MODEL.md, "Residual loopholes").
 - Known, reviewed: duplicate crate versions (two RustCrypto generations, from
@@ -186,7 +203,8 @@ least:
 
 1. An independent security audit of the ledger and verifier.
 2. Constant-time testing (dudect) and coverage-guided fuzzing.
-3. Several independent witnesses with gossip (one witness exists today).
+3. Independently operated witnesses in practice, with a network gossip
+   transport and an external anchor (the mechanism exists; nobody runs it yet).
 4. Key management in an HSM/KMS with rotation (designed, not built).
 5. Code review by a second maintainer, branch protection, signed releases.
 6. Real-world use by early adopters, with issues fixed in public.
@@ -206,6 +224,7 @@ cd ../ledger-rs
 cargo test --locked                       # unit, CLI, Wycheproof, parity, end-to-end attacks
 ./demo-pipeline.sh                        # agent -> ledger -> witness -> verifier, then attacks
 ./demo-network.sh                         # the same over mTLS, with impostors refused
+./demo-gossip.sh                          # 3 witnesses, gossip, split view convicted
 cargo test --no-default-features --locked
 cargo build --release --locked
 python3 fuzz/fuzz_verify.py target/release/mnz-verify 2000 1

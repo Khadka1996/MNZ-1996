@@ -179,10 +179,6 @@ fn read_line_bounded(r: &mut impl BufRead, max: usize) -> std::io::Result<Option
         if buf.last() == Some(&b'\r') {
             buf.pop();
         }
-    } else if n > max {
-        return Err(std::io::Error::other(format!(
-            "line longer than {max} bytes"
-        )));
     }
     if buf.len() > max {
         return Err(std::io::Error::other(format!(
@@ -234,6 +230,17 @@ struct Job {
     reply: mpsc::Sender<Reply>,
 }
 
+/// Whether the writer should sign a checkpoint now: `since` events arrived
+/// since the last one, `elapsed` time passed, `closing` at shutdown.
+fn checkpoint_due(cfg: &IngestConfig, since: u64, elapsed: Duration, closing: bool) -> bool {
+    if since == 0 {
+        return false;
+    }
+    let by_count = cfg.checkpoint_every > 0 && since >= cfg.checkpoint_every;
+    let by_time = !cfg.checkpoint_interval.is_zero() && elapsed >= cfg.checkpoint_interval;
+    by_count || by_time || closing
+}
+
 /// The single writer: owns the store, applies jobs in arrival order, signs
 /// checkpoints on count or time.
 fn writer(mut store: Store, jobs: mpsc::Receiver<Job>, cfg: IngestConfig, log: impl Fn(&str)) {
@@ -261,12 +268,8 @@ fn writer(mut store: Store, jobs: mpsc::Receiver<Job>, cfg: IngestConfig, log: i
             }
             let _ = j.reply.send(Reply::from_outcome(out));
         }
-        let due_count = cfg.checkpoint_every > 0 && since >= cfg.checkpoint_every;
-        let due_time = !cfg.checkpoint_interval.is_zero()
-            && since > 0
-            && last_cp.elapsed() >= cfg.checkpoint_interval;
         let closing = matches!(job, Err(mpsc::RecvTimeoutError::Disconnected));
-        if due_count || due_time || (closing && since > 0) {
+        if checkpoint_due(&cfg, since, last_cp.elapsed(), closing) {
             match store.checkpoint() {
                 Ok(c) => log(&format!(
                     "checkpoint {} (size {})",
@@ -535,5 +538,57 @@ mod tests {
         assert!(read_line_bounded(&mut r, 3).is_err());
         let mut r = std::io::Cursor::new(b"\xff\n".to_vec());
         assert!(read_line_bounded(&mut r, 3).is_err());
+    }
+
+    #[test]
+    fn line_limits_are_exact() {
+        let rd = |s: &[u8], max| read_line_bounded(&mut std::io::BufReader::new(s), max);
+        assert_eq!(rd(b"abcd\n", 4).unwrap().as_deref(), Some("abcd"));
+        assert_eq!(rd(b"abcd\r\n", 4).unwrap().as_deref(), Some("abcd"));
+        assert_eq!(rd(b"abcd", 4).unwrap().as_deref(), Some("abcd")); // at EOF
+        assert!(rd(b"abcde\n", 4).is_err());
+        assert!(rd(b"abcde", 4).is_err());
+        assert_eq!(rd(b"a\r\n", 1).unwrap().as_deref(), Some("a"));
+        assert!(rd(b"ab\n", 1).is_err());
+        assert_eq!(rd(b"", 4).unwrap(), None);
+        assert!(rd(b"\xff\n", 4).is_err());
+        // a second line is left for the next read
+        let mut r = std::io::BufReader::new(&b"ab\ncd\n"[..]);
+        assert_eq!(read_line_bounded(&mut r, 2).unwrap().as_deref(), Some("ab"));
+        assert_eq!(read_line_bounded(&mut r, 2).unwrap().as_deref(), Some("cd"));
+    }
+
+    #[test]
+    fn checkpoint_schedule_boundaries() {
+        let s = Duration::from_secs;
+        let cfg = IngestConfig {
+            checkpoint_every: 3,
+            checkpoint_interval: s(10),
+            ..IngestConfig::default()
+        };
+        assert!(!checkpoint_due(&cfg, 0, s(99), true)); // nothing new: never
+        assert!(!checkpoint_due(&cfg, 2, s(9), false));
+        assert!(checkpoint_due(&cfg, 3, s(0), false)); // count reached
+        assert!(checkpoint_due(&cfg, 4, s(0), false));
+        assert!(checkpoint_due(&cfg, 1, s(10), false)); // interval reached
+        assert!(checkpoint_due(&cfg, 1, s(0), true)); // shutting down
+        let never = IngestConfig {
+            checkpoint_every: 0,
+            checkpoint_interval: s(0),
+            ..cfg.clone()
+        };
+        assert!(!checkpoint_due(&never, 5, s(99), false));
+        assert!(checkpoint_due(&never, 5, s(0), true));
+        let count_only = IngestConfig {
+            checkpoint_interval: s(0),
+            ..cfg.clone()
+        };
+        assert!(!checkpoint_due(&count_only, 2, s(99), false));
+        let time_only = IngestConfig {
+            checkpoint_every: 0,
+            ..cfg
+        };
+        assert!(!checkpoint_due(&time_only, 99, s(9), false));
+        assert!(checkpoint_due(&time_only, 1, s(10), false));
     }
 }

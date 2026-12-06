@@ -2,8 +2,8 @@
 
 Every capability promised anywhere in the docs, and where it really stands.
 Updated with each release. **Current release: v0.1.1 — research prototype.**
-This file describes `main`, which is ahead of v0.1.1 (Month-1 steps 1–4 and
-network ingest, below).
+This file describes `main`, which is ahead of v0.1.1 (Month-1 steps 1–4,
+network ingest and witness gossip, below).
 
 Legend: ✅ built and tested · 🟡 partial · ❌ not built (design only)
 
@@ -14,8 +14,8 @@ ledger library and offline verifier are built and tested to a high standard,
 and Month 1 of the roadmap (TEST-PLAN.md) now has working MVPs on top of
 them: a persistent store (`mnz-ledger`), a host agent with forward-secure
 signing (`mnz-agent`), network ingest over mutual TLS (`mnz-ingest`,
-`mnz-send`) and an independent witness (`mnz-witness`). Everything else in the
-design (witness gossip, HSM-backed keys, certificate revocation, policy
+`mnz-send`) and independent witnesses that gossip with each other
+(`mnz-witness`). Everything else in the design (external anchoring, HSM-backed keys, certificate revocation, policy
 engine, deception grid, AI analyst, dashboard, and the whole crypto pillar)
 does not exist as code yet.
 
@@ -37,7 +37,7 @@ does not exist as code yet.
 | **Persistent storage** (PostgreSQL append-only role) | 🟡 | `mnz-ledger`: append-only JSON-lines files, fsync per event, OS lock, crash repair, full self-audit (`verify-store`). Not PostgreSQL; whole log held in memory |
 | Offline verifier CLI `mnz-verify` | ✅ | strict, fuzzed, hostile-input tested |
 | Agent event signatures, forward-secure epoch keys | ✅ | `mnz-agent`: SHA3 seed ratchet, next key announced under the previous key; ledger enforces the key chain. Keys are files, not HSM/TPM |
-| Witnesses, gossip, split-view detection | 🟡 | `mnz-witness`: append-only countersigning, rollback refusal, offline-checkable equivocation/fork evidence; `mnz-verify` enforces a witness threshold. No gossip between witnesses yet |
+| Witnesses, gossip, split-view detection | 🟡 | `mnz-witness`: append-only countersigning, rollback refusal, offline-checkable equivocation/fork/truncation/time-reversal evidence checked against every checkpoint it ever accepted; signed witness heads exchanged by `gossip` (catch up with a log proof, convict split views); `mnz-verify` enforces a k-of-n witness threshold (`demo-gossip.sh`). Gossip transport is files/your own channel (no built-in network protocol or peer discovery); no external timestamp anchor |
 | External timestamping / Ethereum anchor | ❌ | |
 
 ### Other layers and components
@@ -88,7 +88,7 @@ does not exist as code yet.
 
 | Goal | Status |
 |---|---|
-| G1 Tamper-evident | 🟡 ledger, agent signatures and one witness done; no gossip/anchor |
+| G1 Tamper-evident | 🟡 ledger, agent signatures, several witnesses with gossip done; no external anchor |
 | G2 Anti-spoofing · G3 Deception · G4 AI-resistant · G5 Containment | ❌ |
 | G6 Shield survives attacks on itself | 🟡 ledger, verifier, agent-impersonation, split-view and rollback rows |
 | G7 Crypto correctness | 🟡 Wycheproof done; dudect not |
@@ -120,11 +120,14 @@ does not exist as code yet.
 
 5. ✅ **Network ingest:** `mnz-ingest` / `mnz-send`, TLS 1.3 mutual TLS,
    certificate-to-host binding, rate and connection limits.
+6. ✅ **Several witnesses + gossip:** signed witness heads, catch-up through
+   log consistency proofs, split-view conviction, k-of-n policy in
+   `mnz-verify`; full witness history kept so old counters cannot be re-signed.
 
 ## Next steps, in order
 
-1. **Several witnesses + gossip** so clients compare views; an external
-   timestamp/anchor.
-2. **Keys in HSM/TPM/KMS**, certificate and key revocation, log-key rotation;
+1. **Keys in HSM/TPM/KMS**, certificate and key revocation, log-key rotation;
    server-side enforcement of short certificate lifetimes.
+2. A network transport for gossip (witnesses fetching each other's heads)
+   and an external timestamp/anchor.
 3. Then Month 2 onward: honeytokens, detection, policy engine, independent audit.

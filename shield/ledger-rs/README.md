@@ -212,6 +212,40 @@ it with `mnz-witness check-evidence`, with no trust in the witness.
 `trusted_witnesses: {keys, threshold}`, requires that many distinct trusted
 witnesses to have countersigned the checkpoint.
 
+The witness keeps **every** checkpoint it accepted (`history.jsonl`, checked
+on start), so the log cannot later re-sign an old counter with different
+content without being caught.
+
+#### Gossip: several witnesses comparing views
+
+A log could show different witnesses different histories (a *split view*):
+each one alone sees valid, append-only growth. Witnesses catch this by
+exchanging signed **heads** (their latest accepted checkpoint):
+
+```bash
+mnz-witness head   --dir wA/ > headA.json            # A publishes its view
+mnz-witness gossip --dir wB/ --peer headA.json       # B compares
+# exit 4: B needs the log to connect the two trees; it prints {counter, from_size}
+mnz-ledger prove --store log/ --counter C --from-size S > proof.json
+mnz-witness gossip --dir wB/ --peer headA.json --proof proof.json \
+  | mnz-ledger add-cosig --store log/ -              # B catches up and countersigns
+```
+
+| exit | meaning |
+|---|---|
+| 0 | consistent (or advanced to the peer's checkpoint: cosignature on stdout) |
+| 3 | **log misbehaviour**: evidence on stdout, check it with `check-evidence` |
+| 4 | a consistency proof from the log is needed (`{counter, from_size}` on stdout) |
+| 5 | **suspected split view**: the log's proof does not connect the two trees |
+| 1 | invalid head or proof (forged, other log, wrong checkpoint) |
+
+A head is signed by the witness and carries the log's own signatures, so a
+forged head is refused and a real one cannot be altered. `demo-gossip.sh`
+runs three witnesses: B and C catch up from A by gossip, then the operator
+forks the log and shows the fork to one witness only. Gossip with A convicts
+the log at once, and an auditor requiring 2 of 3 witnesses rejects the
+forked history.
+
 ### `mnz-ingest` / `mnz-send` — network ingest over mutual TLS
 
 `mnz-ingest` is the network front of the store; `mnz-send` forwards an
@@ -258,13 +292,16 @@ agent's event signatures, which are still checked on every event.
   parsing, inside the crypto libraries) are not guaranteed to be. Copies of
   an overwritten seed can also survive on disk blocks or in backups; forward
   security assumes they do not.
-- **One witness, no gossip** between witnesses or clients: a log could still
-  show *different* witnesses different histories until their views are
-  compared. Use several witnesses and a threshold.
+- **Gossip has no network transport yet:** heads are files you move over
+  your own channel (or a shared directory), and there is no peer discovery.
+  A split view is caught only once deceived and honest witnesses actually
+  compare heads, so run several witnesses, gossip often and use a threshold.
+  There is no external timestamp anchor yet.
 - The agent sees only what reaches the file. A host that is already
   compromised can lie before signing (THREAT-MODEL.md, residual risks).
-- A flood of junk input grows the log (each rejection is logged); there is
-  no rate limiting yet.
+- A flood of junk input grows the log (each rejection is logged).
+  `mnz-ingest` rate-limits and closes noisy connections; `mnz-ledger append`
+  (local, trusted input) does not.
 - The whole log is loaded into memory; fine for tests and small deployments,
   not for billions of events.
 
@@ -274,6 +311,6 @@ EXPERIMENTAL — not for production use. In place: hash-integrity, Ed25519
 checkpoints, hybrid Ed25519 + ML-DSA checkpoints, RFC 6962 inclusion and
 consistency proofs, Wycheproof-tested signature verification, the offline
 verifier CLI, and MVPs of the persistent store, mTLS network ingest, the host
-agent and a witness.
+agent and witnesses with gossip.
 Keys here live in memory for tests; in production they belong in an HSM/TPM/KMS
 and rotate (KEY-MANAGEMENT.md).

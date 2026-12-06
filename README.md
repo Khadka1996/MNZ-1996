@@ -47,9 +47,9 @@ push. Everything else is a design document only.
 | Wycheproof: Ed25519 + ML-DSA-65 (420 adversarial cases) | ✅ **Passing** | [`shield/testvectors/wycheproof`](shield/testvectors/wycheproof) |
 | Persistent append-only store + `mnz-ledger` CLI (signed checkpoints, proofs, self-audit) | ✅ **MVP** | `shield/ledger-rs` |
 | Agent MVP `mnz-agent`: tail a log, sign each event with forward-secure epoch keys, send now, heartbeats | ✅ **MVP** | `shield/ledger-rs` |
-| Witness `mnz-witness`: countersigns only append-only growth, outputs verifiable fork/equivocation evidence | ✅ **MVP** (single witness, no gossip network yet) | `shield/ledger-rs` |
+| Witnesses `mnz-witness`: countersign only append-only growth, gossip signed heads to catch split views, output verifiable fork/equivocation evidence; k-of-n witness policy in `mnz-verify` | ✅ **MVP** (gossip over files; no network transport or external anchor yet) | `shield/ledger-rs` |
 | Network ingest `mnz-ingest` + `mnz-send`: TLS 1.3 mutual TLS, a certificate speaks only for its own host, rate/connection limits | ✅ **MVP** | `shield/ledger-rs` |
-| Witness gossip, HSM-backed keys, policy engine, AI analyst, deception grid, dashboard | 📝 Design only | [`shield/docs`](shield/docs) |
+| External anchoring, HSM-backed keys, policy engine, AI analyst, deception grid, dashboard | 📝 Design only | [`shield/docs`](shield/docs) |
 | Honeytokens / deception grid | 📝 Design only | [`shield/docs/DECEPTION.md`](shield/docs/DECEPTION.md) |
 | MNZ-1996-HASH (original hash) | 🔬 Research design only — no code, multi-year | [`crypto/docs`](crypto/docs) |
 | MNZ-1996-Sig / Words / Honey / PoW | 📝 Design only | [`crypto/docs/COMPONENTS.md`](crypto/docs/COMPONENTS.md) |
@@ -76,7 +76,7 @@ independent review.
 ## Target architecture
 
 > This is the **target** design. Today the **agent**, **mTLS ingest**, the
-> **ledger**, a **witness** and the **offline verifier** exist as MVPs (see
+> **ledger**, **witnesses with gossip** and the **offline verifier** exist as MVPs (see
 > Status above); the rest is specified in [`shield/docs`](shield/docs) but not
 > built.
 
@@ -140,6 +140,7 @@ cargo run --bin mnz-verify -- sample | \
   cargo run --bin mnz-verify -- verify -      # offline verification => VERIFIED
 ./demo-pipeline.sh                            # agent -> ledger -> witness -> verifier, then attacks
 ./demo-network.sh                             # the same over mTLS, with impostors refused
+./demo-gossip.sh                              # 3 witnesses gossip; a split view is convicted
 ```
 
 ```mermaid

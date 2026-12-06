@@ -100,7 +100,54 @@ pub struct Witness {
     seed: zeroize::Zeroizing<[u8; 32]>,
     pub log_key_id: Hash,
     pub state: Option<StoredCheckpoint>,
+    /// every checkpoint this witness ever accepted, oldest first
+    history: Vec<StoredCheckpoint>,
     _lock: Lock,
+}
+
+/// A witness's signed statement "this is the latest checkpoint I accepted",
+/// exchanged between witnesses (and auditors) to compare views.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WitnessHead {
+    pub witness_key: String,
+    pub checkpoint: StoredCheckpoint,
+    /// the witness's cosignature over the checkpoint
+    pub signature: String,
+}
+
+/// Check a head: the log's signatures, the pinned log key, and the
+/// witness's own signature. Returns the checkpoint.
+pub fn verify_head(h: &WitnessHead, log_key_id: &Hash) -> Result<Checkpoint, String> {
+    let cp = h.checkpoint.verified()?.checkpoint;
+    if cp.key_id != *log_key_id {
+        return Err("the head is for a different log".into());
+    }
+    let ok = match (from_hex(&h.witness_key), from_hex(&h.signature)) {
+        (Ok(pk), Ok(sig)) => crate::verify_witness_sig(&pk, &cp, &sig),
+        _ => false,
+    };
+    if !ok {
+        return Err("the witness signature on the head does not verify".into());
+    }
+    Ok(cp)
+}
+
+/// Result of comparing this witness's view with a peer's head.
+#[derive(Debug)]
+pub enum Gossip {
+    /// Same checkpoint, or one this witness already accepted.
+    Consistent(String),
+    /// Peer was ahead; with the log's proof this witness advanced to it.
+    Advanced(StoredCosig),
+    /// A consistency proof from the log is needed:
+    /// `mnz-ledger prove --counter COUNTER --from-size FROM_SIZE`.
+    NeedProof { counter: u64, from_size: u64 },
+    /// Two checkpoints signed by the log contradict each other: proven.
+    Misbehaviour(Box<Evidence>),
+    /// The log's proof does not connect the two views: suspected split view
+    /// (not provable from the two checkpoints alone).
+    SuspectedSplitView(String),
 }
 
 impl Witness {
@@ -153,11 +200,26 @@ impl Witness {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(format!("state.json: {e}")),
         };
+        let mut history = Vec::new();
+        let lines = crate::fsutil::read_lines(&dir.join("history.jsonl"), crate::store::MAX_LINE)?;
+        for (i, l) in lines.lines.iter().enumerate() {
+            let sc: StoredCheckpoint = serde_json::from_str(l)
+                .map_err(|e| format!("history.jsonl line {}: {e}", i + 1))?;
+            sc.verified()
+                .map_err(|e| format!("history.jsonl line {}: {e}", i + 1))?;
+            history.push(sc);
+        }
+        if let Some(st) = &state {
+            if history.last() != Some(st) {
+                history.push(st.clone()); // state written, history line lost in a crash
+            }
+        }
         Ok(Witness {
             dir: dir.to_path_buf(),
             seed,
             log_key_id: hash32(&cfg.log_key_id)?,
             state,
+            history,
             _lock: lock,
         })
     }
@@ -210,13 +272,10 @@ impl Witness {
             if prev == cp {
                 return Ok(self.cosign(&cp)); // already accepted: cosign again
             }
-            if let Some(kind) = contradiction(&prev, &cp) {
-                return Err(Misbehaviour(Box::new(Evidence {
-                    kind: kind.into(),
-                    log_key_id: to_hex(&self.log_key_id),
-                    previous: prev_sc.clone(),
-                    conflicting: sc,
-                })));
+            // against everything ever accepted, not only the latest: a log
+            // that re-signs an old counter differently is caught too
+            if let Some(ev) = self.find_contradiction(&cp, &sc) {
+                return Err(Misbehaviour(Box::new(ev)));
             }
             if cp.counter < prev.counter {
                 return Err(Rejected(format!(
@@ -249,10 +308,152 @@ impl Witness {
                 ))
             })?;
         }
+        let line = serde_json::to_string(&sc).map_err(|e| Rejected(e.to_string()))?;
+        crate::fsutil::append_line(&self.dir.join("history.jsonl"), &line).map_err(Rejected)?;
         let text = serde_json::to_string_pretty(&sc).map_err(|e| Rejected(e.to_string()))?;
         atomic_write(&self.dir.join("state.json"), text.as_bytes(), false).map_err(Rejected)?;
+        self.history.push(sc.clone());
         self.state = Some(sc);
         Ok(self.cosign(&cp))
+    }
+
+    fn find_contradiction(&self, cp: &Checkpoint, sc: &StoredCheckpoint) -> Option<Evidence> {
+        self.history.iter().find_map(|mine| {
+            let m = mine.to_hybrid().ok()?.checkpoint;
+            contradiction(&m, cp).map(|kind| Evidence {
+                kind: kind.into(),
+                log_key_id: to_hex(&self.log_key_id),
+                previous: mine.clone(),
+                conflicting: sc.clone(),
+            })
+        })
+    }
+
+    /// Every checkpoint this witness has accepted, oldest first.
+    pub fn history(&self) -> &[StoredCheckpoint] {
+        &self.history
+    }
+
+    /// This witness's signed latest view, for gossip. `None` before the
+    /// first accepted checkpoint.
+    pub fn head(&self) -> Option<WitnessHead> {
+        let sc = self.state.as_ref()?;
+        let cp = sc.to_hybrid().ok()?.checkpoint;
+        Some(WitnessHead {
+            witness_key: to_hex(&self.public_key()),
+            checkpoint: sc.clone(),
+            signature: to_hex(&witness_sign(&self.seed, &cp)),
+        })
+    }
+
+    /// Compare a peer's head with this witness's view. `proof` is a bundle
+    /// from the log connecting the two trees, when one is needed (see
+    /// [`Gossip::NeedProof`]). An invalid head or a proof for the wrong
+    /// checkpoints is an `Err`.
+    pub fn gossip(&mut self, peer: &WitnessHead, proof: Option<&Bundle>) -> Result<Gossip, String> {
+        let pc = verify_head(peer, &self.log_key_id)?;
+        if let Some(ev) = self.find_contradiction(&pc, &peer.checkpoint) {
+            return Ok(Gossip::Misbehaviour(Box::new(ev)));
+        }
+        let Some(mine_sc) = self.state.clone() else {
+            return Ok(match proof {
+                None => Gossip::NeedProof {
+                    counter: pc.counter,
+                    from_size: 0,
+                },
+                Some(b) => self.advance_to(peer, &pc, b)?,
+            });
+        };
+        let mine = mine_sc.to_hybrid()?.checkpoint;
+        if self
+            .history
+            .iter()
+            .any(|h| h.checkpoint == peer.checkpoint.checkpoint)
+        {
+            return Ok(Gossip::Consistent(format!(
+                "checkpoint {} is one I accepted too",
+                pc.counter
+            )));
+        }
+        if pc.counter > mine.counter {
+            // peer is ahead: the log must prove my tree is a prefix of theirs
+            return Ok(match proof {
+                None => Gossip::NeedProof {
+                    counter: pc.counter,
+                    from_size: mine.size,
+                },
+                Some(b) => self.advance_to(peer, &pc, b)?,
+            });
+        }
+        // peer is behind: the log must prove their tree is a prefix of mine
+        let Some(b) = proof else {
+            return Ok(Gossip::NeedProof {
+                counter: mine.counter,
+                from_size: pc.size,
+            });
+        };
+        if b.checkpoint != mine_sc.checkpoint {
+            return Err(format!(
+                "the proof must be for my checkpoint {}",
+                mine.counter
+            ));
+        }
+        let c = b
+            .consistency
+            .as_ref()
+            .ok_or("the proof bundle has no consistency proof")?;
+        if c.old_size != pc.size || hash32(&c.old_root)? != pc.root {
+            return Err(format!(
+                "the proof must start from the peer's tree (size {})",
+                pc.size
+            ));
+        }
+        let hashes: Vec<Hash> = c
+            .proof
+            .iter()
+            .map(|h| hash32(h))
+            .collect::<Result<_, _>>()?;
+        let (Ok(m), Ok(n)) = (usize::try_from(pc.size), usize::try_from(mine.size)) else {
+            return Ok(Gossip::SuspectedSplitView("sizes out of range".into()));
+        };
+        Ok(
+            if crate::verify_consistency(m, n, &pc.root, &mine.root, &hashes) {
+                Gossip::Consistent(format!(
+                    "peer's checkpoint {} is a proven prefix of mine ({})",
+                    pc.counter, mine.counter
+                ))
+            } else {
+                Gossip::SuspectedSplitView(format!(
+                "the log's proof does not show the peer's tree (size {}) is a prefix of mine (size {})",
+                pc.size, mine.size
+            ))
+            },
+        )
+    }
+
+    fn advance_to(
+        &mut self,
+        peer: &WitnessHead,
+        pc: &Checkpoint,
+        b: &Bundle,
+    ) -> Result<Gossip, String> {
+        if b.checkpoint != peer.checkpoint.checkpoint {
+            return Err(format!(
+                "the proof must be for the peer's checkpoint {}",
+                pc.counter
+            ));
+        }
+        let (my_size, _) = self.size_root();
+        if self.state.is_some() && b.consistency.as_ref().map(|c| c.old_size) != Some(my_size) {
+            return Err(format!(
+                "the proof must start from my tree (size {my_size})"
+            ));
+        }
+        Ok(match self.observe(b) {
+            Ok(c) => Gossip::Advanced(c),
+            Err(ObserveError::Misbehaviour(ev)) => Gossip::Misbehaviour(ev),
+            Err(ObserveError::Rejected(r)) => Gossip::SuspectedSplitView(r),
+        })
     }
 }
 
@@ -490,5 +691,198 @@ mod tests {
             };
             assert!(check_evidence(&e).is_err());
         }
+    }
+
+    // ------------------------------- gossip -------------------------------
+
+    fn led_with(payloads: &[&str]) -> Ledger {
+        let mut l = Ledger::new();
+        for (i, p) in payloads.iter().enumerate() {
+            l.append(evt(i as u64, p));
+        }
+        l
+    }
+
+    fn witness(name: &str, signer: &HybridCheckpointSigner) -> Witness {
+        let d = crate::fsutil::test_dir(name).join("w");
+        Witness::init(&d, &signer.key_id()).unwrap();
+        Witness::open(&d).unwrap()
+    }
+
+    #[test]
+    fn honest_witnesses_agree_and_catch_up_through_gossip() {
+        let signer = HybridCheckpointSigner::from_seeds(&[1; 32], &[2; 32]);
+        let mut a = witness("g-a", &signer);
+        let mut b = witness("g-b", &signer);
+        let l3 = led_with(&["x", "y", "z"]);
+        let l5 = led_with(&["x", "y", "z", "u", "v"]);
+        let c1 = bundle_for(&l3, &signer, 1, 10, None);
+        a.observe(&c1).unwrap();
+        b.observe(&c1).unwrap();
+        assert!(matches!(
+            b.gossip(&a.head().unwrap(), None).unwrap(),
+            Gossip::Consistent(_)
+        ));
+
+        // a moves ahead; b needs the log's proof from its own size
+        a.observe(&bundle_for(&l5, &signer, 5, 20, Some(3)))
+            .unwrap();
+        let ha = a.head().unwrap();
+        match b.gossip(&ha, None).unwrap() {
+            Gossip::NeedProof { counter, from_size } => assert_eq!((counter, from_size), (5, 3)),
+            g => panic!("{g:?}"),
+        }
+        // a proof for the wrong checkpoint or from the wrong size is an error
+        assert!(b
+            .gossip(&ha, Some(&bundle_for(&l5, &signer, 6, 21, Some(3))))
+            .is_err());
+        assert!(b
+            .gossip(&ha, Some(&bundle_for(&l5, &signer, 5, 20, Some(2))))
+            .is_err());
+        let mut proof = bundle_for(&l5, &signer, 5, 20, Some(3));
+        proof.checkpoint = ha.checkpoint.checkpoint.clone();
+        proof.signatures = ha.checkpoint.signatures.clone();
+        assert!(matches!(
+            b.gossip(&ha, Some(&proof)).unwrap(),
+            Gossip::Advanced(_)
+        ));
+        assert_eq!(b.size_root().0, 5);
+
+        // a witness that is behind is checked the other way round
+        let mut c = witness("g-c", &signer);
+        c.observe(&c1).unwrap();
+        let hc = c.head().unwrap();
+        match a.gossip(&hc, None).unwrap() {
+            Gossip::Consistent(_) => {} // a accepted checkpoint 1 itself
+            g => panic!("{g:?}"),
+        }
+        let mut d = witness("g-d", &signer);
+        let l4 = led_with(&["x", "y", "z", "u"]);
+        d.observe(&bundle_for(&l4, &signer, 3, 15, None)).unwrap(); // a checkpoint a never saw
+        let hd = d.head().unwrap();
+        match a.gossip(&hd, None).unwrap() {
+            Gossip::NeedProof { counter, from_size } => assert_eq!((counter, from_size), (5, 4)),
+            g => panic!("{g:?}"),
+        }
+        let mut back = bundle_for(&l5, &signer, 5, 20, Some(4));
+        back.checkpoint = a.state.clone().unwrap().checkpoint;
+        back.signatures = a.state.clone().unwrap().signatures;
+        assert!(matches!(
+            a.gossip(&hd, Some(&back)).unwrap(),
+            Gossip::Consistent(_)
+        ));
+    }
+
+    #[test]
+    fn gossip_convicts_a_log_that_showed_witnesses_different_histories() {
+        let signer = HybridCheckpointSigner::from_seeds(&[1; 32], &[2; 32]);
+        let mut a = witness("s-a", &signer);
+        let mut b = witness("s-b", &signer);
+        let base = led_with(&["x", "y"]);
+        let c1 = bundle_for(&base, &signer, 1, 10, None);
+        a.observe(&c1).unwrap();
+        b.observe(&c1).unwrap();
+        let honest = led_with(&["x", "y", "z"]);
+        let forked = led_with(&["x", "y", "EVIL"]);
+        a.observe(&bundle_for(&honest, &signer, 2, 11, Some(2)))
+            .unwrap();
+        b.observe(&bundle_for(&forked, &signer, 2, 11, Some(2)))
+            .unwrap();
+        // each witness alone saw a valid, growing log; comparing heads convicts
+        match a.gossip(&b.head().unwrap(), None).unwrap() {
+            Gossip::Misbehaviour(ev) => assert_eq!(check_evidence(&ev).unwrap(), "equivocation"),
+            g => panic!("{g:?}"),
+        }
+    }
+
+    #[test]
+    fn split_view_without_a_shared_counter_is_flagged() {
+        let signer = HybridCheckpointSigner::from_seeds(&[1; 32], &[2; 32]);
+        let mut a = witness("n-a", &signer);
+        let mut b = witness("n-b", &signer);
+        let base = led_with(&["x", "y"]);
+        let c1 = bundle_for(&base, &signer, 1, 10, None);
+        a.observe(&c1).unwrap();
+        b.observe(&c1).unwrap();
+        let honest = led_with(&["x", "y", "z"]);
+        let forked = led_with(&["x", "y", "EVIL", "w"]);
+        a.observe(&bundle_for(&honest, &signer, 2, 11, Some(2)))
+            .unwrap();
+        let fb = bundle_for(&forked, &signer, 3, 12, Some(2));
+        b.observe(&fb).unwrap();
+        let hb = b.head().unwrap();
+        // a must ask the log to connect its tree (size 3) to b's (size 4)
+        let Gossip::NeedProof { from_size, .. } = a.gossip(&hb, None).unwrap() else {
+            panic!("expected NeedProof");
+        };
+        assert_eq!(from_size, 3);
+        // the (forked) log can only offer a proof from ITS size-3 tree
+        let mut p = bundle_for(&forked, &signer, 3, 12, Some(3));
+        p.checkpoint = hb.checkpoint.checkpoint.clone();
+        p.signatures = hb.checkpoint.signatures.clone();
+        match a.gossip(&hb, Some(&p)).unwrap() {
+            Gossip::SuspectedSplitView(_) => {}
+            g => panic!("{g:?}"),
+        }
+        assert_eq!(a.size_root().0, 3); // a did not move to the forked view
+    }
+
+    #[test]
+    fn forged_heads_are_refused() {
+        let signer = HybridCheckpointSigner::from_seeds(&[1; 32], &[2; 32]);
+        let other = HybridCheckpointSigner::from_seeds(&[3; 32], &[4; 32]);
+        let mut a = witness("f-a", &signer);
+        let mut b = witness("f-b", &signer);
+        let l = led_with(&["x"]);
+        b.observe(&bundle_for(&l, &signer, 1, 1, None)).unwrap();
+        let good = b.head().unwrap();
+        assert!(verify_head(&good, &signer.key_id()).is_ok());
+        let mut h = good.clone();
+        h.signature = to_hex(&[0u8; 64]);
+        assert!(a.gossip(&h, None).is_err());
+        let mut h = good.clone();
+        h.witness_key = to_hex(&agent_public_key(&[9; 32]));
+        assert!(a.gossip(&h, None).is_err());
+        let mut h = good.clone();
+        h.checkpoint.checkpoint.size += 1;
+        assert!(a.gossip(&h, None).is_err());
+        // a head about a different log
+        let mut x = witness("f-x", &other);
+        x.observe(&bundle_for(&l, &other, 1, 1, None)).unwrap();
+        assert!(a.gossip(&x.head().unwrap(), None).is_err());
+        // no state yet: an empty witness has no head
+        assert!(a.head().is_none());
+    }
+
+    #[test]
+    fn history_survives_restart_and_catches_resigned_old_counters() {
+        let signer = HybridCheckpointSigner::from_seeds(&[1; 32], &[2; 32]);
+        let d = crate::fsutil::test_dir("hist").join("w");
+        Witness::init(&d, &signer.key_id()).unwrap();
+        let mut w = Witness::open(&d).unwrap();
+        let l2 = led_with(&["x", "y"]);
+        let l4 = led_with(&["x", "y", "z", "u"]);
+        w.observe(&bundle_for(&l2, &signer, 1, 10, None)).unwrap();
+        w.observe(&bundle_for(&l4, &signer, 2, 11, Some(2)))
+            .unwrap();
+        drop(w);
+        let mut w = Witness::open(&d).unwrap();
+        assert_eq!(w.history().len(), 2);
+        // the log re-signs counter 1 over different content, later in time
+        let other = led_with(&["x", "Y", "z", "u", "v"]);
+        let b = bundle_for(&other, &signer, 1, 12, Some(4));
+        match w.observe(&b) {
+            Err(ObserveError::Misbehaviour(ev)) => {
+                assert_eq!(ev.kind, "equivocation");
+                assert_eq!(ev.previous.checkpoint.counter, 1);
+            }
+            r => panic!("{r:?}"),
+        }
+        // a corrupted history line is detected on open
+        drop(w);
+        let h = d.join("history.jsonl");
+        let t = std::fs::read_to_string(&h).unwrap();
+        std::fs::write(&h, t.replacen("\"size\":2", "\"size\":3", 1)).unwrap();
+        assert!(Witness::open(&d).is_err());
     }
 }

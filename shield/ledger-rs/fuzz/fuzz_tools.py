@@ -8,7 +8,9 @@ Properties checked on every iteration:
   * `mnz-ledger verify-store` still passes afterwards (rejections are logged
     cleanly, the store stays consistent);
   * `mnz-witness observe` never crashes or hangs on mutated bundles, and when
-    it reports misbehaviour (exit 3) the evidence really proves it.
+    it reports misbehaviour (exit 3) the evidence really proves it;
+  * `mnz-witness gossip` never crashes on mutated peer heads, never advances
+    on one, and any misbehaviour it reports is proven by the evidence.
 
 Usage: fuzz_tools.py BIN_DIR ITERATIONS SEED
 """
@@ -130,7 +132,22 @@ def main():
                 # accepted state changes are reverted so every case starts equal
                 shutil.rmtree(wdir)
                 shutil.copytree(snapshot, wdir)
-        print(f"fuzz_tools: {len(stream)} submissions, {N} bundles, seed {SEED}: "
+        # 3. hostile witness heads in gossip
+        shutil.rmtree(wdir)
+        shutil.copytree(snapshot, wdir)
+        head = run([WITNESS, "head", "--dir", wdir]).stdout.decode()
+        before = open(os.path.join(wdir, "state.json")).read()
+        for _ in range(N):
+            m = mutate_json(head) if rng.random() < 0.7 else mutate_text(head)
+            p = run([WITNESS, "gossip", "--dir", wdir, "--peer", "-"], m, ok=(0, 1, 2, 3, 4, 5))
+            if p.returncode == 2 and b"not valid UTF-8" not in p.stderr:
+                raise SystemExit(f"FAIL: unexpected input error: {p.stderr!r}")
+            if p.returncode == 3:
+                run([WITNESS, "check-evidence", "-"], p.stdout)
+                convictions += 1
+            if open(os.path.join(wdir, "state.json")).read() != before:
+                raise SystemExit(f"FAIL: a mutated head without a proof moved the witness: {m!r}")
+        print(f"fuzz_tools: {len(stream)} submissions, {N} bundles, {N} heads, seed {SEED}: "
               f"no crash, no forgery accepted, {convictions} convictions all proven")
     finally:
         shutil.rmtree(d, ignore_errors=True)

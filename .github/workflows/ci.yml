@@ -109,6 +109,10 @@ jobs:
         working-directory: shield/ledger-rs
         run: ./demo-network.sh
 
+      - name: Gossip demo (3 witnesses; split view convicted; 2-of-3 policy)
+        working-directory: shield/ledger-rs
+        run: ./demo-gossip.sh
+
       - name: Offline verifier — clean bundle must VERIFY
         working-directory: shield/ledger-rs
         run: cargo run --quiet --locked --bin mnz-verify -- sample | cargo run --quiet --locked --bin mnz-verify -- verify -
