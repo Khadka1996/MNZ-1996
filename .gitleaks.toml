@@ -1,0 +1,13 @@
+# gitleaks configuration: default rules, plus ONE narrow exception.
+#
+# shield/testvectors/wycheproof/ holds unmodified, SHA-256-pinned copies of the
+# public C2SP Wycheproof test vectors. They deliberately contain published
+# *test* private keys (e.g. `privateKeyPkcs8` in mldsa_65_sign_seed_test.json),
+# which match the generic-api-key rule. They protect nothing. Every other path
+# is still scanned with the full default rule set.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Public Wycheproof test vectors (pinned by SHA256SUMS)"
+paths = ['''^shield/testvectors/wycheproof/[^/]+\.json$''']

@@ -2,10 +2,12 @@
 
 **Scope:** MNZ-1996-SHIELD tamper-evident ledger: Python reference
 (`shield/ledger`), Rust core and `mnz-verify` offline verifier
-(`shield/ledger-rs`), as tagged **v0.1.1**.
-**Not in scope:** components that are still design documents (ingest API,
-agent, witnesses, policy engine, deception grid, MNZ-1996-HASH). They cannot be
-tested until they exist.
+(`shield/ledger-rs`), as tagged **v0.1.1**; plus, on `main`, the MVPs of the
+persistent store (`mnz-ledger`), host agent (`mnz-agent`) and witness
+(`mnz-witness`) — §2b.
+**Not in scope:** components that are still design documents (network ingest
+API, mTLS, witness gossip, policy engine, deception grid, MNZ-1996-HASH). They
+cannot be tested until they exist.
 
 > **Status: experimental, not production-ready.** Every result below is
 > reproducible, but nothing here has had an independent audit yet. See
@@ -22,7 +24,7 @@ tested until they exist.
 | Fuzzing the offline verifier | **10,000+ mutated bundles: 0 crashes, 0 hangs, 0 forgeries accepted** (after fixes) |
 | Mutation testing (`cargo-mutants`) | **203 mutants: 186 caught, 0 missed** (17 do not compile) |
 | Python ↔ Rust parity | byte-identical on all published vectors |
-| Minimum Rust version | verified on exactly 1.88 |
+| Minimum Rust version | verified on exactly 1.89 (1.89 for `File::try_lock`; dependencies need 1.88) |
 | Dependency vulnerabilities (RustSec + OSV) | **0** across 46 crates |
 | Supply-chain policy (`cargo-deny`) | advisories, bans, licenses, sources: **all ok** |
 | Secrets in git history (`gitleaks`) | **0** |
@@ -76,6 +78,30 @@ Each row is an attack we actually ran, with the outcome we observed.
 | Non-hex / non-ASCII / odd-length hex | **Rejected without panic** (fixed in audit) |
 | Deep JSON nesting, binary garbage, empty input, wrong types | **Clean rejection** |
 
+### 2b. Attacks on the running pipeline (agent → ledger → witness → verifier)
+
+Run against the real binaries by `shield/ledger-rs/tests/tools.rs` and
+`demo-pipeline.sh` (both in CI).
+
+| Attack | Outcome | Caught by |
+|---|---|---|
+| Edit, delete, reorder, duplicate or truncate lines of the stored log | **Detected** | `verify-store`: prefix roots of signed checkpoints, admission replay |
+| Strip an agent's signature from a stored event | **Detected** | registered hosts must have signed events |
+| Edit a stored checkpoint line | **Detected** | hybrid signature check |
+| Forge events for a host without its key (impersonation) | **Rejected and logged** | per-host epoch key; `ledger.rejected` event |
+| Replay a host's genuine events | **Not logged twice** | sequence numbers + exact-resend detection |
+| Use a key from an earlier epoch after rotation | **Rejected** | ledger follows the announced key chain |
+| Host goes silent (agent killed) | **Reported** | heartbeats + `mnz-ledger silence` |
+| Log file truncated on the host | **Reported** | `agent.log-truncated` event |
+| Operator rewrites history and re-signs it (split view) | **Convicted** | witness refuses; evidence checkable offline by anyone |
+| Doctored misbehaviour evidence | **Rejected** | `check-evidence` re-verifies both log signatures |
+| Show the witness an older checkpoint (rollback) | **Refused** | witness keeps its last state |
+| Fewer witnesses than the auditor's threshold | **Not verified** | `mnz-verify` witness policy |
+| Witness cosignature copied to another checkpoint, or one witness counted twice | **Rejected** | cosignature covers the checkpoint bytes; distinct keys counted |
+| Crash in the middle of a write | **Recovered and logged** | torn final line removed, `ledger.recovered-torn-write` event |
+| Second concurrent writer; stale lock after a crash | **Locked out; no stale lock** | OS file lock released when the process dies |
+| Key file readable by other users | **Refused** | mode check (must be 0600) |
+
 ## 3. Bugs found and fixed
 
 Every fix ships with a regression test, so it cannot silently come back.
@@ -93,6 +119,10 @@ Every fix ships with a regression test, so it cannot silently come back.
 | 9 | Low | Declared minimum Rust 1.74; dependencies need 1.88 | MSRV check |
 | 10 | Low | Vector self-checks used `assert` (removed by `python -O`) | bandit |
 | 11 | Test gap | No test for same-size history rewrite, per-field checkpoint drift, alg/leaf edge cases | cargo-mutants |
+| 12 | Medium | Sequence check saturated at 2^64 − 1, so a replay of the maximum sequence number looked normal | review while porting the check to Rust |
+| 13 | Medium | Lock file left behind when a tool exited early (e.g. witness reporting misbehaviour), blocking the next run; a crash would do the same | end-to-end tests → replaced by an OS file lock |
+| 14 | Low | CI actions referenced by mutable tags (`@v4`), so an upstream change could alter the build | semgrep → pinned to commit SHAs |
+| 15 | Low | Test temp directories had predictable names in the shared system temp dir | semgrep |
 
 ## 4. OWASP-style API checklist (shieldfy/API-Security-Checklist)
 
@@ -108,7 +138,7 @@ today. It is adopted as the acceptance checklist for the ingest API
 | Output (generic errors, no secrets, proper status) | **Yes** (CLI) | Exit codes 0/1/2; no secret material ever printed |
 | CI & CD (tests, static analysis, dependency checks) | **Yes** | Unit/integration/fuzz/Wycheproof tests, clippy, semgrep, bandit, cargo-audit, cargo-deny, gitleaks |
 | CI & CD: code review, no self-approval | Not yet | Single maintainer; needs branch protection + second reviewer |
-| Monitoring, IDS, alerting | No (no service) | Planned with the agent/witness layer |
+| Monitoring, IDS, alerting | Partly | Rejected events logged as evidence; silent-host and log-truncation detection; no alerting service yet |
 | Secrets management (rotation, HSM) | Partly | No secrets in repo (gitleaks); HSM/rotation designed in KEY-MANAGEMENT.md, not built |
 | Zero trust (mTLS, request signing) | Partly | Checkpoints are signed (hybrid PQ); mTLS planned |
 
@@ -119,8 +149,10 @@ today. It is adopted as the acceptance checklist for the ingest API
   vetted libraries' own guarantees.
 - **Coverage-guided fuzzing** (cargo-fuzz/libFuzzer) not set up; our fuzzer is
   black-box and mutation-based.
-- **Unbuilt components** (agent, witnesses, API) have no tests because they
-  have no code. A compromised host *before* events reach the log, colluding
+- **Unbuilt components** (network API, mTLS, witness gossip, policy engine)
+  have no tests because they have no code. The agent, store and witness are
+  MVPs with the limits listed in `shield/ledger-rs/README.md` (local pipe, file
+  keys, single witness, no rate limiting). A compromised host *before* events reach the log, colluding
   insiders, and kernel-level attackers are outside what the ledger alone can
   stop (THREAT-MODEL.md, "Residual loopholes").
 - Known, reviewed: duplicate crate versions (two RustCrypto generations, from
@@ -133,7 +165,7 @@ least:
 
 1. An independent security audit of the ledger and verifier.
 2. Constant-time testing (dudect) and coverage-guided fuzzing.
-3. The witness layer, so checkpoints live outside the operator's control.
+3. Several independent witnesses with gossip (one witness exists today).
 4. Key management in an HSM/KMS with rotation (designed, not built).
 5. Code review by a second maintainer, branch protection, signed releases.
 6. Real-world use by early adopters, with issues fixed in public.
@@ -150,7 +182,8 @@ python3 gen_vectors.py --check
 
 # Rust core + verifier
 cd ../ledger-rs
-cargo test --locked                       # unit, CLI, Wycheproof, parity
+cargo test --locked                       # unit, CLI, Wycheproof, parity, end-to-end attacks
+./demo-pipeline.sh                        # agent -> ledger -> witness -> verifier, then attacks
 cargo test --no-default-features --locked
 cargo build --release --locked
 python3 fuzz/fuzz_verify.py target/release/mnz-verify 2000 1

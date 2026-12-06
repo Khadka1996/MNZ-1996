@@ -2,17 +2,20 @@
 
 Every capability promised anywhere in the docs, and where it really stands.
 Updated with each release. **Current release: v0.1.1 — research prototype.**
+This file describes `main`, which is ahead of v0.1.1 (Month-1 steps 1–4 below).
 
 Legend: ✅ built and tested · 🟡 partial · ❌ not built (design only)
 
 ## Verdict
 
-**MNZ-1996 is a prototype, not production software.** One component (the
-tamper-evident ledger *library* and its offline verifier) is built and tested
-to a high standard. It is roughly the first half of roadmap Month 1
-(TEST-PLAN.md). Everything else in the design (the running service, agent,
-witnesses, policy engine, deception grid, AI analyst, dashboard, and the
-whole crypto pillar) does not exist as code yet.
+**MNZ-1996 is a prototype, not production software.** The tamper-evident
+ledger library and offline verifier are built and tested to a high standard,
+and Month 1 of the roadmap (TEST-PLAN.md) now has working MVPs on top of
+them: a persistent store (`mnz-ledger`), a host agent with forward-secure
+signing (`mnz-agent`) and an independent witness (`mnz-witness`), connected
+by a local pipe. Everything else in the design (network ingest with mTLS,
+witness gossip, HSM-backed keys, policy engine, deception grid, AI analyst,
+dashboard, and the whole crypto pillar) does not exist as code yet.
 
 ## MNZ-1996-SHIELD
 
@@ -29,17 +32,17 @@ whole crypto pillar) does not exist as code yet.
 | Key-ID inside every signature (KEY-MANAGEMENT rule 2) | ✅ | SHA3 key fingerprint bound into signed bytes; verifier checks it names the embedded keys |
 | Stable ML-DSA key across restarts | ✅ | keys derived from stored 32-byte seeds; Wycheproof seeded-keygen vectors pass |
 | Monotonic checkpoint counter enforced | ✅ | `check_progression`: rejects rollback, equivocation, shrink, time reversal, key change |
-| **Persistent storage** (PostgreSQL append-only role) | ❌ | ledger is in-memory only |
+| **Persistent storage** (PostgreSQL append-only role) | 🟡 | `mnz-ledger`: append-only JSON-lines files, fsync per event, OS lock, crash repair, full self-audit (`verify-store`). Not PostgreSQL; whole log held in memory |
 | Offline verifier CLI `mnz-verify` | ✅ | strict, fuzzed, hostile-input tested |
-| Agent event signatures, forward-secure epoch keys | ❌ | events are unsigned today |
-| Witnesses, gossip, split-view detection | ❌ | |
+| Agent event signatures, forward-secure epoch keys | ✅ | `mnz-agent`: SHA3 seed ratchet, next key announced under the previous key; ledger enforces the key chain. Keys are files, not HSM/TPM |
+| Witnesses, gossip, split-view detection | 🟡 | `mnz-witness`: append-only countersigning, rollback refusal, offline-checkable equivocation/fork evidence; `mnz-verify` enforces a witness threshold. No gossip between witnesses yet |
 | External timestamping / Ethereum anchor | ❌ | |
 
 ### Other layers and components
 
 | Component (source doc) | Status |
 |---|---|
-| Rust agent: collection, send-now, heartbeats, mTLS 24h certs (ARCHITECTURE, THREAT-MODEL) | ❌ |
+| Rust agent: collection, send-now, heartbeats, mTLS 24h certs (ARCHITECTURE, THREAT-MODEL) | 🟡 file tail, signing, send-now, heartbeats, silence and truncation detection; ❌ mTLS, network transport, kernel sources |
 | Ingest API, Node LTS + Fastify, schema validation (ARCHITECTURE) | ❌ |
 | Streaming / cache (NATS or Redis) | ❌ |
 | Detection rules, ATT&CK mapping (THREAT-MODEL §18) | ❌ |
@@ -50,7 +53,7 @@ whole crypto pillar) does not exist as code yet.
 | Deception grid, 5 honeytoken types, beacons, tarpits, PoW challenges (DECEPTION) | ❌ |
 | Behavioral fingerprinting (JA4) against IP spoofing (DECEPTION, G2) | ❌ |
 | Dashboard, Next.js, display-only | ❌ |
-| Key management: HSM/KMS, rotation, revocation list, key-transparency log, FROST 3-of-5 root (KEY-MANAGEMENT) | ❌ |
+| Key management: HSM/KMS, rotation, revocation list, key-transparency log, FROST 3-of-5 root (KEY-MANAGEMENT) | 🟡 agent epoch-key rotation only; ❌ everything else |
 | Self-protection: Sigstore-signed releases, SLSA, SBOM, reproducible builds, anti-rollback updates (ARCHITECTURE, G8) | ❌ |
 
 ## MNZ-1996-CRYPTO
@@ -69,7 +72,7 @@ whole crypto pillar) does not exist as code yet.
 | Test layer | Status |
 |---|---|
 | Wycheproof / known-answer | ✅ Ed25519 + ML-DSA-65 (verify + seeded keygen) |
-| Ledger tamper suite | 🟡 12/12 for data-at-rest attacks; the rows needing an agent, clock, witnesses or updates (timestamp skew, clock desync, agent termination/impersonation, fake heartbeat, flooding, policy rollback, split-view, witness compromise, malicious update) need those components first |
+| Ledger tamper suite | 🟡 12/12 data-at-rest attacks (Python) + end-to-end attacks on the real binaries (`tests/tools.rs`, `demo-pipeline.sh`): stored-log edit/delete/reorder/truncate/duplicate, stripped agent signature, forged checkpoint, agent impersonation, replay, old-epoch key, history rewrite (equivocation evidence), witness rollback, agent silence, host log truncation, crash mid-write. Still missing: timestamp skew, clock desync, flooding, policy rollback, witness compromise, malicious update |
 | Fuzzing | 🟡 black-box verifier fuzzer in CI; coverage-guided `cargo-fuzz` not set up |
 | Mutation testing | ✅ 186/186 viable mutants caught |
 | Static analysis | ✅ clippy, semgrep, bandit · ❌ CodeQL |
@@ -83,9 +86,9 @@ whole crypto pillar) does not exist as code yet.
 
 | Goal | Status |
 |---|---|
-| G1 Tamper-evident | 🟡 ledger level done |
+| G1 Tamper-evident | 🟡 ledger, agent signatures and one witness done; no gossip/anchor |
 | G2 Anti-spoofing · G3 Deception · G4 AI-resistant · G5 Containment | ❌ |
-| G6 Shield survives attacks on itself | 🟡 ledger/proof/verifier rows only |
+| G6 Shield survives attacks on itself | 🟡 ledger, verifier, agent-impersonation, split-view and rollback rows |
 | G7 Crypto correctness | 🟡 Wycheproof done; dudect not |
 | G8 Supply chain | 🟡 pinned + audited; no signed releases/SLSA |
 | G9 Hash analyzed | ❌ |
@@ -101,13 +104,23 @@ whole crypto pillar) does not exist as code yet.
 | Second maintainer / code review | ❌ |
 | Cryptanalysis bounty | ❌ planned |
 
-## Next steps, in order (finish Month 1 properly)
+## Month 1 steps (done on `main`, as MVPs)
 
-1. **Ledger completeness:** sequence-gap check in Rust, key-ID in signatures,
-   seeded ML-DSA keys, monotonic counter enforcement.
-2. **Persistence + service:** append-only storage and an `mnz-ledger` command
-   that appends events and issues signed checkpoints.
-3. **First witness:** an independent process that countersigns checkpoints and
-   detects split views; this closes the "operator rewrites everything" gap.
-4. **Agent MVP:** collect, sign (epoch keys), send now, heartbeat.
-5. Then Month 2 onward: honeytokens, detection, policy engine, independent audit.
+1. ✅ **Ledger completeness:** per-host sequence check in Rust, key-ID in
+   signatures, seeded ML-DSA keys, anti-rollback (`check_progression`).
+2. ✅ **Persistence + service:** `mnz-ledger` (append-only store, signed
+   checkpoints, proofs, self-audit).
+3. ✅ **First witness:** `mnz-witness` (countersigns only append-only growth,
+   convicts equivocation/forks with offline-checkable evidence) and
+   witness thresholds in `mnz-verify`.
+4. ✅ **Agent MVP:** `mnz-agent` (collect from a file, sign with
+   forward-secure epoch keys, send now, heartbeats).
+
+## Next steps, in order
+
+1. **Network ingest** with mTLS (Fastify per DEPENDENCY-POLICY, or Rust)
+   replacing the local pipe; rate limiting.
+2. **Several witnesses + gossip** so clients compare views; an external
+   timestamp/anchor.
+3. **Keys in HSM/TPM/KMS**, key revocation list, log-key rotation.
+4. Then Month 2 onward: honeytokens, detection, policy engine, independent audit.

@@ -12,10 +12,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -45,11 +45,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Pinned Wycheproof vectors are unmodified
@@ -76,6 +77,14 @@ jobs:
         working-directory: shield/ledger-rs
         run: cargo test --locked --test wycheproof -- --nocapture
 
+      - name: Agent -> ledger -> witness -> verifier, and attacks on each
+        working-directory: shield/ledger-rs
+        run: cargo test --locked --test tools
+
+      - name: Verifier-only build (no operational tools)
+        working-directory: shield/ledger-rs
+        run: cargo test --locked --no-default-features --features bundle --lib --bins
+
       - name: Serde-free crypto core builds and tests
         working-directory: shield/ledger-rs
         run: cargo test --no-default-features --locked
@@ -84,6 +93,10 @@ jobs:
         working-directory: shield/ledger-rs
         run: cargo build --release --locked
 
+      - name: Pipeline demo (agent -> ledger -> witness -> verifier; attacks caught)
+        working-directory: shield/ledger-rs
+        run: ./demo-pipeline.sh
+
       - name: Offline verifier — clean bundle must VERIFY
         working-directory: shield/ledger-rs
         run: cargo run --quiet --locked --bin mnz-verify -- sample | cargo run --quiet --locked --bin mnz-verify -- verify -
@@ -91,6 +104,10 @@ jobs:
       - name: Fuzz the offline verifier (no crash, no hang, no forgery)
         working-directory: shield/ledger-rs
         run: python3 fuzz/fuzz_verify.py target/release/mnz-verify 600 "$GITHUB_RUN_NUMBER"
+
+      - name: Fuzz the ledger and witness (no crash, no forged event accepted)
+        working-directory: shield/ledger-rs
+        run: python3 fuzz/fuzz_tools.py target/release 300 "$GITHUB_RUN_NUMBER"
 
       - name: Offline verifier — tampered bundle must FAIL (exit 1)
         working-directory: shield/ledger-rs
@@ -102,14 +119,16 @@ jobs:
           fi
 
   msrv:
-    name: Minimum supported Rust (1.88)
+    name: Minimum supported Rust (1.89)
     runs-on: ubuntu-latest
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install Rust 1.88 (must match rust-version in Cargo.toml)
-        uses: dtolnay/rust-toolchain@1.88
+      - name: Install Rust 1.89 (must match rust-version in Cargo.toml)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.89"
 
       - name: Build and test on the minimum version
         working-directory: shield/ledger-rs
@@ -120,12 +139,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0   # full history, for the secrets scan
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: cargo-audit
 
@@ -134,7 +153,7 @@ jobs:
         run: cargo audit
 
       - name: Install cargo-deny
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: cargo-deny
 

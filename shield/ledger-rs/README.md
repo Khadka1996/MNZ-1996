@@ -131,11 +131,110 @@ forged bundle that verifies. The
 bundle format and logic live in `src/bundle.rs` (feature `bundle`, on by
 default); build the crypto core without it via `--no-default-features`.
 
+## Running it: `mnz-ledger`, `mnz-agent`, `mnz-witness`
+
+Three small programs turn the library into a working pipeline. The whole
+flow, including two attacks, runs in [`demo-pipeline.sh`](demo-pipeline.sh)
+(CI runs it on every push).
+
+```bash
+mnz-ledger init --store log/                         # keys.json, mode 0600
+mnz-agent  init --state agent.json --tenant acme --host web-1   # prints epoch-0 key
+mnz-ledger register-host --store log/ --tenant acme --host web-1 --key <KEY>
+mnz-witness init --dir w/ --log-key-id <KEY-ID from `mnz-ledger pubkey`>
+
+mnz-agent run --state agent.json --file /var/log/auth.log --follow --heartbeat 60 \
+  | mnz-ledger append --store log/ --require-auth --checkpoint-every 100
+
+mnz-ledger prove --store log/ --from-size "$(mnz-witness size --dir w/)" \
+  | mnz-witness observe --dir w/ - | mnz-ledger add-cosig --store log/ -
+mnz-ledger verify-store --store log/                 # full self-audit
+mnz-ledger silence --store log/ --max-silence 300    # hosts that went quiet
+```
+
+### `mnz-ledger` — persistent store
+
+A directory of append-only JSON-lines files (`events.jsonl`,
+`checkpoints.jsonl`, `cosigs.jsonl`). Every line is one `write` followed by
+`fsync`; nothing is rewritten in place; one writer at a time (OS file lock,
+released automatically if the process dies). A line cut off by a crash is
+removed on the next write and the repair is itself logged.
+
+Admission rules, applied when an event arrives and re-checked by
+`verify-store`:
+
+| Situation | Result |
+|---|---|
+| Registered host, valid signature by its current epoch key | accepted |
+| Registered host, unsigned / wrong key / old epoch | **rejected** |
+| Signed event from an unregistered host, or any host with `--require-auth` and no registration | **rejected** |
+| Sequence number not advancing (replay, reorder) | **rejected** |
+| Exact re-send of the last event (agent restart) | no-op, not logged twice |
+| Sequence number jumps forward | accepted, **gap** stays visible in `verify-store` |
+| Reserved ids (`@…`) or event types (`ledger.*`), oversize fields | **rejected** |
+
+Every rejection is appended to the log as a `ledger.rejected` event, so
+forgery attempts become evidence instead of disappearing.
+
+`verify-store` replays the whole log through the same rules and checks every
+checkpoint (both signatures, key-ID, root and chain tip of its prefix,
+progression from the previous one) and every witness cosignature. Edits,
+deletions, reorders, truncation, duplicated lines, stripped agent signatures
+and forged checkpoint lines are all reported (`tests/tools.rs`).
+
+### `mnz-agent` — host agent MVP
+
+Tails a file and emits one signed event per line on stdout, immediately.
+
+- **Forward-secure epoch keys:** every N events (`--epoch-events`, default
+  1000) the seed is ratcheted (`SHA3(SHIELD-v1-RATCHET ‖ seed)`), the old seed
+  is overwritten, and the new public key is announced in an `agent.key`
+  event signed by the old key. Stealing today's seed does not let an attacker
+  sign as an earlier epoch.
+- **Persist, then send:** sequence number and file offset are saved
+  (atomic rename) before an event is emitted, so a crash can only produce a
+  visible gap, never a silent duplicate.
+- **Heartbeats** (`--follow --heartbeat SECS`) and `mnz-ledger silence`
+  detect a host that goes quiet; **log truncation** on the host is reported
+  as an `agent.log-truncated` event.
+
+### `mnz-witness` — independent witness
+
+Pins the log's key-ID and keeps the last checkpoint it accepted. It
+countersigns a new checkpoint only with a consistency proof from its own
+last tree, a higher counter and no time reversal. Two checkpoints that the
+log signed but which cannot both be honest (same counter with different
+content, same size with different root, a later counter over a smaller tree,
+or time going backwards) are written out as **evidence**; anyone can check
+it with `mnz-witness check-evidence`, with no trust in the witness.
+
+`mnz-verify` accepts the cosignatures in a bundle and, if the auditor sets
+`trusted_witnesses: {keys, threshold}`, requires that many distinct trusted
+witnesses to have countersigned the checkpoint.
+
+### Honest limits of these MVPs
+
+- Transport is a local pipe; there is **no network ingest, no mTLS** yet.
+- Signing keys are files (mode 0600), **not an HSM/TPM**. The seed buffers
+  this code holds are wiped with `zeroize`, but intermediate copies (JSON
+  parsing, inside the crypto libraries) are not guaranteed to be. Copies of
+  an overwritten seed can also survive on disk blocks or in backups; forward
+  security assumes they do not.
+- **One witness, no gossip** between witnesses or clients: a log could still
+  show *different* witnesses different histories until their views are
+  compared. Use several witnesses and a threshold.
+- The agent sees only what reaches the file. A host that is already
+  compromised can lie before signing (THREAT-MODEL.md, residual risks).
+- A flood of junk input grows the log (each rejection is logged); there is
+  no rate limiting yet.
+- The whole log is loaded into memory; fine for tests and small deployments,
+  not for billions of events.
+
 ## Status
 
 EXPERIMENTAL — not for production use. In place: hash-integrity, Ed25519
 checkpoints, hybrid Ed25519 + ML-DSA checkpoints, RFC 6962 inclusion and
-consistency proofs, Wycheproof-tested signature verification, and the offline
-verifier CLI.
+consistency proofs, Wycheproof-tested signature verification, the offline
+verifier CLI, and MVPs of the persistent store, the host agent and a witness.
 Keys here live in memory for tests; in production they belong in an HSM/TPM/KMS
 and rotate (KEY-MANAGEMENT.md).

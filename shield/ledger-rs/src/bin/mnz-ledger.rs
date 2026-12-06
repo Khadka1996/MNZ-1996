@@ -1,0 +1,245 @@
+//! mnz-ledger — persistent tamper-evident log (MNZ-1996-SHIELD).
+//!
+//!   mnz-ledger init          --store DIR
+//!   mnz-ledger pubkey        --store DIR
+//!   mnz-ledger register-host --store DIR --tenant T --host H --key HEX
+//!   mnz-ledger append        --store DIR [--require-auth] [--checkpoint-every N]   (stdin: JSON lines)
+//!   mnz-ledger checkpoint    --store DIR
+//!   mnz-ledger prove         --store DIR [--counter C] [--index I] [--from-size M]
+//!   mnz-ledger add-cosig     --store DIR [FILE|-]
+//!   mnz-ledger verify-store  --store DIR
+//!   mnz-ledger silence       --store DIR --max-silence SECS [--now UNIX]
+//!
+//! Exit code: 0 = ok, 1 = check failed / refused, 2 = usage or I/O error.
+
+use std::io::{BufRead, Read};
+use std::path::Path;
+use std::process::exit;
+
+use mnz1996_ledger::bundle::to_hex;
+use mnz1996_ledger::cli::Args;
+use mnz1996_ledger::store::{Outcome, Store, StoredCosig, MAX_LINE};
+
+const USAGE: &str = "mnz-ledger — persistent tamper-evident log
+
+USAGE:
+  mnz-ledger init          --store DIR
+  mnz-ledger pubkey        --store DIR
+  mnz-ledger register-host --store DIR --tenant T --host H --key HEX
+  mnz-ledger append        --store DIR [--require-auth] [--checkpoint-every N]  (JSON lines on stdin)
+  mnz-ledger checkpoint    --store DIR
+  mnz-ledger prove         --store DIR [--counter C] [--index I] [--from-size M]
+  mnz-ledger add-cosig     --store DIR [FILE|-]
+  mnz-ledger verify-store  --store DIR
+  mnz-ledger silence       --store DIR --max-silence SECS [--now UNIX]
+";
+
+fn die(code: i32, msg: impl std::fmt::Display) -> ! {
+    eprintln!("mnz-ledger: {msg}");
+    exit(code)
+}
+
+fn main() {
+    // args_os: non-UTF-8 arguments are a clean error, never a panic.
+    let argv = std::env::args_os().collect(); // nosemgrep
+    let a = Args::parse(
+        argv,
+        &[
+            "store",
+            "tenant",
+            "host",
+            "key",
+            "checkpoint-every",
+            "counter",
+            "index",
+            "from-size",
+            "max-silence",
+            "now",
+        ],
+        &["require-auth"],
+    )
+    .unwrap_or_else(|e| die(2, format!("{e}\n\n{USAGE}")));
+    if a.command.is_empty() || a.command == "help" {
+        eprint!("{USAGE}");
+        exit(2);
+    }
+    let store = a.req("store").unwrap_or_else(|e| die(2, e));
+    let dir = Path::new(store);
+    let num = |n: &str| a.u64_opt(n).unwrap_or_else(|e| die(2, e));
+
+    match a.command.as_str() {
+        "init" => {
+            Store::init(dir).unwrap_or_else(|e| die(2, e));
+            print_pubkey(&Store::open(dir, false).unwrap_or_else(|e| die(2, e)));
+            eprintln!(
+                "created store {} (keys.json is secret: back it up offline)",
+                dir.display()
+            );
+        }
+        "pubkey" => print_pubkey(&Store::open(dir, false).unwrap_or_else(|e| die(2, e))),
+        "register-host" => {
+            let mut s = Store::open(dir, true).unwrap_or_else(|e| die(2, e));
+            let (t, h, k) = (
+                a.req("tenant").unwrap_or_else(|e| die(2, e)),
+                a.req("host").unwrap_or_else(|e| die(2, e)),
+                a.req("key").unwrap_or_else(|e| die(2, e)),
+            );
+            s.register_host(t, h, k).unwrap_or_else(|e| die(1, e));
+            eprintln!("registered {t}/{h}");
+        }
+        "append" => append(
+            dir,
+            a.flag("require-auth"),
+            num("checkpoint-every").unwrap_or(0),
+        ),
+        "checkpoint" => {
+            let mut s = Store::open(dir, true).unwrap_or_else(|e| die(2, e));
+            let sc = s.checkpoint().unwrap_or_else(|e| die(1, e));
+            println!("{}", serde_json::to_string_pretty(&sc).unwrap_or_default());
+        }
+        "prove" => {
+            let s = Store::open(dir, false).unwrap_or_else(|e| die(2, e));
+            let b = s
+                .prove(num("counter"), num("index"), num("from-size"))
+                .unwrap_or_else(|e| die(1, e));
+            println!("{}", b.to_json());
+        }
+        "add-cosig" => {
+            let src = a.positional.first().map_or("-", String::as_str);
+            let text = read_all(src);
+            let c: StoredCosig = serde_json::from_str(&text)
+                .unwrap_or_else(|e| die(1, format!("bad cosignature: {e}")));
+            let mut s = Store::open(dir, true).unwrap_or_else(|e| die(2, e));
+            match s.add_cosig(c) {
+                Ok(true) => eprintln!("cosignature stored"),
+                Ok(false) => eprintln!("cosignature already stored"),
+                Err(e) => die(1, e),
+            }
+        }
+        "verify-store" => {
+            let s = Store::open(dir, false).unwrap_or_else(|e| die(1, format!("FAIL: {e}")));
+            let r = s.verify();
+            eprintln!(
+                "mnz-ledger verify-store: {} events, {} checkpoints",
+                r.events, r.checkpoints
+            );
+            for w in &r.warnings {
+                eprintln!("  warn: {w}");
+            }
+            for p in &r.problems {
+                eprintln!("  FAIL: {p}");
+            }
+            if r.problems.is_empty() {
+                eprintln!("  => STORE OK");
+            } else {
+                eprintln!(
+                    "  => STORE TAMPERED OR INVALID ({} problems)",
+                    r.problems.len()
+                );
+                exit(1);
+            }
+        }
+        "silence" => {
+            let max = a
+                .u64_opt("max-silence")
+                .and_then(|v| v.ok_or_else(|| "--max-silence is required".into()))
+                .unwrap_or_else(|e| die(2, e));
+            let now = num("now").unwrap_or_else(now_secs);
+            let s = Store::open(dir, false).unwrap_or_else(|e| die(2, e));
+            let silent = s.silent_hosts(max, now);
+            for (t, h, age) in &silent {
+                println!("SILENT {t}/{h} for {age}s");
+            }
+            if !silent.is_empty() {
+                exit(1);
+            }
+            eprintln!("all registered hosts reported within {max}s");
+        }
+        other => die(2, format!("unknown command '{other}'\n\n{USAGE}")),
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn print_pubkey(s: &Store) {
+    let (kid, keys) = s.public_keys();
+    let v = serde_json::json!({ "key_id": to_hex(&kid), "trusted_keys": keys });
+    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+}
+
+fn read_all(src: &str) -> String {
+    let reader: Box<dyn Read> = if src == "-" {
+        Box::new(std::io::stdin())
+    } else {
+        Box::new(std::fs::File::open(src).unwrap_or_else(|e| die(2, format!("{src}: {e}"))))
+    };
+    let mut buf = String::new();
+    reader
+        .take(MAX_LINE as u64)
+        .read_to_string(&mut buf)
+        .unwrap_or_else(|e| die(2, e));
+    buf
+}
+
+/// Stream JSON lines from stdin into the store. Each accepted event is on
+/// disk (fsync) before the next line is read.
+fn append(dir: &Path, require_auth: bool, every: u64) {
+    let mut s = Store::open(dir, true).unwrap_or_else(|e| die(2, e));
+    let stdin = std::io::stdin();
+    let mut input = stdin.lock();
+    let (mut ok, mut dup, mut rej, mut gaps, mut since) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut buf = Vec::new();
+    let mut lineno = 0u64;
+    loop {
+        buf.clear();
+        // bounded read: a line longer than MAX_LINE is rejected, not buffered
+        let n = (&mut input)
+            .take(MAX_LINE as u64 + 1)
+            .read_until(b'\n', &mut buf)
+            .unwrap_or_else(|e| die(2, e));
+        if n == 0 {
+            break;
+        }
+        lineno += 1;
+        if buf.last() != Some(&b'\n') && n as u64 > MAX_LINE as u64 {
+            // skip the rest of the oversized line
+            let mut sink = Vec::new();
+            let _ = input.read_until(b'\n', &mut sink);
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let line = text.trim_end_matches(['\n', '\r']);
+        if line.trim().is_empty() {
+            continue;
+        }
+        match s.submit(line, require_auth).unwrap_or_else(|e| die(2, e)) {
+            Outcome::Accepted { gap } => {
+                ok += 1;
+                since += 1;
+                if let Some((from, to)) = gap {
+                    gaps += 1;
+                    eprintln!(
+                        "line {lineno}: accepted with sequence GAP (expected {from}, got {to})"
+                    );
+                }
+            }
+            Outcome::AlreadyLogged => dup += 1,
+            Outcome::Rejected(r) => {
+                rej += 1;
+                eprintln!("line {lineno}: REJECTED: {r}");
+            }
+        }
+        if every > 0 && since >= every {
+            s.checkpoint().unwrap_or_else(|e| die(2, e));
+            since = 0;
+        }
+    }
+    if every > 0 && since > 0 {
+        s.checkpoint().unwrap_or_else(|e| die(2, e));
+    }
+    eprintln!("accepted {ok}, already logged {dup}, rejected {rej}, gaps {gaps}");
+}

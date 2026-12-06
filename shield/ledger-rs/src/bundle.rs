@@ -10,12 +10,12 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    root_from_proof, verify_consistency, Checkpoint, Event, Hash, HybridSignedCheckpoint, Ledger,
-    SignedCheckpoint, ALG_ED25519, ALG_HYBRID_ED25519_MLDSA65,
+    root_from_proof, verify_consistency, verify_witness_sig, Checkpoint, Event, Hash,
+    HybridSignedCheckpoint, Ledger, SignedCheckpoint, ALG_ED25519, ALG_HYBRID_ED25519_MLDSA65,
 };
 
 // --------------------------- hex helpers (tiny, non-crypto) ---------------------------
-fn to_hex(b: &[u8]) -> String {
+pub fn to_hex(b: &[u8]) -> String {
     let mut s = String::with_capacity(b.len() * 2);
     for byte in b {
         s.push_str(&format!("{:02x}", byte));
@@ -25,7 +25,7 @@ fn to_hex(b: &[u8]) -> String {
 
 /// Strict hex decoder for untrusted input: ASCII hex digits only (no sign,
 /// whitespace or multi-byte chars), even length. Never panics.
-fn from_hex(s: &str) -> Result<Vec<u8>, String> {
+pub fn from_hex(s: &str) -> Result<Vec<u8>, String> {
     let b = s.as_bytes();
     if !b.len().is_multiple_of(2) {
         return Err("hex string has odd length".into());
@@ -45,7 +45,7 @@ fn from_hex(s: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
-fn hash32(s: &str) -> Result<Hash, String> {
+pub fn hash32(s: &str) -> Result<Hash, String> {
     let v = from_hex(s)?;
     <[u8; 32]>::try_from(v.as_slice()).map_err(|_| "expected 32-byte hash".to_string())
 }
@@ -98,7 +98,7 @@ impl From<&WireEvent> for Event {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WireCheckpoint {
     pub version: u64,
@@ -138,21 +138,21 @@ impl WireCheckpoint {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WireEd25519 {
     pub public_key: String, // 32-byte hex
     pub signature: String,  // 64-byte hex
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WireMlDsa {
     pub public_key: String, // hex
     pub signature: String,  // hex
 }
 
-#[derive(Serialize, Deserialize, Clone, Default)]
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WireSignatures {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -193,6 +193,24 @@ pub struct WireTrustedKeys {
     pub mldsa: Option<String>,
 }
 
+/// A witness countersignature over the bundle's checkpoint
+/// (`SHIELD-v1-WITNESS` || checkpoint signing bytes, Ed25519).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct WireCosignature {
+    pub witness_key: String, // 32-byte hex
+    pub signature: String,   // 64-byte hex
+}
+
+/// The auditor's witness policy: which witness keys count, and how many
+/// distinct ones must have countersigned the checkpoint.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct WireTrustedWitnesses {
+    pub keys: Vec<String>,
+    pub threshold: u64,
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Bundle {
@@ -206,6 +224,12 @@ pub struct Bundle {
     /// signature by *some* key is not enough — it must be the expected key).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trusted_keys: Option<WireTrustedKeys>,
+    /// Witness countersignatures over the checkpoint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub witness_cosignatures: Vec<WireCosignature>,
+    /// Optional witness policy; when present it must be met.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trusted_witnesses: Option<WireTrustedWitnesses>,
 }
 
 impl Bundle {
@@ -230,6 +254,10 @@ pub struct VerifyReport {
     pub alg_ok: Option<bool>,
     /// The signed key-ID names exactly the embedded public keys and alg.
     pub key_id_ok: Option<bool>,
+    /// The witness policy (`trusted_witnesses`) is met.
+    pub witness_ok: Option<bool>,
+    /// Distinct trusted witnesses with a valid cosignature.
+    pub witnesses_valid: usize,
     pub overall_ok: bool,
     pub notes: Vec<String>,
 }
@@ -377,6 +405,9 @@ pub fn verify_bundle(b: &Bundle) -> VerifyReport {
         }
     }
 
+    // ---- witness countersignatures ----
+    check_witnesses(b, &cp, &mut r);
+
     // ---- overall ----
     // Every check that ran must have passed, the signatures present must be
     // exactly the ones the signed alg requires, and Ed25519 (required by every
@@ -391,6 +422,7 @@ pub fn verify_bundle(b: &Bundle) -> VerifyReport {
         r.consistency_ok,
         r.alg_ok,
         r.key_id_ok,
+        r.witness_ok,
     ]
     .into_iter()
     .any(none_is_false);
@@ -400,6 +432,51 @@ pub fn verify_bundle(b: &Bundle) -> VerifyReport {
         && r.ed25519_ok == Some(true)
         && no_failures;
     r
+}
+
+fn check_witnesses(b: &Bundle, cp: &Checkpoint, r: &mut VerifyReport) {
+    let Some(policy) = &b.trusted_witnesses else {
+        if !b.witness_cosignatures.is_empty() {
+            r.notes.push(format!(
+                "{} witness cosignature(s) present but no trusted witnesses pinned; not counted",
+                b.witness_cosignatures.len()
+            ));
+        }
+        return;
+    };
+    let trusted: std::collections::BTreeSet<String> =
+        policy.keys.iter().map(|k| k.to_lowercase()).collect();
+    let mut valid = std::collections::BTreeSet::new();
+    for c in &b.witness_cosignatures {
+        let key = c.witness_key.to_lowercase();
+        if !trusted.contains(&key) {
+            r.notes
+                .push(format!("cosignature from untrusted witness {key} ignored"));
+            continue;
+        }
+        let ok = match (from_hex(&key), from_hex(&c.signature)) {
+            (Ok(pk), Ok(sig)) => verify_witness_sig(&pk, cp, &sig),
+            _ => false,
+        };
+        if ok {
+            valid.insert(key);
+        } else {
+            r.notes
+                .push(format!("invalid cosignature from trusted witness {key}"));
+        }
+    }
+    r.witnesses_valid = valid.len();
+    let ok = policy.threshold >= 1 && valid.len() as u64 >= policy.threshold;
+    if policy.threshold == 0 {
+        r.notes.push("witness threshold must be at least 1".into());
+    } else if !ok {
+        r.notes.push(format!(
+            "only {} of the required {} trusted witnesses countersigned",
+            valid.len(),
+            policy.threshold
+        ));
+    }
+    r.witness_ok = Some(ok);
 }
 
 fn build_ed(cp: &Checkpoint, e: &WireEd25519) -> Result<SignedCheckpoint, String> {
@@ -556,6 +633,8 @@ pub fn sample_bundle(tamper: bool) -> Bundle {
             ed25519: Some(to_hex(&signed.ed25519_pub)),
             mldsa: Some(to_hex(&signed.mldsa_pub)),
         }),
+        witness_cosignatures: Vec::new(),
+        trusted_witnesses: None,
     }
 }
 
@@ -753,6 +832,8 @@ mod tests {
             inclusion: None,
             consistency: None,
             trusted_keys: None,
+            witness_cosignatures: Vec::new(),
+            trusted_witnesses: None,
         };
         assert!(verify_bundle(&b).overall_ok);
         // an extra ML-DSA half on an Ed25519-only checkpoint is a mismatch
@@ -816,6 +897,8 @@ mod tests {
             inclusion: None,
             consistency: None,
             trusted_keys: None,
+            witness_cosignatures: Vec::new(),
+            trusted_witnesses: None,
         };
         let r = verify_bundle(&b);
         assert_eq!((r.ed25519_ok, r.mldsa_ok), (Some(true), Some(true)));
@@ -907,5 +990,73 @@ mod tests {
             sb.ed25519.as_ref().unwrap().public_key
         );
         assert!(verify_bundle(&a).overall_ok && verify_bundle(&b).overall_ok);
+    }
+
+    fn cosign(b: &mut Bundle, seed: u8) -> String {
+        let cp = b.checkpoint.to_checkpoint().unwrap();
+        let s = [seed; 32];
+        let key = to_hex(&crate::agent_public_key(&s));
+        b.witness_cosignatures.push(WireCosignature {
+            witness_key: key.clone(),
+            signature: to_hex(&crate::witness_sign(&s, &cp)),
+        });
+        key
+    }
+
+    #[test]
+    fn witness_threshold_is_enforced() {
+        let mut b = sample_bundle(false);
+        let w1 = cosign(&mut b, 1);
+        let w2 = cosign(&mut b, 2);
+        let w3 = to_hex(&crate::agent_public_key(&[3u8; 32])); // never signs
+                                                               // no policy: cosignatures are reported but not counted, still verifies
+        let r = verify_bundle(&b);
+        assert!(r.overall_ok && r.witness_ok.is_none());
+        assert!(r.notes.iter().any(|n| n.contains("no trusted witnesses")));
+        for (keys, t, want) in [
+            (vec![w1.clone(), w2.clone(), w3.clone()], 2, true),
+            (vec![w1.clone(), w2.clone(), w3.clone()], 3, false),
+            (vec![w1.clone(), w3.clone()], 2, false),
+            (vec![w1.clone()], 1, true),
+            (vec![w1.clone(), w2.clone()], 0, false), // zero threshold is a misconfiguration
+            (vec![], 1, false),
+        ] {
+            b.trusted_witnesses = Some(WireTrustedWitnesses { keys, threshold: t });
+            let r = verify_bundle(&b);
+            assert_eq!(r.witness_ok, Some(want), "threshold {t}");
+            assert_eq!(r.overall_ok, want);
+        }
+    }
+
+    #[test]
+    fn witness_cosignature_cannot_be_reused_or_duplicated() {
+        let mut b = sample_bundle(false);
+        let w1 = cosign(&mut b, 1);
+        // the same witness listed twice counts once
+        let dup = b.witness_cosignatures[0].clone();
+        b.witness_cosignatures.push(dup);
+        b.trusted_witnesses = Some(WireTrustedWitnesses {
+            keys: vec![w1.clone(), w1.to_uppercase()],
+            threshold: 2,
+        });
+        assert_eq!(verify_bundle(&b).witnesses_valid, 1);
+        assert!(!verify_bundle(&b).overall_ok);
+        b.trusted_witnesses = Some(WireTrustedWitnesses {
+            keys: vec![w1],
+            threshold: 1,
+        });
+        assert!(verify_bundle(&b).overall_ok);
+        // a cosignature over another checkpoint does not transfer
+        b.checkpoint.counter += 1;
+        assert_eq!(verify_bundle(&b).witness_ok, Some(false));
+        // garbage hex in a cosignature fails cleanly
+        let mut c = sample_bundle(false);
+        let k = cosign(&mut c, 1);
+        c.witness_cosignatures[0].signature = "zz".into();
+        c.trusted_witnesses = Some(WireTrustedWitnesses {
+            keys: vec![k],
+            threshold: 1,
+        });
+        assert!(!verify_bundle(&c).overall_ok);
     }
 }

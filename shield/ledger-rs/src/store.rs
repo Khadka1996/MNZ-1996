@@ -1,0 +1,1173 @@
+//! Persistent, append-only ledger store (used by `mnz-ledger`).
+//!
+//! A store is a directory:
+//!
+//! | file | contents |
+//! |---|---|
+//! | `keys.json` | the log's two 32-byte signing seeds (mode 0600) |
+//! | `events.jsonl` | one [`Record`] per line: the event + the agent's signature |
+//! | `checkpoints.jsonl` | one signed hybrid checkpoint per line |
+//! | `cosigs.jsonl` | witness countersignatures |
+//!
+//! Every line is written with one `write` and `fsync`ed before the call
+//! returns. Nothing is ever rewritten in place. Anyone with write access to
+//! the directory can still edit these files; that is **detected** (by
+//! `verify`, and by witnesses holding earlier checkpoints), not prevented.
+//!
+//! Event admission rules ([`Store::submit`]):
+//! * events from a **registered** host must carry a valid signature by the
+//!   host's current epoch key; `agent.key` events move the host to its next
+//!   epoch key (forward security, see `agent_sign`);
+//! * a sequence number that does not advance is rejected (replay/reorder),
+//!   except an exact re-send of the last event, which is a no-op;
+//! * a sequence number that jumps forward is accepted and stays visible as
+//!   a gap (`Ledger::seq_anomalies`);
+//! * every rejection is itself logged as a `ledger.rejected` event.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sha3::{Digest, Sha3_256};
+
+use crate::bundle::{
+    from_hex, hash32, to_hex, Bundle, WireCheckpoint, WireConsistency, WireCosignature,
+    WireEd25519, WireEvent, WireInclusion, WireMlDsa, WireSignatures, WireTrustedKeys,
+};
+use crate::fsutil::{
+    append_line, create_secret, now_secs, random32, read_lines, read_secret, truncate_to, Lock,
+};
+use crate::{
+    agent_signing_bytes, check_progression, consistency_proof, inclusion_proof, merkle_root,
+    verify_agent_sig, verify_witness_sig, Checkpoint, Event, Hash, HybridCheckpointSigner,
+    HybridSignedCheckpoint, Ledger, SeqAnomalyKind, AGENT_KEY_EVENT, ALG_HYBRID_ED25519_MLDSA65,
+};
+
+/// Tenant and host id of events the ledger writes itself. Ids starting
+/// with `@` are reserved; agents cannot use them.
+pub const LEDGER_ID: &str = "@ledger";
+/// Longest accepted input line.
+pub const MAX_LINE: usize = 1 << 20;
+/// Longest accepted event payload.
+pub const MAX_PAYLOAD: usize = 64 * 1024;
+const MAX_ID: usize = 128;
+const MAX_TYPE: usize = 64;
+
+pub const EV_HOST_REGISTERED: &str = "ledger.host-registered";
+pub const EV_REJECTED: &str = "ledger.rejected";
+pub const EV_TORN_WRITE: &str = "ledger.recovered-torn-write";
+
+// ------------------------------- wire formats -------------------------------
+
+/// An agent's signature over an event (see `agent_signing_bytes`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WireAuth {
+    pub epoch: u64,
+    pub sig: String,
+}
+
+/// One line of `events.jsonl`.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Record {
+    pub event: WireEvent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<WireAuth>,
+}
+
+/// What an agent sends: an event without `ingest_time` (the ledger sets it).
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Submission {
+    pub version: u64,
+    pub tenant_id: String,
+    pub host_id: String,
+    pub seq_no: u64,
+    pub agent_time: u64,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub severity: String,
+    pub payload: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<WireAuth>,
+}
+
+impl Submission {
+    pub fn event(&self, ingest_time: u64) -> Event {
+        Event {
+            version: self.version,
+            tenant_id: self.tenant_id.clone(),
+            host_id: self.host_id.clone(),
+            seq_no: self.seq_no,
+            agent_time: self.agent_time,
+            ingest_time,
+            event_type: self.event_type.clone(),
+            severity: self.severity.clone(),
+            payload: self.payload.clone(),
+        }
+    }
+
+    pub fn from_event(e: &Event, auth: Option<WireAuth>) -> Self {
+        Submission {
+            version: e.version,
+            tenant_id: e.tenant_id.clone(),
+            host_id: e.host_id.clone(),
+            seq_no: e.seq_no,
+            agent_time: e.agent_time,
+            event_type: e.event_type.clone(),
+            severity: e.severity.clone(),
+            payload: e.payload.clone(),
+            auth,
+        }
+    }
+}
+
+/// Payload of an `agent.key` event: the host's next epoch key.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct AgentKeyPayload {
+    pub epoch: u64,
+    pub ed25519: String,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct HostRegisteredPayload {
+    tenant: String,
+    host: String,
+    ed25519: String,
+}
+
+/// A signed hybrid checkpoint as stored (and as a witness keeps it).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StoredCheckpoint {
+    pub checkpoint: WireCheckpoint,
+    pub signatures: WireSignatures,
+}
+
+impl StoredCheckpoint {
+    pub fn from_hybrid(h: &HybridSignedCheckpoint) -> Self {
+        StoredCheckpoint {
+            checkpoint: WireCheckpoint::from_checkpoint(&h.checkpoint),
+            signatures: WireSignatures {
+                ed25519: Some(WireEd25519 {
+                    public_key: to_hex(&h.ed25519_pub),
+                    signature: to_hex(&h.ed25519_sig),
+                }),
+                mldsa: Some(WireMlDsa {
+                    public_key: to_hex(&h.mldsa_pub),
+                    signature: to_hex(&h.mldsa_sig),
+                }),
+            },
+        }
+    }
+
+    pub fn to_hybrid(&self) -> Result<HybridSignedCheckpoint, String> {
+        let checkpoint = self.checkpoint.to_checkpoint()?;
+        let ed = self
+            .signatures
+            .ed25519
+            .as_ref()
+            .ok_or("missing Ed25519 signature")?;
+        let ml = self
+            .signatures
+            .mldsa
+            .as_ref()
+            .ok_or("missing ML-DSA signature")?;
+        let ed25519_sig: [u8; 64] = from_hex(&ed.signature)?
+            .try_into()
+            .map_err(|_| "Ed25519 signature must be 64 bytes".to_string())?;
+        Ok(HybridSignedCheckpoint {
+            checkpoint,
+            ed25519_pub: hash32(&ed.public_key)?,
+            ed25519_sig,
+            mldsa_pub: from_hex(&ml.public_key)?,
+            mldsa_sig: from_hex(&ml.signature)?,
+        })
+    }
+
+    /// Parse and verify: hybrid alg, key-ID, and both signatures.
+    pub fn verified(&self) -> Result<HybridSignedCheckpoint, String> {
+        let h = self.to_hybrid()?;
+        if h.checkpoint.alg != ALG_HYBRID_ED25519_MLDSA65 {
+            return Err(format!("unsupported checkpoint alg '{}'", h.checkpoint.alg));
+        }
+        if !h.verify() {
+            return Err("checkpoint signature or key-ID does not verify".into());
+        }
+        Ok(h)
+    }
+}
+
+/// One line of `cosigs.jsonl`: a witness countersignature for checkpoint
+/// number `counter`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StoredCosig {
+    pub counter: u64,
+    pub cosignature: WireCosignature,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeysFile {
+    version: u64,
+    ed25519_seed: String,
+    mldsa_seed: String,
+}
+
+// ----------------------------- admission rules -----------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HostKey {
+    epoch: u64,
+    pubkey: [u8; 32],
+}
+
+type HostId = (String, String);
+
+/// The state the admission rules need, rebuilt by replaying the log.
+#[derive(Default)]
+struct Tracker {
+    hosts: HashMap<HostId, HostKey>,
+    /// highest seq seen per host, and the digest of that event
+    last: HashMap<HostId, (u64, Hash)>,
+    /// last ingest time per host (for silence detection)
+    last_seen: HashMap<HostId, u64>,
+    ledger_seq: u64,
+}
+
+/// Outcome of offering an event to the admission rules.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Accept { gap: Option<(u64, u64)> },
+    AlreadyLogged,
+    Reject(String),
+}
+
+fn event_digest(e: &Event, auth: Option<&WireAuth>) -> Hash {
+    let mut b = agent_signing_bytes(e, auth.map_or(u64::MAX, |a| a.epoch));
+    if let Some(a) = auth {
+        b.extend_from_slice(a.sig.to_ascii_lowercase().as_bytes());
+    }
+    Sha3_256::digest(&b).into()
+}
+
+fn check_id(what: &str, v: &str) -> Result<(), String> {
+    if v.is_empty() || v.len() > MAX_ID {
+        return Err(format!("{what} must be 1..={MAX_ID} bytes"));
+    }
+    if v.starts_with('@') {
+        return Err(format!("{what} '{v}' is reserved (starts with '@')"));
+    }
+    if v.chars().any(char::is_control) {
+        return Err(format!("{what} contains control characters"));
+    }
+    Ok(())
+}
+
+fn check_fields(e: &Event) -> Result<(), String> {
+    if e.version != 1 {
+        return Err(format!("unsupported event version {}", e.version));
+    }
+    check_id("tenant_id", &e.tenant_id)?;
+    check_id("host_id", &e.host_id)?;
+    if e.event_type.is_empty() || e.event_type.len() > MAX_TYPE {
+        return Err(format!("type must be 1..={MAX_TYPE} bytes"));
+    }
+    if e.event_type.starts_with("ledger.") {
+        return Err("event types 'ledger.*' are reserved for the ledger".into());
+    }
+    if e.severity.is_empty() || e.severity.len() > MAX_TYPE {
+        return Err(format!("severity must be 1..={MAX_TYPE} bytes"));
+    }
+    if e.payload.len() > MAX_PAYLOAD {
+        return Err(format!("payload longer than {MAX_PAYLOAD} bytes"));
+    }
+    Ok(())
+}
+
+impl Tracker {
+    fn judge(&self, e: &Event, auth: Option<&WireAuth>, require_auth: bool) -> Verdict {
+        if let Err(r) = check_fields(e) {
+            return Verdict::Reject(r);
+        }
+        let key = (e.tenant_id.clone(), e.host_id.clone());
+        let last = self.last.get(&key).copied();
+        // An exact re-send of the last logged event (e.g. after an agent
+        // restart) is harmless: report it, do not log it twice.
+        if let Some((ls, lh)) = last {
+            if e.seq_no == ls && event_digest(e, auth) == lh {
+                return Verdict::AlreadyLogged;
+            }
+        }
+        match (self.hosts.get(&key), auth) {
+            (Some(k), Some(a)) => {
+                if a.epoch != k.epoch {
+                    return Verdict::Reject(format!(
+                        "signed with epoch {} but the host is at epoch {}",
+                        a.epoch, k.epoch
+                    ));
+                }
+                let ok = from_hex(&a.sig)
+                    .map(|sig| verify_agent_sig(&k.pubkey, e, a.epoch, &sig))
+                    .unwrap_or(false);
+                if !ok {
+                    return Verdict::Reject("agent signature does not verify".into());
+                }
+                if e.event_type == AGENT_KEY_EVENT {
+                    if let Err(r) = parse_key_payload(&e.payload, k.epoch) {
+                        return Verdict::Reject(r);
+                    }
+                }
+            }
+            (Some(_), None) => {
+                return Verdict::Reject("host is registered; unsigned events are refused".into())
+            }
+            (None, Some(_)) => {
+                return Verdict::Reject("signed event from a host that is not registered".into())
+            }
+            (None, None) => {
+                if require_auth {
+                    return Verdict::Reject("host is not registered (--require-auth)".into());
+                }
+                if e.event_type == AGENT_KEY_EVENT {
+                    return Verdict::Reject("key announcement from an unregistered host".into());
+                }
+            }
+        }
+        match last {
+            Some((ls, _)) if e.seq_no == ls => {
+                Verdict::Reject(format!("duplicate sequence number {} (replay)", e.seq_no))
+            }
+            Some((ls, _)) if e.seq_no < ls => Verdict::Reject(format!(
+                "sequence number {} is behind {} (replay or reorder)",
+                e.seq_no, ls
+            )),
+            Some((ls, _)) if e.seq_no > ls + 1 => Verdict::Accept {
+                gap: Some((ls + 1, e.seq_no)),
+            },
+            None if e.seq_no > 0 => Verdict::Accept {
+                gap: Some((0, e.seq_no)),
+            },
+            _ => Verdict::Accept { gap: None },
+        }
+    }
+
+    /// Record an accepted agent event. `key_change` applies an `agent.key`
+    /// rotation (only for events that passed `judge`).
+    fn apply(&mut self, e: &Event, auth: Option<&WireAuth>, key_change: bool) {
+        let key = (e.tenant_id.clone(), e.host_id.clone());
+        let high = self
+            .last
+            .get(&key)
+            .map_or(e.seq_no, |(ls, _)| (*ls).max(e.seq_no));
+        if high == e.seq_no {
+            self.last
+                .insert(key.clone(), (e.seq_no, event_digest(e, auth)));
+        }
+        self.last_seen.insert(key.clone(), e.ingest_time);
+        if key_change && e.event_type == AGENT_KEY_EVENT {
+            if let Some(k) = self.hosts.get(&key).copied() {
+                if let Ok(pk) = parse_key_payload(&e.payload, k.epoch) {
+                    self.hosts.insert(
+                        key,
+                        HostKey {
+                            epoch: k.epoch + 1,
+                            pubkey: pk,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// Apply an event the ledger wrote itself. Returns a problem if it is not
+    /// a well-formed ledger event in sequence.
+    fn apply_ledger_event(&mut self, e: &Event) -> Result<(), String> {
+        let mut problem = None;
+        if e.seq_no != self.ledger_seq {
+            problem = Some(format!(
+                "ledger event seq {} where {} was expected",
+                e.seq_no, self.ledger_seq
+            ));
+        }
+        self.ledger_seq = e.seq_no.saturating_add(1);
+        match e.event_type.as_str() {
+            EV_HOST_REGISTERED => {
+                let p: HostRegisteredPayload = serde_json::from_str(&e.payload)
+                    .map_err(|err| format!("bad host registration: {err}"))?;
+                let pk = hash32(&p.ed25519)?;
+                let key = (p.tenant, p.host);
+                if self.hosts.contains_key(&key) {
+                    return Err(format!("host {}/{} registered twice", key.0, key.1));
+                }
+                self.last_seen.insert(key.clone(), e.ingest_time);
+                self.hosts.insert(
+                    key,
+                    HostKey {
+                        epoch: 0,
+                        pubkey: pk,
+                    },
+                );
+            }
+            EV_REJECTED | EV_TORN_WRITE => {}
+            other => return Err(format!("unknown ledger event type '{other}'")),
+        }
+        problem.map_or(Ok(()), Err)
+    }
+}
+
+fn parse_key_payload(payload: &str, current_epoch: u64) -> Result<[u8; 32], String> {
+    let p: AgentKeyPayload =
+        serde_json::from_str(payload).map_err(|e| format!("bad key announcement: {e}"))?;
+    if Some(p.epoch) != current_epoch.checked_add(1) {
+        return Err(format!(
+            "key announcement for epoch {} but the next epoch is {}",
+            p.epoch,
+            current_epoch.saturating_add(1)
+        ));
+    }
+    let pk = hash32(&p.ed25519)?;
+    // reject keys a strict verifier would refuse anyway (small/mixed order)
+    let ok = ed25519_dalek::VerifyingKey::from_bytes(&pk)
+        .map(|vk| vk.to_edwards().is_torsion_free() && !vk.is_weak())
+        .unwrap_or(false);
+    if !ok {
+        return Err("announced key is not a valid Ed25519 public key".into());
+    }
+    Ok(pk)
+}
+
+// ---------------------------------- store ----------------------------------
+
+/// What happened to one submitted line.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Accepted { gap: Option<(u64, u64)> },
+    AlreadyLogged,
+    Rejected(String),
+}
+
+/// Result of [`Store::verify`].
+#[derive(Debug, Default)]
+pub struct StoreReport {
+    pub problems: Vec<String>,
+    pub warnings: Vec<String>,
+    pub events: usize,
+    pub checkpoints: usize,
+}
+
+pub struct Store {
+    dir: PathBuf,
+    signer: HybridCheckpointSigner,
+    pub ledger: Ledger,
+    records: Vec<Record>,
+    checkpoints: Vec<StoredCheckpoint>,
+    cosigs: Vec<StoredCosig>,
+    tracker: Tracker,
+    replay_problems: Vec<String>,
+    torn: Vec<String>,
+    _lock: Option<Lock>,
+}
+
+fn parse_seed(hex: &str) -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
+    let v = zeroize::Zeroizing::new(from_hex(hex)?);
+    let mut s = zeroize::Zeroizing::new([0u8; 32]);
+    if v.len() != 32 {
+        return Err("seed must be 32 bytes".into());
+    }
+    s.copy_from_slice(&v);
+    Ok(s)
+}
+
+impl Store {
+    const KEYS: &'static str = "keys.json";
+    const EVENTS: &'static str = "events.jsonl";
+    const CHECKPOINTS: &'static str = "checkpoints.jsonl";
+    const COSIGS: &'static str = "cosigs.jsonl";
+
+    /// Create a new store with fresh random keys. Refuses to touch an
+    /// existing store.
+    pub fn init(dir: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        if dir.join(Self::KEYS).exists() {
+            return Err(format!("{} already contains a store", dir.display()));
+        }
+        let ed = random32()?;
+        let ml = random32()?;
+        let keys = zeroize::Zeroizing::new(
+            serde_json::to_string(&KeysFile {
+                version: 1,
+                ed25519_seed: to_hex(&ed[..]),
+                mldsa_seed: to_hex(&ml[..]),
+            })
+            .map_err(|e| e.to_string())?,
+        );
+        create_secret(&dir.join(Self::KEYS), keys.as_bytes())
+    }
+
+    /// Open a store. `write` takes the directory lock and repairs a final
+    /// line cut off by a crash (and logs that it did).
+    pub fn open(dir: &Path, write: bool) -> Result<Store, String> {
+        let lock = if write {
+            Some(Lock::acquire(dir)?)
+        } else {
+            None
+        };
+        let keys_text = read_secret(&dir.join(Self::KEYS))?;
+        let keys: KeysFile =
+            serde_json::from_str(&keys_text).map_err(|e| format!("keys.json: {e}"))?;
+        if keys.version != 1 {
+            return Err("keys.json: unsupported version".into());
+        }
+        let signer = HybridCheckpointSigner::from_seeds(
+            &*parse_seed(&keys.ed25519_seed)?,
+            &*parse_seed(&keys.mldsa_seed)?,
+        );
+        let mut torn = Vec::new();
+        let mut read = |name: &str| -> Result<Vec<String>, String> {
+            let path = dir.join(name);
+            let l = read_lines(&path, MAX_LINE)?;
+            if l.torn_bytes > 0 {
+                if write {
+                    truncate_to(&path, l.complete_len)?;
+                }
+                torn.push(format!(
+                    "{name}: incomplete final line of {} bytes{}",
+                    l.torn_bytes,
+                    if write { " removed" } else { "" }
+                ));
+            }
+            Ok(l.lines)
+        };
+        let ev_lines = read(Self::EVENTS)?;
+        let cp_lines = read(Self::CHECKPOINTS)?;
+        let cs_lines = read(Self::COSIGS)?;
+
+        let parse =
+            |name: &str, i: usize, e: serde_json::Error| format!("{name} line {}: {e}", i + 1);
+        let mut s = Store {
+            dir: dir.to_path_buf(),
+            signer,
+            ledger: Ledger::new(),
+            records: Vec::new(),
+            checkpoints: Vec::new(),
+            cosigs: Vec::new(),
+            tracker: Tracker::default(),
+            replay_problems: Vec::new(),
+            torn,
+            _lock: lock,
+        };
+        for (i, l) in ev_lines.iter().enumerate() {
+            let rec: Record = serde_json::from_str(l).map_err(|e| parse(Self::EVENTS, i, e))?;
+            s.replay(i, rec);
+        }
+        for (i, l) in cp_lines.iter().enumerate() {
+            s.checkpoints
+                .push(serde_json::from_str(l).map_err(|e| parse(Self::CHECKPOINTS, i, e))?);
+        }
+        for (i, l) in cs_lines.iter().enumerate() {
+            s.cosigs
+                .push(serde_json::from_str(l).map_err(|e| parse(Self::COSIGS, i, e))?);
+        }
+        if write {
+            for t in s.torn.clone() {
+                s.append_ledger_event(
+                    EV_TORN_WRITE,
+                    "warn",
+                    &serde_json::json!({ "detail": t }).to_string(),
+                )?;
+            }
+        }
+        Ok(s)
+    }
+
+    /// Re-run the admission rules over a stored record.
+    fn replay(&mut self, i: usize, rec: Record) {
+        let e: Event = (&rec.event).into();
+        if e.tenant_id == LEDGER_ID && e.host_id == LEDGER_ID {
+            if let Err(p) = self.tracker.apply_ledger_event(&e) {
+                self.replay_problems.push(format!("event {i}: {p}"));
+            }
+        } else {
+            match self.tracker.judge(&e, rec.auth.as_ref(), false) {
+                Verdict::Accept { .. } => self.tracker.apply(&e, rec.auth.as_ref(), true),
+                Verdict::AlreadyLogged => {
+                    self.replay_problems
+                        .push(format!("event {i}: the same event is logged twice"));
+                    self.tracker.apply(&e, rec.auth.as_ref(), false);
+                }
+                Verdict::Reject(r) => {
+                    self.replay_problems.push(format!(
+                        "event {i} ({}/{} seq {}): {r}",
+                        e.tenant_id, e.host_id, e.seq_no
+                    ));
+                    self.tracker.apply(&e, rec.auth.as_ref(), false);
+                }
+            }
+        }
+        self.ledger.append(e);
+        self.records.push(rec);
+    }
+
+    fn write_record(&mut self, rec: Record) -> Result<(), String> {
+        let line = serde_json::to_string(&rec).map_err(|e| e.to_string())?;
+        append_line(&self.dir.join(Self::EVENTS), &line)?;
+        let e: Event = (&rec.event).into();
+        if e.tenant_id == LEDGER_ID {
+            self.tracker.apply_ledger_event(&e)?;
+        } else {
+            self.tracker.apply(&e, rec.auth.as_ref(), true);
+        }
+        self.ledger.append(e);
+        self.records.push(rec);
+        Ok(())
+    }
+
+    fn append_ledger_event(
+        &mut self,
+        typ: &str,
+        severity: &str,
+        payload: &str,
+    ) -> Result<(), String> {
+        let now = now_secs();
+        let e = Event {
+            version: 1,
+            tenant_id: LEDGER_ID.into(),
+            host_id: LEDGER_ID.into(),
+            seq_no: self.tracker.ledger_seq,
+            agent_time: now,
+            ingest_time: now,
+            event_type: typ.into(),
+            severity: severity.into(),
+            payload: payload.into(),
+        };
+        self.write_record(Record {
+            event: WireEvent::from(&e),
+            auth: None,
+        })
+    }
+
+    /// Offer one submitted line (a JSON [`Submission`]). I/O errors are
+    /// `Err`; a refused event is `Ok(Outcome::Rejected)` and is logged.
+    pub fn submit(&mut self, line: &str, require_auth: bool) -> Result<Outcome, String> {
+        let parsed = if line.len() > MAX_LINE {
+            Err(format!("line longer than {MAX_LINE} bytes"))
+        } else {
+            serde_json::from_str::<Submission>(line)
+                .map_err(|e| format!("malformed submission: {e}"))
+        };
+        let (verdict, who) = match &parsed {
+            Ok(sub) => {
+                let e = sub.event(now_secs());
+                let v = self.tracker.judge(&e, sub.auth.as_ref(), require_auth);
+                if let Verdict::Accept { .. } = v {
+                    self.write_record(Record {
+                        event: WireEvent::from(&e),
+                        auth: sub.auth.clone(),
+                    })?;
+                }
+                (
+                    v,
+                    Some((sub.tenant_id.clone(), sub.host_id.clone(), sub.seq_no)),
+                )
+            }
+            Err(r) => (Verdict::Reject(r.clone()), None),
+        };
+        Ok(match verdict {
+            Verdict::Accept { gap } => Outcome::Accepted { gap },
+            Verdict::AlreadyLogged => Outcome::AlreadyLogged,
+            Verdict::Reject(reason) => {
+                let digest: Hash = Sha3_256::digest(line.as_bytes()).into();
+                let mut reason_short = reason.clone();
+                reason_short.truncate(300);
+                let mut p = serde_json::json!({
+                    "reason": reason_short,
+                    "line_sha3": to_hex(&digest),
+                });
+                if let Some((t, h, s)) = who {
+                    let cut = |x: String| x.chars().take(MAX_ID).collect::<String>();
+                    p["tenant"] = cut(t).into();
+                    p["host"] = cut(h).into();
+                    p["seq"] = s.into();
+                }
+                self.append_ledger_event(EV_REJECTED, "warn", &p.to_string())?;
+                Outcome::Rejected(reason)
+            }
+        })
+    }
+
+    /// Enrol a host and its epoch-0 public key (from `mnz-agent init`).
+    pub fn register_host(
+        &mut self,
+        tenant: &str,
+        host: &str,
+        ed25519_hex: &str,
+    ) -> Result<(), String> {
+        check_id("tenant", tenant)?;
+        check_id("host", host)?;
+        let pk = hash32(ed25519_hex)?;
+        parse_key_payload(
+            &serde_json::json!({ "epoch": 1, "ed25519": to_hex(&pk) }).to_string(),
+            0,
+        )?;
+        if self
+            .tracker
+            .hosts
+            .contains_key(&(tenant.to_string(), host.to_string()))
+        {
+            return Err(format!("host {tenant}/{host} is already registered"));
+        }
+        let p = serde_json::to_string(&HostRegisteredPayload {
+            tenant: tenant.into(),
+            host: host.into(),
+            ed25519: to_hex(&pk),
+        })
+        .map_err(|e| e.to_string())?;
+        self.append_ledger_event(EV_HOST_REGISTERED, "info", &p)
+    }
+
+    pub fn key_id(&self) -> Hash {
+        self.signer.key_id()
+    }
+
+    /// The log's public keys, in the form auditors pin (`trusted_keys`).
+    pub fn public_keys(&self) -> (Hash, WireTrustedKeys) {
+        (
+            self.key_id(),
+            WireTrustedKeys {
+                ed25519: Some(to_hex(&self.signer.ed25519_public_key())),
+                mldsa: Some(to_hex(&self.signer.mldsa_public_key())),
+            },
+        )
+    }
+
+    pub fn checkpoints(&self) -> &[StoredCheckpoint] {
+        &self.checkpoints
+    }
+
+    /// Sign a new checkpoint over everything logged so far. The counter is
+    /// one more than the last, the time never goes backwards, and the new
+    /// checkpoint must pass `check_progression` against the previous one.
+    pub fn checkpoint(&mut self) -> Result<StoredCheckpoint, String> {
+        let prev: Option<Checkpoint> = match self.checkpoints.last() {
+            Some(sc) => Some(sc.verified()?.checkpoint),
+            None => None,
+        };
+        let counter = prev
+            .as_ref()
+            .map_or(Some(1), |p| p.counter.checked_add(1))
+            .ok_or("checkpoint counter exhausted")?;
+        let ts = prev
+            .as_ref()
+            .map_or(now_secs(), |p| p.timestamp.max(now_secs()));
+        let signed = self.signer.sign(self.ledger.checkpoint_hybrid(counter, ts));
+        if let Some(p) = &prev {
+            let size = usize::try_from(p.size).map_err(|_| "size overflow")?;
+            if size > self.ledger.size() {
+                return Err("the store is shorter than its last checkpoint (truncated?)".into());
+            }
+            check_progression(p, &signed.checkpoint, &self.ledger.consistency_proof(size))
+                .map_err(|e| format!("refusing to sign: {e:?} against the previous checkpoint"))?;
+        }
+        let sc = StoredCheckpoint::from_hybrid(&signed);
+        let line = serde_json::to_string(&sc).map_err(|e| e.to_string())?;
+        append_line(&self.dir.join(Self::CHECKPOINTS), &line)?;
+        self.checkpoints.push(sc.clone());
+        Ok(sc)
+    }
+
+    /// Build a verification bundle for checkpoint `counter` (default: the
+    /// latest), with an inclusion proof for event `index` and/or a
+    /// consistency proof from tree size `from_size`, plus any witness
+    /// cosignatures held for that checkpoint.
+    pub fn prove(
+        &self,
+        counter: Option<u64>,
+        index: Option<u64>,
+        from_size: Option<u64>,
+    ) -> Result<Bundle, String> {
+        let sc = match counter {
+            None => self
+                .checkpoints
+                .last()
+                .ok_or("no checkpoint yet; run checkpoint first")?,
+            Some(c) => self
+                .checkpoints
+                .iter()
+                .find(|s| s.checkpoint.counter == c)
+                .ok_or_else(|| format!("no checkpoint with counter {c}"))?,
+        };
+        let size = usize::try_from(sc.checkpoint.size).map_err(|_| "size overflow")?;
+        if size > self.ledger.size() {
+            return Err("the store is shorter than the checkpoint (truncated?)".into());
+        }
+        let leaves = self.ledger.leaves();
+        let leaves = &leaves[..size];
+        let inclusion = match index {
+            None => None,
+            Some(i) => {
+                let i = usize::try_from(i).map_err(|_| "index overflow")?;
+                if i >= size {
+                    return Err(format!(
+                        "index {i} is not covered by a checkpoint of size {size}"
+                    ));
+                }
+                Some(WireInclusion {
+                    index: i,
+                    tree_size: size,
+                    event: Some(self.records[i].event.clone()),
+                    leaf: None,
+                    proof: inclusion_proof(leaves, i)
+                        .iter()
+                        .map(|h| to_hex(h))
+                        .collect(),
+                })
+            }
+        };
+        let consistency = match from_size {
+            None => None,
+            Some(m) => {
+                let m = usize::try_from(m).map_err(|_| "size overflow")?;
+                if m > size {
+                    return Err(format!(
+                        "--from-size {m} is larger than the checkpoint ({size})"
+                    ));
+                }
+                Some(WireConsistency {
+                    old_size: m as u64,
+                    old_root: to_hex(&merkle_root(&leaves[..m])),
+                    proof: consistency_proof(leaves, m)
+                        .iter()
+                        .map(|h| to_hex(h))
+                        .collect(),
+                })
+            }
+        };
+        Ok(Bundle {
+            checkpoint: sc.checkpoint.clone(),
+            signatures: sc.signatures.clone(),
+            inclusion,
+            consistency,
+            trusted_keys: None,
+            witness_cosignatures: self
+                .cosigs
+                .iter()
+                .filter(|c| c.counter == sc.checkpoint.counter)
+                .map(|c| c.cosignature.clone())
+                .collect(),
+            trusted_witnesses: None,
+        })
+    }
+
+    /// Store a witness countersignature after checking it.
+    /// Returns false if this witness already cosigned that checkpoint.
+    pub fn add_cosig(&mut self, c: StoredCosig) -> Result<bool, String> {
+        let sc = self
+            .checkpoints
+            .iter()
+            .find(|s| s.checkpoint.counter == c.counter)
+            .ok_or_else(|| format!("no checkpoint with counter {}", c.counter))?;
+        let cp = sc.checkpoint.to_checkpoint()?;
+        let pk = from_hex(&c.cosignature.witness_key)?;
+        let sig = from_hex(&c.cosignature.signature)?;
+        if !verify_witness_sig(&pk, &cp, &sig) {
+            return Err("witness cosignature does not verify for that checkpoint".into());
+        }
+        let key = c.cosignature.witness_key.to_ascii_lowercase();
+        if self.cosigs.iter().any(|x| {
+            x.counter == c.counter && x.cosignature.witness_key.to_ascii_lowercase() == key
+        }) {
+            return Ok(false);
+        }
+        let line = serde_json::to_string(&c).map_err(|e| e.to_string())?;
+        append_line(&self.dir.join(Self::COSIGS), &line)?;
+        self.cosigs.push(c);
+        Ok(true)
+    }
+
+    /// Registered hosts that have sent nothing (not even a heartbeat) for
+    /// more than `max_silence` seconds, judged by the ledger's own clock.
+    /// Returns (tenant, host, seconds silent).
+    pub fn silent_hosts(&self, max_silence: u64, now: u64) -> Vec<(String, String, u64)> {
+        let mut out: Vec<_> = self
+            .tracker
+            .hosts
+            .keys()
+            .filter_map(|k| {
+                let last = self.tracker.last_seen.get(k).copied().unwrap_or(0);
+                let age = now.saturating_sub(last);
+                (age > max_silence).then(|| (k.0.clone(), k.1.clone(), age))
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Check the whole store: every record against the admission rules,
+    /// every checkpoint's signatures, key, prefix root and chain tip, the
+    /// progression between consecutive checkpoints, and every cosignature.
+    pub fn verify(&self) -> StoreReport {
+        let mut r = StoreReport {
+            events: self.ledger.size(),
+            checkpoints: self.checkpoints.len(),
+            ..Default::default()
+        };
+        r.problems.extend(self.replay_problems.iter().cloned());
+        r.warnings.extend(self.torn.iter().cloned());
+        let leaves = self.ledger.leaves();
+        let tips = self.ledger.chain_tips();
+        let key_id = self.key_id();
+        let mut prev: Option<Checkpoint> = None;
+        for sc in &self.checkpoints {
+            let c = sc.checkpoint.counter;
+            let cp = match sc.verified() {
+                Ok(h) => h.checkpoint,
+                Err(e) => {
+                    r.problems.push(format!("checkpoint {c}: {e}"));
+                    continue;
+                }
+            };
+            if cp.key_id != key_id {
+                r.problems.push(format!(
+                    "checkpoint {c}: signed by a key that is not this store's key"
+                ));
+            }
+            match usize::try_from(cp.size) {
+                Ok(n) if n <= leaves.len() => {
+                    if merkle_root(&leaves[..n]) != cp.root {
+                        r.problems.push(format!(
+                            "checkpoint {c}: the first {n} stored events do not match its root (events edited, removed or reordered)"
+                        ));
+                    } else if tips[n] != cp.chain_tip {
+                        r.problems
+                            .push(format!("checkpoint {c}: chain tip does not match"));
+                    }
+                }
+                _ => r.problems.push(format!(
+                    "checkpoint {c} covers {} events but only {} are stored (truncated)",
+                    cp.size,
+                    leaves.len()
+                )),
+            }
+            if let Some(p) = &prev {
+                let proof = match (usize::try_from(p.size), usize::try_from(cp.size)) {
+                    (Ok(m), Ok(n)) if m <= n && n <= leaves.len() => {
+                        consistency_proof(&leaves[..n], m)
+                    }
+                    _ => Vec::new(),
+                };
+                if let Err(e) = check_progression(p, &cp, &proof) {
+                    r.problems.push(format!(
+                        "checkpoint {c} does not follow checkpoint {}: {e:?}",
+                        p.counter
+                    ));
+                }
+            }
+            prev = Some(cp);
+        }
+        for cs in &self.cosigs {
+            let ok = self
+                .checkpoints
+                .iter()
+                .find(|s| s.checkpoint.counter == cs.counter)
+                .and_then(|s| s.checkpoint.to_checkpoint().ok())
+                .is_some_and(|cp| {
+                    match (
+                        from_hex(&cs.cosignature.witness_key),
+                        from_hex(&cs.cosignature.signature),
+                    ) {
+                        (Ok(pk), Ok(sig)) => verify_witness_sig(&pk, &cp, &sig),
+                        _ => false,
+                    }
+                });
+            if !ok {
+                r.problems.push(format!(
+                    "cosignature for checkpoint {} by {} does not verify",
+                    cs.counter, cs.cosignature.witness_key
+                ));
+            }
+        }
+        for a in self.ledger.seq_anomalies() {
+            let what = match a.kind {
+                SeqAnomalyKind::Gap => "gap (events missing before they were logged)",
+                SeqAnomalyKind::Duplicate => "duplicate",
+                SeqAnomalyKind::Backwards => "backwards",
+            };
+            r.warnings.push(format!(
+                "event {}: {}/{} sequence {what}: expected {}, got {}",
+                a.index, a.tenant_id, a.host_id, a.expected, a.got
+            ));
+        }
+        let covered = prev.as_ref().map_or(0, |p| p.size);
+        if (self.ledger.size() as u64) > covered {
+            r.warnings.push(format!(
+                "{} event(s) not yet covered by a checkpoint",
+                self.ledger.size() as u64 - covered
+            ));
+        }
+        r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{agent_public_key, agent_sign};
+
+    fn tmpdir(name: &str) -> PathBuf {
+        crate::fsutil::test_dir(name).join("store")
+    }
+
+    fn signed_line(seed: &[u8; 32], epoch: u64, seq: u64, typ: &str, payload: &str) -> String {
+        let e = Event {
+            version: 1,
+            tenant_id: "acme".into(),
+            host_id: "web-1".into(),
+            seq_no: seq,
+            agent_time: 100 + seq,
+            ingest_time: 0,
+            event_type: typ.into(),
+            severity: "info".into(),
+            payload: payload.into(),
+        };
+        let auth = WireAuth {
+            epoch,
+            sig: to_hex(&agent_sign(seed, &e, epoch)),
+        };
+        serde_json::to_string(&Submission::from_event(&e, Some(auth))).unwrap()
+    }
+
+    #[test]
+    fn admission_rules_and_key_rotation() {
+        let d = tmpdir("admission");
+        Store::init(&d).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        let s0 = [5u8; 32];
+        s.register_host("acme", "web-1", &to_hex(&agent_public_key(&s0)))
+            .unwrap();
+        assert!(s
+            .register_host("acme", "web-1", &to_hex(&agent_public_key(&s0)))
+            .is_err());
+
+        let l0 = signed_line(&s0, 0, 0, "log.line", "hello");
+        assert_eq!(
+            s.submit(&l0, true).unwrap(),
+            Outcome::Accepted { gap: None }
+        );
+        // exact re-send: no-op
+        assert_eq!(s.submit(&l0, true).unwrap(), Outcome::AlreadyLogged);
+        // same seq, different content: replay/forgery
+        let l0b = signed_line(&s0, 0, 0, "log.line", "evil");
+        assert!(matches!(
+            s.submit(&l0b, true).unwrap(),
+            Outcome::Rejected(_)
+        ));
+        // forged by another key
+        let bad = signed_line(&[6u8; 32], 0, 1, "log.line", "x");
+        assert!(matches!(
+            s.submit(&bad, true).unwrap(),
+            Outcome::Rejected(_)
+        ));
+        // unsigned from a registered host
+        let mut unsigned: Submission =
+            serde_json::from_str(&signed_line(&s0, 0, 1, "t", "x")).unwrap();
+        unsigned.auth = None;
+        let u = serde_json::to_string(&unsigned).unwrap();
+        assert!(matches!(s.submit(&u, true).unwrap(), Outcome::Rejected(_)));
+
+        // rotate to epoch 1
+        let s1 = crate::ratchet_seed(&s0);
+        let ann =
+            serde_json::json!({"epoch": 1, "ed25519": to_hex(&agent_public_key(&s1))}).to_string();
+        let k = signed_line(&s0, 0, 1, AGENT_KEY_EVENT, &ann);
+        assert_eq!(s.submit(&k, true).unwrap(), Outcome::Accepted { gap: None });
+        // re-sent announcement after the epoch moved on is still a no-op
+        assert_eq!(s.submit(&k, true).unwrap(), Outcome::AlreadyLogged);
+        // old epoch key no longer accepted
+        let old = signed_line(&s0, 0, 2, "log.line", "x");
+        assert!(matches!(
+            s.submit(&old, true).unwrap(),
+            Outcome::Rejected(_)
+        ));
+        // new key works; a jump forward is accepted as a visible gap
+        let n = signed_line(&s1, 1, 5, "log.line", "after gap");
+        assert_eq!(
+            s.submit(&n, true).unwrap(),
+            Outcome::Accepted { gap: Some((2, 5)) }
+        );
+        // garbage and reserved names
+        assert!(matches!(
+            s.submit("{not json", true).unwrap(),
+            Outcome::Rejected(_)
+        ));
+        let mut res: Submission = serde_json::from_str(&n).unwrap();
+        res.host_id = LEDGER_ID.into();
+        assert!(matches!(
+            s.submit(&serde_json::to_string(&res).unwrap(), false)
+                .unwrap(),
+            Outcome::Rejected(_)
+        ));
+        // unregistered host: refused only with require_auth
+        let mut other: Submission = serde_json::from_str(&n).unwrap();
+        other.host_id = "db-9".into();
+        other.auth = None;
+        other.seq_no = 0;
+        let o = serde_json::to_string(&other).unwrap();
+        assert!(matches!(s.submit(&o, true).unwrap(), Outcome::Rejected(_)));
+        assert_eq!(
+            s.submit(&o, false).unwrap(),
+            Outcome::Accepted { gap: None }
+        );
+
+        s.checkpoint().unwrap();
+        let rep = s.verify();
+        assert!(rep.problems.is_empty(), "{:?}", rep.problems);
+        drop(s);
+        // reopen: replay rebuilds identical state, rejections were logged
+        let s = Store::open(&d, false).unwrap();
+        assert!(s.verify().problems.is_empty());
+        let rejected = s
+            .records
+            .iter()
+            .filter(|r| r.event.event_type == EV_REJECTED)
+            .count();
+        assert_eq!(rejected, 7);
+        assert_eq!(s.tracker.hosts[&("acme".into(), "web-1".into())].epoch, 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn announced_key_must_be_valid_and_next_epoch() {
+        assert!(parse_key_payload(
+            &serde_json::json!({"epoch": 2, "ed25519": to_hex(&agent_public_key(&[1;32]))})
+                .to_string(),
+            0
+        )
+        .is_err());
+        // identity point: small order
+        let mut ident = [0u8; 32];
+        ident[0] = 1;
+        assert!(parse_key_payload(
+            &serde_json::json!({"epoch": 1, "ed25519": to_hex(&ident)}).to_string(),
+            0
+        )
+        .is_err());
+        assert!(parse_key_payload("{}", 0).is_err());
+        assert!(parse_key_payload(
+            &serde_json::json!({"epoch": 1, "ed25519": to_hex(&agent_public_key(&[1;32]))})
+                .to_string(),
+            u64::MAX
+        )
+        .is_err());
+        assert!(parse_key_payload(
+            &serde_json::json!({"epoch": 1, "ed25519": to_hex(&agent_public_key(&[1;32]))})
+                .to_string(),
+            0
+        )
+        .is_ok());
+    }
+}

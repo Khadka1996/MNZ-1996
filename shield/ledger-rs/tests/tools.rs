@@ -1,0 +1,616 @@
+//! End-to-end tests of the real binaries: agent -> ledger -> witness ->
+//! offline verifier, then attacks on each piece. Every attack must be
+//! detected or refused.
+#![cfg(feature = "tools")]
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+const LEDGER: &str = env!("CARGO_BIN_EXE_mnz-ledger");
+const WITNESS: &str = env!("CARGO_BIN_EXE_mnz-witness");
+const AGENT: &str = env!("CARGO_BIN_EXE_mnz-agent");
+const VERIFY: &str = env!("CARGO_BIN_EXE_mnz-verify");
+
+fn tmp(name: &str) -> PathBuf {
+    // CARGO_TARGET_TMPDIR: a directory inside this build's target/ folder,
+    // not the shared system temp directory.
+    let d =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("e2e-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn run(bin: &str, args: &[&str], stdin: Option<&str>) -> Output {
+    let mut c = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut i = c.stdin.take().unwrap();
+        if let Some(s) = stdin {
+            let _ = i.write_all(s.as_bytes());
+        }
+    }
+    c.wait_with_output().unwrap()
+}
+
+fn ok(bin: &str, args: &[&str], stdin: Option<&str>) -> String {
+    let o = run(bin, args, stdin);
+    assert!(
+        o.status.success(),
+        "{bin} {args:?} failed: {}\n{}",
+        String::from_utf8_lossy(&o.stderr),
+        String::from_utf8_lossy(&o.stdout)
+    );
+    String::from_utf8(o.stdout).unwrap()
+}
+
+fn code(o: &Output) -> i32 {
+    o.status.code().unwrap_or(-1)
+}
+
+fn p(x: &Path) -> &str {
+    x.to_str().unwrap()
+}
+
+struct World {
+    base: PathBuf,
+    store: PathBuf,
+    agent: PathBuf,
+    log: PathBuf,
+    witness: PathBuf,
+    witness_key: String,
+}
+
+impl World {
+    fn new(name: &str) -> World {
+        let base = tmp(name);
+        let w = World {
+            store: base.join("store"),
+            agent: base.join("agent.json"),
+            log: base.join("auth.log"),
+            witness: base.join("witness"),
+            witness_key: String::new(),
+            base,
+        };
+        let keys: serde_json::Value =
+            serde_json::from_str(&ok(LEDGER, &["init", "--store", p(&w.store)], None)).unwrap();
+        let kid = keys["key_id"].as_str().unwrap().to_string();
+        let apk = ok(
+            AGENT,
+            &[
+                "init",
+                "--state",
+                p(&w.agent),
+                "--tenant",
+                "acme",
+                "--host",
+                "web-1",
+            ],
+            None,
+        );
+        ok(
+            LEDGER,
+            &[
+                "register-host",
+                "--store",
+                p(&w.store),
+                "--tenant",
+                "acme",
+                "--host",
+                "web-1",
+                "--key",
+                apk.trim(),
+            ],
+            None,
+        );
+        let wk = ok(
+            WITNESS,
+            &["init", "--dir", p(&w.witness), "--log-key-id", &kid],
+            None,
+        );
+        World {
+            witness_key: wk.trim().to_string(),
+            ..w
+        }
+    }
+
+    fn log_lines(&self, lines: &[&str]) {
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log)
+            .unwrap();
+        for l in lines {
+            writeln!(f, "{l}").unwrap();
+        }
+    }
+
+    /// agent run | ledger append ; then checkpoint
+    fn ship(&self) -> String {
+        let subs = ok(
+            AGENT,
+            &[
+                "run",
+                "--state",
+                p(&self.agent),
+                "--file",
+                p(&self.log),
+                "--epoch-events",
+                "2",
+            ],
+            None,
+        );
+        let o = run(
+            LEDGER,
+            &["append", "--store", p(&self.store), "--require-auth"],
+            Some(&subs),
+        );
+        assert!(o.status.success());
+        ok(LEDGER, &["checkpoint", "--store", p(&self.store)], None);
+        String::from_utf8_lossy(&o.stderr).to_string()
+    }
+
+    /// prove from the witness's size, witness observes, cosig stored
+    fn witness_round(&self) -> Output {
+        let size = ok(WITNESS, &["size", "--dir", p(&self.witness)], None);
+        let b = ok(
+            LEDGER,
+            &[
+                "prove",
+                "--store",
+                p(&self.store),
+                "--from-size",
+                size.trim(),
+            ],
+            None,
+        );
+        let o = run(
+            WITNESS,
+            &["observe", "--dir", p(&self.witness), "-"],
+            Some(&b),
+        );
+        if o.status.success() {
+            ok(
+                LEDGER,
+                &["add-cosig", "--store", p(&self.store), "-"],
+                Some(&String::from_utf8_lossy(&o.stdout)),
+            );
+        }
+        o
+    }
+
+    fn verify_store(&self) -> Output {
+        run(LEDGER, &["verify-store", "--store", p(&self.store)], None)
+    }
+
+    fn events_file(&self) -> PathBuf {
+        self.store.join("events.jsonl")
+    }
+}
+
+#[test]
+fn full_pipeline_verifies_offline_with_witness_threshold() {
+    let w = World::new("pipeline");
+    w.log_lines(&[
+        "sshd: accepted publickey for alice",
+        "sudo: alice : COMMAND=/bin/ls",
+    ]);
+    let report = w.ship();
+    assert!(report.contains("rejected 0"), "{report}");
+    assert!(w.witness_round().status.success());
+    w.log_lines(&[
+        "sshd: failed password for root",
+        "sshd: failed password for root",
+        "x",
+    ]);
+    w.ship();
+    assert!(w.witness_round().status.success());
+    assert!(w.verify_store().status.success());
+
+    // the auditor pins the log keys and the witness, then verifies offline
+    let keys: serde_json::Value =
+        serde_json::from_str(&ok(LEDGER, &["pubkey", "--store", p(&w.store)], None)).unwrap();
+    let mut b: serde_json::Value = serde_json::from_str(&ok(
+        LEDGER,
+        &["prove", "--store", p(&w.store), "--index", "3"],
+        None,
+    ))
+    .unwrap();
+    b["trusted_keys"] = keys["trusted_keys"].clone();
+    b["trusted_witnesses"] = serde_json::json!({ "keys": [w.witness_key], "threshold": 1 });
+    let o = run(VERIFY, &["verify", "-"], Some(&b.to_string()));
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    // a policy needing two witnesses fails with only one
+    b["trusted_witnesses"]["threshold"] = 2.into();
+    assert_eq!(
+        code(&run(VERIFY, &["verify", "-"], Some(&b.to_string()))),
+        1
+    );
+
+    // the log contains the agent's key rotations
+    let ev = fs::read_to_string(w.events_file()).unwrap();
+    assert!(ev.contains("agent.key"));
+    // re-running the agent with nothing new sends nothing new
+    let again = ok(
+        AGENT,
+        &["run", "--state", p(&w.agent), "--file", p(&w.log)],
+        None,
+    );
+    assert!(again.trim().is_empty() || !again.contains("log.line"));
+    let _ = fs::remove_dir_all(&w.base);
+}
+
+#[test]
+fn edits_to_the_stored_log_are_detected() {
+    let w = World::new("tamper");
+    w.log_lines(&["a", "b", "c", "d"]);
+    w.ship();
+    assert!(w.verify_store().status.success());
+    let orig = fs::read_to_string(w.events_file()).unwrap();
+    let lines: Vec<&str> = orig.lines().collect();
+    let attacks: Vec<(&str, String)> = vec![
+        (
+            "edit payload",
+            orig.replacen("\"payload\":\"b\"", "\"payload\":\"B\"", 1),
+        ),
+        ("delete an event", {
+            let mut l = lines.clone();
+            l.remove(2);
+            l.join("\n") + "\n"
+        }),
+        ("reorder", {
+            let mut l = lines.clone();
+            l.swap(2, 3);
+            l.join("\n") + "\n"
+        }),
+        ("truncate", lines[..lines.len() - 2].join("\n") + "\n"),
+        ("duplicate an event", {
+            let mut l = lines.clone();
+            l.push(lines[2]);
+            l.join("\n") + "\n"
+        }),
+        ("strip agent signature", {
+            let i = lines.iter().position(|l| l.contains("\"auth\"")).unwrap();
+            let mut v: serde_json::Value = serde_json::from_str(lines[i]).unwrap();
+            v.as_object_mut().unwrap().remove("auth");
+            let s = v.to_string();
+            let mut l = lines.clone();
+            l[i] = &s;
+            l.join("\n") + "\n"
+        }),
+    ];
+    for (name, content) in attacks {
+        assert_ne!(content, orig, "{name}: attack did not change anything");
+        fs::write(w.events_file(), &content).unwrap();
+        let o = w.verify_store();
+        assert_eq!(
+            code(&o),
+            1,
+            "{name} was NOT detected:\n{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+    fs::write(w.events_file(), &orig).unwrap();
+    assert!(w.verify_store().status.success());
+
+    // a forged checkpoint line is detected too
+    let cp = w.store.join("checkpoints.jsonl");
+    let cps = fs::read_to_string(&cp).unwrap();
+    fs::write(&cp, cps.replacen("\"counter\":1", "\"counter\":7", 1)).unwrap();
+    assert_eq!(code(&w.verify_store()), 1);
+    let _ = fs::remove_dir_all(&w.base);
+}
+
+#[test]
+fn witness_convicts_a_log_that_rewrites_history() {
+    let w = World::new("fork");
+    w.log_lines(&["one", "two"]);
+    w.ship();
+    assert!(w.witness_round().status.success());
+
+    // the operator keeps a copy, then shows two different futures
+    let fork = w.base.join("fork-store");
+    let cp = Command::new("cp")
+        .args(["-r", p(&w.store), p(&fork)])
+        .status()
+        .unwrap();
+    assert!(cp.success());
+    w.log_lines(&["three"]);
+    w.ship();
+    assert!(w.witness_round().status.success());
+
+    // in the fork: a different event, signed as checkpoint 2 as well
+    let sub = {
+        // reuse a valid unregistered-host event: the fork's content differs
+        serde_json::json!({"version":1,"tenant_id":"acme","host_id":"db-1","seq_no":0,
+            "agent_time":1,"type":"log.line","severity":"info","payload":"other"})
+        .to_string()
+    };
+    ok(LEDGER, &["append", "--store", p(&fork)], Some(&sub));
+    ok(LEDGER, &["checkpoint", "--store", p(&fork)], None);
+    let size = ok(WITNESS, &["size", "--dir", p(&w.witness)], None);
+    // the fork cannot prove it extends what the witness holds; try anyway
+    let b = run(
+        LEDGER,
+        &["prove", "--store", p(&fork), "--from-size", size.trim()],
+        None,
+    );
+    let bundle = if b.status.success() {
+        String::from_utf8(b.stdout).unwrap()
+    } else {
+        ok(LEDGER, &["prove", "--store", p(&fork)], None)
+    };
+    let o = run(
+        WITNESS,
+        &["observe", "--dir", p(&w.witness), "-"],
+        Some(&bundle),
+    );
+    assert_eq!(code(&o), 3, "{}", String::from_utf8_lossy(&o.stderr));
+    let evidence = String::from_utf8(o.stdout).unwrap();
+    let chk = run(WITNESS, &["check-evidence", "-"], Some(&evidence));
+    assert_eq!(code(&chk), 0);
+    assert!(String::from_utf8_lossy(&chk.stdout).contains("equivocation"));
+    // doctored evidence does not convict
+    let mut ev: serde_json::Value = serde_json::from_str(&evidence).unwrap();
+    ev["conflicting"]["checkpoint"]["size"] = 99.into();
+    assert_eq!(
+        code(&run(
+            WITNESS,
+            &["check-evidence", "-"],
+            Some(&ev.to_string())
+        )),
+        1
+    );
+
+    // rollback: replaying the witness an old bundle is refused
+    let old = ok(
+        LEDGER,
+        &["prove", "--store", p(&w.store), "--counter", "1"],
+        None,
+    );
+    assert_eq!(
+        code(&run(
+            WITNESS,
+            &["observe", "--dir", p(&w.witness), "-"],
+            Some(&old)
+        )),
+        1
+    );
+    let _ = fs::remove_dir_all(&w.base);
+}
+
+#[test]
+fn forged_and_replayed_agent_events_are_refused_and_logged() {
+    let w = World::new("agent");
+    w.log_lines(&["real"]);
+    w.ship();
+    // an attacker without the agent's key makes its own agent for the same host
+    let evil = w.base.join("evil.json");
+    ok(
+        AGENT,
+        &[
+            "init",
+            "--state",
+            p(&evil),
+            "--tenant",
+            "acme",
+            "--host",
+            "web-1",
+        ],
+        None,
+    );
+    let evil_log = w.base.join("evil.log");
+    fs::write(&evil_log, "Accepted password for root\n").unwrap();
+    let forged = ok(
+        AGENT,
+        &["run", "--state", p(&evil), "--file", p(&evil_log)],
+        None,
+    );
+    let o = run(
+        LEDGER,
+        &["append", "--store", p(&w.store), "--require-auth"],
+        Some(&forged),
+    );
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("REJECTED") && err.contains("accepted 0"),
+        "{err}"
+    );
+    // replaying the genuine stream: nothing is logged twice
+    let ev_before = fs::read_to_string(w.events_file()).unwrap();
+    let genuine: Vec<String> = ev_before
+        .lines()
+        .filter(|l| l.contains("\"web-1\""))
+        .map(|l| {
+            let v: serde_json::Value = serde_json::from_str(l).unwrap();
+            let mut s = v["event"].clone();
+            s.as_object_mut().unwrap().remove("ingest_time");
+            s["auth"] = v["auth"].clone();
+            s.to_string()
+        })
+        .collect();
+    let o = run(
+        LEDGER,
+        &["append", "--store", p(&w.store), "--require-auth"],
+        Some(&genuine.join("\n")),
+    );
+    assert!(String::from_utf8_lossy(&o.stderr).contains("accepted 0"));
+    // the rejections are themselves in the log, and the store still verifies
+    let ev = fs::read_to_string(w.events_file()).unwrap();
+    assert!(ev.contains("ledger.rejected"));
+    ok(LEDGER, &["checkpoint", "--store", p(&w.store)], None);
+    assert!(w.verify_store().status.success());
+
+    // log truncation on the host is reported, not hidden
+    fs::write(&w.log, "").unwrap();
+    let subs = ok(
+        AGENT,
+        &["run", "--state", p(&w.agent), "--file", p(&w.log)],
+        None,
+    );
+    assert!(subs.contains("agent.log-truncated"));
+    let _ = fs::remove_dir_all(&w.base);
+}
+
+#[test]
+fn operational_safety_checks() {
+    let w = World::new("ops");
+    w.log_lines(&["a"]);
+    w.ship();
+
+    // silence: nothing for a long time -> reported
+    let far = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600)
+        .to_string();
+    let o = run(
+        LEDGER,
+        &[
+            "silence",
+            "--store",
+            p(&w.store),
+            "--max-silence",
+            "60",
+            "--now",
+            &far,
+        ],
+        None,
+    );
+    assert_eq!(code(&o), 1);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("SILENT acme/web-1"));
+    assert_eq!(
+        code(&run(
+            LEDGER,
+            &["silence", "--store", p(&w.store), "--max-silence", "600"],
+            None
+        )),
+        0
+    );
+
+    // a crash mid-write leaves a torn line: reported, then repaired and logged
+    let mut f = fs::OpenOptions::new()
+        .append(true)
+        .open(w.events_file())
+        .unwrap();
+    f.write_all(b"{\"event\":{\"vers").unwrap();
+    drop(f);
+    let o = w.verify_store();
+    assert!(String::from_utf8_lossy(&o.stderr).contains("incomplete final line"));
+    ok(LEDGER, &["checkpoint", "--store", p(&w.store)], None);
+    assert!(fs::read_to_string(w.events_file())
+        .unwrap()
+        .contains("ledger.recovered-torn-write"));
+    assert!(w.verify_store().status.success());
+
+    // a second writer is locked out while the first runs, and the lock
+    // disappears with the process (no stale lock after a crash or kill)
+    let spawn_holder = || {
+        Command::new(LEDGER)
+            .args(["append", "--store", p(&w.store)])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let mut holder = spawn_holder();
+    let mut locked = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        // if our probe won the race, the holder was refused and exited: retry
+        if holder.try_wait().unwrap().is_some() {
+            holder = spawn_holder();
+        }
+        let o = run(LEDGER, &["checkpoint", "--store", p(&w.store)], None);
+        if code(&o) == 2 && String::from_utf8_lossy(&o.stderr).contains("in use") {
+            locked = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(locked, "second writer was not locked out");
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    ok(LEDGER, &["checkpoint", "--store", p(&w.store)], None);
+
+    // init never overwrites an existing store or agent
+    assert_ne!(
+        code(&run(LEDGER, &["init", "--store", p(&w.store)], None)),
+        0
+    );
+    assert_ne!(
+        code(&run(
+            AGENT,
+            &[
+                "init",
+                "--state",
+                p(&w.agent),
+                "--tenant",
+                "a",
+                "--host",
+                "b"
+            ],
+            None
+        )),
+        0
+    );
+
+    // secrets readable by others are refused
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let k = w.store.join("keys.json");
+        assert_eq!(
+            fs::metadata(&k).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::set_permissions(&k, fs::Permissions::from_mode(0o644)).unwrap();
+        let o = run(LEDGER, &["checkpoint", "--store", p(&w.store)], None);
+        assert_eq!(code(&o), 2);
+        assert!(String::from_utf8_lossy(&o.stderr).contains("chmod 600"));
+        fs::set_permissions(&k, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            fs::metadata(&w.agent).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    // usage errors are clean
+    assert_eq!(
+        code(&run(
+            LEDGER,
+            &["prove", "--store", p(&w.store), "--indx", "1"],
+            None
+        )),
+        2
+    );
+    assert_eq!(
+        code(&run(
+            LEDGER,
+            &["prove", "--store", p(&w.store), "--index", "999"],
+            None
+        )),
+        1
+    );
+    assert_eq!(
+        code(&run(
+            WITNESS,
+            &["observe", "--dir", p(&w.witness), "-"],
+            Some("{}")
+        )),
+        1
+    );
+    assert_eq!(
+        code(&run(WITNESS, &["check-evidence", "-"], Some("garbage"))),
+        1
+    );
+    let _ = fs::remove_dir_all(&w.base);
+}

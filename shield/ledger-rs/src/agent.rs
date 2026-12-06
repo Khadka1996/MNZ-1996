@@ -1,0 +1,293 @@
+//! Agent state (used by `mnz-agent`).
+//!
+//! The agent turns log lines into signed [`Submission`]s:
+//!
+//! * **forward-secure epoch keys**: every `epoch_events` events the seed is
+//!   ratcheted (`ratchet_seed`) and the old seed is overwritten on disk. The
+//!   new public key is announced in an `agent.key` event signed by the old
+//!   key, so the ledger follows the chain from the enrolled key. Someone who
+//!   steals the current seed cannot sign as an earlier epoch;
+//! * **persist, then send**: the state (next sequence number, file offset) is
+//!   saved before an event is emitted. A crash can lose at most the event in
+//!   flight, and the loss shows up in the ledger as a sequence gap; it can
+//!   never cause a silent duplicate;
+//! * the latest key announcement is kept and re-sent on restart until a
+//!   later event is persisted, so a crash mid-rotation cannot strand the
+//!   agent on a key the ledger never heard about (the ledger treats an
+//!   exact re-send as a no-op).
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::bundle::{from_hex, to_hex};
+use crate::fsutil::{atomic_write, create_secret, now_secs, random32, read_secret};
+use crate::store::{AgentKeyPayload, Submission, WireAuth, MAX_PAYLOAD};
+use crate::{agent_public_key, agent_sign, ratchet_seed, Event, AGENT_KEY_EVENT};
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StateFile {
+    version: u64,
+    tenant_id: String,
+    host_id: String,
+    epoch: u64,
+    seed: String,
+    next_seq: u64,
+    offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<String>,
+}
+
+pub struct Agent {
+    path: PathBuf,
+    pub tenant_id: String,
+    pub host_id: String,
+    pub epoch: u64,
+    seed: Zeroizing<[u8; 32]>,
+    pub next_seq: u64,
+    /// bytes of the watched file already turned into events
+    pub offset: u64,
+    pending: Option<String>,
+    events_in_epoch: u64,
+}
+
+/// Cut a payload to the ledger's limit at a character boundary.
+pub fn clip_payload(s: &str) -> String {
+    let limit = MAX_PAYLOAD - 64;
+    if s.len() <= limit {
+        return s.to_string();
+    }
+    let mut cut = limit;
+    while !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{} [truncated {} bytes]", &s[..cut], s.len() - cut)
+}
+
+impl Agent {
+    /// Create a new agent state with a fresh epoch-0 key. Returns the public
+    /// key to enrol with `mnz-ledger register-host`.
+    pub fn init(path: &Path, tenant: &str, host: &str) -> Result<[u8; 32], String> {
+        if tenant.is_empty() || host.is_empty() || tenant.starts_with('@') || host.starts_with('@')
+        {
+            return Err("tenant and host must be non-empty and must not start with '@'".into());
+        }
+        let seed = random32()?;
+        let st = Zeroizing::new(
+            serde_json::to_string(&StateFile {
+                version: 1,
+                tenant_id: tenant.into(),
+                host_id: host.into(),
+                epoch: 0,
+                seed: to_hex(&seed[..]),
+                next_seq: 0,
+                offset: 0,
+                pending: None,
+            })
+            .map_err(|e| e.to_string())?,
+        );
+        create_secret(path, st.as_bytes())?;
+        Ok(agent_public_key(&seed))
+    }
+
+    pub fn open(path: &Path) -> Result<Agent, String> {
+        let text = read_secret(path)?;
+        let st: StateFile =
+            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        if st.version != 1 {
+            return Err("unsupported agent state version".into());
+        }
+        let v = Zeroizing::new(from_hex(&st.seed)?);
+        if v.len() != 32 {
+            return Err("agent seed must be 32 bytes".into());
+        }
+        let mut seed = Zeroizing::new([0u8; 32]);
+        seed.copy_from_slice(&v);
+        Ok(Agent {
+            path: path.to_path_buf(),
+            tenant_id: st.tenant_id,
+            host_id: st.host_id,
+            epoch: st.epoch,
+            seed,
+            next_seq: st.next_seq,
+            offset: st.offset,
+            pending: st.pending,
+            events_in_epoch: 0,
+        })
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let st = Zeroizing::new(
+            serde_json::to_string(&StateFile {
+                version: 1,
+                tenant_id: self.tenant_id.clone(),
+                host_id: self.host_id.clone(),
+                epoch: self.epoch,
+                seed: to_hex(&self.seed[..]),
+                next_seq: self.next_seq,
+                offset: self.offset,
+                pending: self.pending.clone(),
+            })
+            .map_err(|e| e.to_string())?,
+        );
+        atomic_write(&self.path, st.as_bytes(), true)
+    }
+
+    /// Current epoch public key.
+    pub fn public_key(&self) -> [u8; 32] {
+        agent_public_key(&self.seed)
+    }
+
+    /// Lines to send first after a restart (an unconfirmed key announcement).
+    pub fn startup_lines(&self) -> Vec<String> {
+        self.pending.iter().cloned().collect()
+    }
+
+    fn sign_line(
+        &self,
+        seq: u64,
+        typ: &str,
+        severity: &str,
+        payload: &str,
+    ) -> Result<String, String> {
+        let e = Event {
+            version: 1,
+            tenant_id: self.tenant_id.clone(),
+            host_id: self.host_id.clone(),
+            seq_no: seq,
+            agent_time: now_secs(),
+            ingest_time: 0, // set by the ledger; not signed
+            event_type: typ.into(),
+            severity: severity.into(),
+            payload: clip_payload(payload),
+        };
+        let auth = WireAuth {
+            epoch: self.epoch,
+            sig: to_hex(&agent_sign(&self.seed, &e, self.epoch)),
+        };
+        serde_json::to_string(&Submission::from_event(&e, Some(auth))).map_err(|e| e.to_string())
+    }
+
+    /// Move to the next epoch key. Returns the announcement (signed by the
+    /// old key). The old seed is gone from memory and disk afterwards.
+    pub fn rotate(&mut self) -> Result<String, String> {
+        let next = Zeroizing::new(ratchet_seed(&self.seed));
+        let next_epoch = self.epoch.checked_add(1).ok_or("epoch exhausted")?;
+        let payload = serde_json::to_string(&AgentKeyPayload {
+            epoch: next_epoch,
+            ed25519: to_hex(&agent_public_key(&next)),
+        })
+        .map_err(|e| e.to_string())?;
+        let ann = self.sign_line(self.next_seq, AGENT_KEY_EVENT, "info", &payload)?;
+        self.next_seq = self.next_seq.checked_add(1).ok_or("sequence exhausted")?;
+        *self.seed = *next;
+        self.epoch = next_epoch;
+        self.pending = Some(ann.clone());
+        self.events_in_epoch = 0;
+        self.save()?;
+        Ok(ann)
+    }
+
+    /// Make one signed event, consuming `consumed` bytes of the watched file.
+    /// Rotates first if the epoch is full (`epoch_events` > 0). The state is
+    /// saved before the lines are returned; emit them in order.
+    pub fn event(
+        &mut self,
+        typ: &str,
+        severity: &str,
+        payload: &str,
+        consumed: u64,
+        epoch_events: u64,
+    ) -> Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        if epoch_events > 0 && self.events_in_epoch >= epoch_events {
+            out.push(self.rotate()?);
+        }
+        let line = self.sign_line(self.next_seq, typ, severity, payload)?;
+        self.next_seq = self.next_seq.checked_add(1).ok_or("sequence exhausted")?;
+        self.offset = self.offset.saturating_add(consumed);
+        if out.is_empty() {
+            self.pending = None; // a later event is persisted: announcement settled
+        }
+        self.events_in_epoch += 1;
+        self.save()?;
+        out.push(line);
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{Outcome, Store};
+
+    #[test]
+    fn agent_events_are_accepted_through_rotations_and_restarts() {
+        let base = crate::fsutil::test_dir("agent");
+        let st = base.join("agent.json");
+        let store = base.join("store");
+        let pk = Agent::init(&st, "acme", "web-1").unwrap();
+        assert!(Agent::init(&st, "acme", "web-1").is_err()); // never overwrite
+        Store::init(&store).unwrap();
+        let mut s = Store::open(&store, true).unwrap();
+        s.register_host("acme", "web-1", &to_hex(&pk)).unwrap();
+
+        let mut a = Agent::open(&st).unwrap();
+        let mut sent = 0;
+        for i in 0..10 {
+            for line in a
+                .event("log.line", "info", &format!("line {i}"), 7, 3)
+                .unwrap()
+            {
+                assert_eq!(
+                    s.submit(&line, true).unwrap(),
+                    Outcome::Accepted { gap: None }
+                );
+                sent += 1;
+            }
+        }
+        assert_eq!(a.epoch, 3); // rotated after 3, 6, 9 events
+        assert_eq!(sent, 13);
+        assert_eq!(a.offset, 70);
+        // crash right after a rotation: the announcement is re-sent on restart
+        let ann = a.rotate().unwrap();
+        drop(a);
+        let a = Agent::open(&st).unwrap();
+        assert_eq!(a.startup_lines(), vec![ann.clone()]);
+        assert_eq!(
+            s.submit(&ann, true).unwrap(),
+            Outcome::Accepted { gap: None }
+        );
+        // and re-sent again after a second restart: harmless no-op
+        assert_eq!(s.submit(&ann, true).unwrap(), Outcome::AlreadyLogged);
+        let mut a = Agent::open(&st).unwrap();
+        for line in a.event("agent.heartbeat", "info", "{}", 0, 3).unwrap() {
+            assert_eq!(
+                s.submit(&line, true).unwrap(),
+                Outcome::Accepted { gap: None }
+            );
+        }
+        assert!(Agent::open(&st).unwrap().startup_lines().is_empty());
+        // a lost event (crash between save and send) becomes a visible gap
+        a.event("log.line", "info", "lost", 1, 0).unwrap();
+        let after = a.event("log.line", "info", "next", 1, 0).unwrap();
+        assert!(matches!(
+            s.submit(&after[0], true).unwrap(),
+            Outcome::Accepted { gap: Some(_) }
+        ));
+        s.checkpoint().unwrap();
+        assert!(s.verify().problems.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn payload_clipping_respects_char_boundaries() {
+        let long = "é".repeat(MAX_PAYLOAD);
+        let c = clip_payload(&long);
+        assert!(c.len() <= MAX_PAYLOAD);
+        assert!(c.ends_with("bytes]"));
+        assert_eq!(clip_payload("short"), "short");
+    }
+}

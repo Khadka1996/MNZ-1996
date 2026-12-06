@@ -17,6 +17,19 @@ use sha3::{Digest, Sha3_256};
 #[cfg(feature = "bundle")]
 pub mod bundle;
 
+// Operational tools: persistent store (`mnz-ledger`), witness (`mnz-witness`)
+// and agent (`mnz-agent`). Feature `tools`, on by default.
+#[cfg(feature = "tools")]
+pub mod agent;
+#[cfg(feature = "tools")]
+pub mod cli;
+#[cfg(feature = "tools")]
+pub(crate) mod fsutil;
+#[cfg(feature = "tools")]
+pub mod store;
+#[cfg(feature = "tools")]
+pub mod witness;
+
 // ---- domain separation (a tx hash can never equal a node hash, etc.) ----
 const DOMAIN_LEAF: &[u8] = b"SHIELD-v1-LEAF";
 const DOMAIN_NODE: &[u8] = b"SHIELD-v1-NODE";
@@ -300,6 +313,20 @@ impl Ledger {
             tip = sha3(&[DOMAIN_EVENT, &tip, &e.canonical()]);
         }
         tip
+    }
+
+    /// Chain tip after each prefix: element k is the tip over the first k
+    /// events (element 0 is the genesis tip). Lets a verifier check many
+    /// stored checkpoints in one pass.
+    pub fn chain_tips(&self) -> Vec<Hash> {
+        let mut tip = sha3(&[DOMAIN_EVENT]);
+        let mut out = Vec::with_capacity(self.events.len() + 1);
+        out.push(tip);
+        for e in &self.events {
+            tip = sha3(&[DOMAIN_EVENT, &tip, &e.canonical()]);
+            out.push(tip);
+        }
+        out
     }
 
     pub fn seqs(&self) -> Vec<u64> {
@@ -732,6 +759,91 @@ pub fn check_progression(
         return Err(ProgressionError::NotAppendOnly);
     }
     Ok(())
+}
+
+// ================== agent event signatures (forward-secure epochs) ==================
+//
+// THREAT-MODEL / KEY-MANAGEMENT: each agent signs its events with a short-lived
+// *epoch* key. The epoch-n seed is derived from the epoch-(n-1) seed with a
+// one-way hash (a "ratchet") and the old seed is erased, so an attacker who
+// steals the current seed cannot sign as an earlier epoch. Each new public key
+// is announced in an `agent.key` event signed by the PREVIOUS key, so the
+// ledger can follow the chain from the key registered at enrolment.
+// Built only from vetted primitives: SHA3-256 (sha3) and Ed25519 (ed25519-dalek).
+
+const DOMAIN_AGENT_EVENT: &[u8] = b"SHIELD-v1-AGENT-EVENT";
+const DOMAIN_RATCHET: &[u8] = b"SHIELD-v1-RATCHET";
+const DOMAIN_WITNESS: &[u8] = b"SHIELD-v1-WITNESS";
+
+/// Event type an agent uses to announce its next epoch key.
+pub const AGENT_KEY_EVENT: &str = "agent.key";
+/// Event type an agent sends when it has nothing else to say.
+pub const AGENT_HEARTBEAT_EVENT: &str = "agent.heartbeat";
+
+/// The bytes an agent signs: every event field the agent controls (not
+/// `ingest_time`, which the ledger sets) plus the epoch number.
+pub fn agent_signing_bytes(e: &Event, epoch: u64) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(DOMAIN_AGENT_EVENT);
+    put_u64(&mut b, e.version);
+    put_lp(&mut b, e.tenant_id.as_bytes());
+    put_lp(&mut b, e.host_id.as_bytes());
+    put_u64(&mut b, e.seq_no);
+    put_u64(&mut b, e.agent_time);
+    put_lp(&mut b, e.event_type.as_bytes());
+    put_lp(&mut b, e.severity.as_bytes());
+    put_lp(&mut b, e.payload.as_bytes());
+    put_u64(&mut b, epoch);
+    b
+}
+
+/// One-way step from the epoch-n seed to the epoch-(n+1) seed.
+pub fn ratchet_seed(seed: &[u8; 32]) -> [u8; 32] {
+    sha3(&[DOMAIN_RATCHET, seed])
+}
+
+/// The Ed25519 public key for an epoch seed.
+pub fn agent_public_key(seed: &[u8; 32]) -> [u8; 32] {
+    SigningKey::from_bytes(seed).verifying_key().to_bytes()
+}
+
+/// Sign an event as epoch `epoch` with that epoch's seed.
+pub fn agent_sign(seed: &[u8; 32], e: &Event, epoch: u64) -> [u8; 64] {
+    SigningKey::from_bytes(seed)
+        .sign(&agent_signing_bytes(e, epoch))
+        .to_bytes()
+}
+
+/// Verify an agent's event signature (same strict Ed25519 check as checkpoints).
+pub fn verify_agent_sig(public_key: &[u8], e: &Event, epoch: u64, sig: &[u8]) -> bool {
+    verify_ed25519_sig(public_key, &agent_signing_bytes(e, epoch), sig)
+}
+
+// ============================ witness cosignatures ============================
+//
+// A witness is an independent party that remembers the last checkpoint it saw
+// from a log and countersigns a new one only if it extends that one
+// (`check_progression`). Clients that require cosignatures from witnesses they
+// trust cannot be shown a history the witnesses never saw (split view).
+
+/// The bytes a witness signs: its own domain tag + the log's checkpoint bytes.
+pub fn witness_signing_bytes(cp: &Checkpoint) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(DOMAIN_WITNESS);
+    b.extend_from_slice(&cp.signing_bytes());
+    b
+}
+
+/// Witness countersignature over a checkpoint.
+pub fn witness_sign(seed: &[u8; 32], cp: &Checkpoint) -> [u8; 64] {
+    SigningKey::from_bytes(seed)
+        .sign(&witness_signing_bytes(cp))
+        .to_bytes()
+}
+
+/// Verify a witness countersignature.
+pub fn verify_witness_sig(public_key: &[u8], cp: &Checkpoint, sig: &[u8]) -> bool {
+    verify_ed25519_sig(public_key, &witness_signing_bytes(cp), sig)
 }
 
 #[cfg(test)]
@@ -1573,5 +1685,85 @@ mod tests {
         let leaf = [0u8; 32];
         assert!(root_from_proof(&leaf, 0, 0, &[]).is_none());
         assert!(!verify_inclusion(&leaf, 0, 0, &[], &merkle_root(&[])));
+    }
+
+    #[test]
+    fn agent_signatures_bind_every_agent_field_and_epoch() {
+        let seed = [7u8; 32];
+        let pk = agent_public_key(&seed);
+        let e = ev(3, "auth.login", "warn", "user=root");
+        let sig = agent_sign(&seed, &e, 5);
+        assert!(verify_agent_sig(&pk, &e, 5, &sig));
+        // ingest_time is set by the ledger, so it is NOT covered
+        let mut later = e.clone();
+        later.ingest_time += 99;
+        assert!(verify_agent_sig(&pk, &later, 5, &sig));
+        // every agent-controlled field and the epoch are covered
+        let mut muts: Vec<Event> = Vec::new();
+        for f in 0..8 {
+            let mut m = e.clone();
+            match f {
+                0 => m.version += 1,
+                1 => m.tenant_id.push('x'),
+                2 => m.host_id.push('x'),
+                3 => m.seq_no += 1,
+                4 => m.agent_time += 1,
+                5 => m.event_type.push('x'),
+                6 => m.severity.push('x'),
+                _ => m.payload.push('x'),
+            }
+            muts.push(m);
+        }
+        for m in &muts {
+            assert!(!verify_agent_sig(&pk, m, 5, &sig));
+        }
+        assert!(!verify_agent_sig(&pk, &e, 4, &sig));
+        assert!(!verify_agent_sig(&pk, &e, 6, &sig));
+        // a different epoch key cannot sign for this one
+        let next = ratchet_seed(&seed);
+        assert_ne!(next, seed);
+        assert_ne!(agent_public_key(&next), pk);
+        assert!(!verify_agent_sig(&pk, &e, 5, &agent_sign(&next, &e, 5)));
+        // agent and witness signatures live in separate domains
+        assert_ne!(agent_signing_bytes(&e, 0), e.canonical());
+    }
+
+    #[test]
+    fn chain_tips_match_every_prefix() {
+        let evs: Vec<Event> = (0..6).map(|i| ev(i, "t", "info", "p")).collect();
+        let full = led_of(evs.clone());
+        let tips = full.chain_tips();
+        assert_eq!(tips.len(), 7);
+        for k in 0..=6 {
+            assert_eq!(tips[k], led_of(evs[..k].to_vec()).chain_tip());
+        }
+    }
+
+    #[test]
+    fn ratchet_is_deterministic_and_never_cycles_quickly() {
+        let mut s = [1u8; 32];
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..1000 {
+            assert!(seen.insert(s));
+            s = ratchet_seed(&s);
+        }
+        assert_eq!(ratchet_seed(&[1u8; 32]), ratchet_seed(&[1u8; 32]));
+    }
+
+    #[test]
+    fn witness_cosignature_binds_the_checkpoint() {
+        let led = led_of((0..5).map(|i| ev(i, "t", "info", "p")).collect());
+        let signer = CheckpointSigner::from_seed(&[9u8; 32]);
+        let cp = signer.sign(led.checkpoint(1, 10)).checkpoint;
+        let w = [11u8; 32];
+        let wpk = agent_public_key(&w);
+        let sig = witness_sign(&w, &cp);
+        assert!(verify_witness_sig(&wpk, &cp, &sig));
+        let mut other = cp.clone();
+        other.counter += 1;
+        assert!(!verify_witness_sig(&wpk, &other, &sig));
+        // a log checkpoint signature is not a witness cosignature
+        let log_sig = signer.sign(cp.clone()).signature;
+        assert!(!verify_witness_sig(&signer.public_key(), &cp, &log_sig));
     }
 }

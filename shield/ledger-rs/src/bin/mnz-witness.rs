@@ -1,0 +1,122 @@
+//! mnz-witness — independent checkpoint witness (MNZ-1996-SHIELD).
+//!
+//!   mnz-witness init     --dir DIR --log-key-id HEX
+//!   mnz-witness pubkey   --dir DIR
+//!   mnz-witness size     --dir DIR          (prints the tree size it holds)
+//!   mnz-witness observe  --dir DIR [FILE|-]  (bundle in, cosignature out)
+//!   mnz-witness check-evidence [FILE|-]
+//!
+//! observe exit codes: 0 = countersigned, 1 = refused, 3 = LOG MISBEHAVIOUR
+//! (the evidence JSON is printed on stdout), 2 = usage or I/O error.
+
+use std::path::Path;
+use std::process::exit;
+
+use mnz1996_ledger::bundle::{hash32, to_hex, Bundle};
+use mnz1996_ledger::cli::Args;
+use mnz1996_ledger::witness::{check_evidence, Evidence, ObserveError, Witness};
+
+const MAX_INPUT: u64 = 16 * 1024 * 1024;
+
+const USAGE: &str = "mnz-witness — independent checkpoint witness
+
+USAGE:
+  mnz-witness init     --dir DIR --log-key-id HEX
+  mnz-witness pubkey   --dir DIR
+  mnz-witness size     --dir DIR
+  mnz-witness observe  --dir DIR [FILE|-]
+  mnz-witness check-evidence [FILE|-]
+";
+
+fn die(code: i32, msg: impl std::fmt::Display) -> ! {
+    eprintln!("mnz-witness: {msg}");
+    exit(code)
+}
+
+fn read(a: &Args) -> String {
+    let src = a.positional.first().map_or("-", String::as_str);
+    read_input(src).unwrap_or_else(|e| die(2, e))
+}
+
+fn read_input(src: &str) -> Result<String, String> {
+    use std::io::Read;
+    let reader: Box<dyn Read> = if src == "-" {
+        Box::new(std::io::stdin())
+    } else {
+        Box::new(std::fs::File::open(src).map_err(|e| format!("{src}: {e}"))?)
+    };
+    let mut buf = Vec::new();
+    reader
+        .take(MAX_INPUT + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() as u64 > MAX_INPUT {
+        return Err(format!("input exceeds {MAX_INPUT} bytes"));
+    }
+    String::from_utf8(buf).map_err(|_| "input is not valid UTF-8".to_string())
+}
+
+fn main() {
+    // args_os: non-UTF-8 arguments are a clean error, never a panic. The
+    // program path (argv[0]) is skipped; the rest are plain data.
+    let argv = std::env::args_os().collect(); // nosemgrep
+    let a = Args::parse(argv, &["dir", "log-key-id"], &[])
+        .unwrap_or_else(|e| die(2, format!("{e}\n\n{USAGE}")));
+    let dir = || Path::new(a.req("dir").unwrap_or_else(|e| die(2, e))).to_path_buf();
+    match a.command.as_str() {
+        "init" => {
+            let kid = hash32(a.req("log-key-id").unwrap_or_else(|e| die(2, e)))
+                .unwrap_or_else(|e| die(2, format!("--log-key-id: {e}")));
+            let pk = Witness::init(&dir(), &kid).unwrap_or_else(|e| die(2, e));
+            println!("{}", to_hex(&pk));
+            eprintln!("witness created; give this public key to auditors");
+        }
+        "pubkey" => {
+            let w = Witness::open(&dir()).unwrap_or_else(|e| die(2, e));
+            println!("{}", to_hex(&w.public_key()));
+        }
+        "size" => {
+            let w = Witness::open(&dir()).unwrap_or_else(|e| die(2, e));
+            println!("{}", w.size_root().0);
+        }
+        "observe" => {
+            let text = read(&a);
+            let b =
+                Bundle::from_json(&text).unwrap_or_else(|e| die(1, format!("invalid bundle: {e}")));
+            let mut w = Witness::open(&dir()).unwrap_or_else(|e| die(2, e));
+            match w.observe(&b) {
+                Ok(c) => {
+                    println!("{}", serde_json::to_string(&c).unwrap_or_default());
+                    eprintln!(
+                        "countersigned checkpoint {} (size {})",
+                        c.counter,
+                        w.size_root().0
+                    );
+                }
+                Err(ObserveError::Rejected(r)) => die(1, format!("REFUSED: {r}")),
+                Err(ObserveError::Misbehaviour(ev)) => {
+                    println!("{}", serde_json::to_string_pretty(&*ev).unwrap_or_default());
+                    eprintln!(
+                        "mnz-witness: LOG MISBEHAVIOUR: {} — evidence on stdout; anyone can check it with `mnz-witness check-evidence`",
+                        ev.kind
+                    );
+                    exit(3);
+                }
+            }
+        }
+        "check-evidence" => {
+            let text = read(&a);
+            let ev: Evidence = serde_json::from_str(&text)
+                .unwrap_or_else(|e| die(1, format!("invalid evidence: {e}")));
+            match check_evidence(&ev) {
+                Ok(kind) => println!("PROVEN: the log signed contradictory checkpoints ({kind})"),
+                Err(e) => die(1, format!("NOT PROVEN: {e}")),
+            }
+        }
+        "" | "help" => {
+            eprint!("{USAGE}");
+            exit(2);
+        }
+        other => die(2, format!("unknown command '{other}'\n\n{USAGE}")),
+    }
+}

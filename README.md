@@ -45,7 +45,10 @@ push. Everything else is a design document only.
 | Offline verifier CLI (`mnz-verify`) | ✅ **Built** | `shield/ledger-rs` |
 | RFC 6962 inclusion + consistency proofs (cross-checked vs RFC 9162 algorithm) | ✅ **Built** | `shield/ledger`, `shield/ledger-rs` |
 | Wycheproof: Ed25519 + ML-DSA-65 (420 adversarial cases) | ✅ **Passing** | [`shield/testvectors/wycheproof`](shield/testvectors/wycheproof) |
-| Ingest API, agent, witnesses, policy engine, AI analyst, dashboard | 📝 Design only | [`shield/docs`](shield/docs) |
+| Persistent append-only store + `mnz-ledger` CLI (signed checkpoints, proofs, self-audit) | ✅ **MVP** | `shield/ledger-rs` |
+| Agent MVP `mnz-agent`: tail a log, sign each event with forward-secure epoch keys, send now, heartbeats | ✅ **MVP** | `shield/ledger-rs` |
+| Witness `mnz-witness`: countersigns only append-only growth, outputs verifiable fork/equivocation evidence | ✅ **MVP** (single witness, no gossip network yet) | `shield/ledger-rs` |
+| Ingest API (network), mTLS, policy engine, AI analyst, deception grid, dashboard | 📝 Design only | [`shield/docs`](shield/docs) |
 | Honeytokens / deception grid | 📝 Design only | [`shield/docs/DECEPTION.md`](shield/docs/DECEPTION.md) |
 | MNZ-1996-HASH (original hash) | 🔬 Research design only — no code, multi-year | [`crypto/docs`](crypto/docs) |
 | MNZ-1996-Sig / Words / Honey / PoW | 📝 Design only | [`crypto/docs/COMPONENTS.md`](crypto/docs/COMPONENTS.md) |
@@ -71,9 +74,10 @@ independent review.
 
 ## Target architecture
 
-> This is the **target** design. Today only the **Ledger** and the **Offline
-> verifier** exist (see Status above); the rest is specified in
-> [`shield/docs`](shield/docs) but not built.
+> This is the **target** design. Today the **agent** (MVP, local pipe instead of
+> mTLS), the **ledger**, a **witness** and the **offline verifier** exist (see
+> Status above); the rest is specified in [`shield/docs`](shield/docs) but not
+> built.
 
 ```mermaid
 flowchart TB
@@ -106,11 +110,11 @@ MNZ-1996
 └── shield/
     ├── docs/           Shield architecture, threat model, goals...   [design]
     ├── ledger/         Python reference + tamper suite + demo         [built]
-    ├── ledger-rs/      Rust core + signing + mnz-verify CLI           [built]
+    ├── ledger-rs/      Rust core, mnz-ledger / mnz-agent / mnz-witness / mnz-verify  [built]
     └── testvectors/    Python→Rust parity vectors + pinned Wycheproof [built]
 ```
 
-Planned components (`honeytokens`, `intel`, `policy`, `agent`, the crypto
+Planned components (`honeytokens`, `intel`, `policy`, the crypto
 crates) do not have directories yet — they will appear when built.
 
 ---
@@ -133,6 +137,7 @@ cd shield/ledger-rs
 cargo test                                    # parity vectors, proofs, signing, verifier, Wycheproof
 cargo run --bin mnz-verify -- sample | \
   cargo run --bin mnz-verify -- verify -      # offline verification => VERIFIED
+./demo-pipeline.sh                            # agent -> ledger -> witness -> verifier, then attacks
 ```
 
 ```mermaid
@@ -183,7 +188,7 @@ snapshot) with no server and no network.
 | [shield/docs/KEY-MANAGEMENT.md](shield/docs/KEY-MANAGEMENT.md) | Key inventory, rotation, compromise runbook |
 | [shield/docs/TEST-PLAN.md](shield/docs/TEST-PLAN.md) | Test layers, tamper suite, scorecard |
 | [shield/ledger/README.md](shield/ledger/README.md) | Python reference ledger |
-| [shield/ledger-rs/README.md](shield/ledger-rs/README.md) | Rust core, signing, `mnz-verify` |
+| [shield/ledger-rs/README.md](shield/ledger-rs/README.md) | Rust core, signing, `mnz-ledger`, `mnz-agent`, `mnz-witness`, `mnz-verify` |
 
 ---
 

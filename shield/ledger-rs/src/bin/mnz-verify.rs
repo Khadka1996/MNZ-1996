@@ -99,6 +99,11 @@ fn print_report(r: &VerifyReport) {
         "  [{}] consistency (append-only since old root)",
         mark(r.consistency_ok)
     );
+    eprintln!(
+        "  [{}] witness cosignatures ({} trusted, valid)",
+        mark(r.witness_ok),
+        r.witnesses_valid
+    );
     for n in &r.notes {
         eprintln!("      note: {n}");
     }
