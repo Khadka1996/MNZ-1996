@@ -85,6 +85,14 @@ jobs:
         working-directory: shield/ledger-rs
         run: cargo test --locked --test net
 
+      - name: Witness gossip over mTLS (catch-up, fork convicted, strangers refused)
+        working-directory: shield/ledger-rs
+        run: cargo test --locked --test gossip_net
+
+      - name: RFC 3161 timestamp anchors against a real TSA (openssl ts)
+        working-directory: shield/ledger-rs
+        run: cargo test --locked --test anchor
+
       - name: Install SoftHSM2 (a software PKCS#11 token, for the HSM tests)
         run: sudo apt-get update -q && sudo apt-get install -y -q softhsm2
 
@@ -143,6 +151,31 @@ jobs:
           else
             echo "OK: tampered bundle correctly rejected"
           fi
+
+  formal-proofs:
+    name: Formal proofs of the Merkle code (Kani model checker)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+
+      # Pinned version, installed from crates.io with its lock file (the
+      # official action pulls further actions by mutable tags).
+      - name: Install Kani 0.68.0
+        run: |
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+
+      - name: Prove (every tree size; see src/proofs.rs for what is proved)
+        working-directory: shield/ledger-rs
+        run: >
+          cargo kani --no-default-features --lib -Z stubbing -Z unstable-options
+          --cbmc-args --unwindset memcmp.0:33
 
   msrv:
     name: Minimum supported Rust (1.89)

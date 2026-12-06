@@ -8,19 +8,28 @@
 //! checkpoints signed by the log's own key that cannot both be honest. Anyone
 //! can check that evidence offline (`check_evidence`).
 //!
+//! The log key may rotate: a bundle carries the log's key rotations, and the
+//! witness follows them from the key it pinned. A retired key signing after
+//! its own handover, or one key handing over to two different successors,
+//! is evidence too.
+//!
 //! Directory layout: `witness.key` (seed or PKCS#11 token reference, mode
 //! 0600), `config.json` (pinned log key-ID), `state.json` (last accepted
-//! checkpoint), `history.jsonl` (every accepted checkpoint).
+//! checkpoint), `history.jsonl` (every accepted checkpoint),
+//! `rotations.jsonl` (every log key rotation followed).
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::bundle::{from_hex, hash32, to_hex, Bundle, WireCosignature};
+use crate::bundle::{from_hex, hash32, to_hex, Bundle, WireCosignature, WireKeyRotation};
 use crate::fsutil::{atomic_write, create_secret, read_secret, Lock};
 use crate::keys::{generate_pkcs11, new_seed_hex, parse_seed, KeySource, LazyKey, Pkcs11Ref};
 use crate::store::{StoredCheckpoint, StoredCosig};
-use crate::{check_progression, witness_signing_bytes, Checkpoint, Ed25519Signer, Hash};
+use crate::{
+    check_progression_with, witness_signing_bytes, Checkpoint, Ed25519Signer, Hash, KeyRotation,
+    KeySchedule,
+};
 
 /// `witness.key`. Version 1: a seed. Version 2: a key in a PKCS#11 token.
 #[derive(Serialize, Deserialize)]
@@ -51,14 +60,27 @@ struct WitnessConfig {
     log_key_id: String,
 }
 
-/// Two checkpoints signed by the same log key that cannot both be honest.
+/// Signed statements by one log key that cannot all be honest:
+///
+/// * `previous` + `conflicting`: two checkpoints that contradict each other
+///   (equivocation, fork, truncation, time-reversal);
+/// * `rotation` + `conflicting`: the key retired itself after checkpoint
+///   H, then signed a later one (retired-key-use);
+/// * `rotation` + `other_rotation`: the key handed over to two different
+///   successors, or at two different points (conflicting-rotation).
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Evidence {
     pub kind: String,
     pub log_key_id: String,
-    pub previous: StoredCheckpoint,
-    pub conflicting: StoredCheckpoint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<StoredCheckpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflicting: Option<StoredCheckpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<WireKeyRotation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_rotation: Option<WireKeyRotation>,
 }
 
 /// Why a witness did not countersign.
@@ -96,26 +118,71 @@ pub fn contradiction(a: &Checkpoint, b: &Checkpoint) -> Option<&'static str> {
     None
 }
 
-/// Check evidence offline: both checkpoints carry valid signatures by the
+/// Check evidence offline: every statement carries valid signatures by the
 /// named log key, and they contradict each other. Returns the kind.
 pub fn check_evidence(e: &Evidence) -> Result<&'static str, String> {
     let kid = hash32(&e.log_key_id)?;
-    let a = e.previous.verified()?.checkpoint;
-    let b = e.conflicting.verified()?.checkpoint;
-    if a.key_id != kid || b.key_id != kid {
-        return Err("a checkpoint is not signed by the named log key".into());
-    }
-    let kind = contradiction(&a, &b).ok_or("the two checkpoints do not contradict each other")?;
+    let rotation_by_key = |w: &WireKeyRotation| -> Result<KeyRotation, String> {
+        let r = w.verified()?;
+        if r.old_key_id() != kid {
+            return Err("the key rotation is not by the named log key".into());
+        }
+        Ok(r)
+    };
+    let checkpoint_by_key = |sc: &StoredCheckpoint| -> Result<Checkpoint, String> {
+        let c = sc.verified()?.checkpoint;
+        if c.key_id != kid {
+            return Err("a checkpoint is not signed by the named log key".into());
+        }
+        Ok(c)
+    };
+    let kind =
+        match (&e.previous, &e.conflicting, &e.rotation, &e.other_rotation) {
+            (Some(p), Some(c), None, None) => {
+                let (a, b) = (checkpoint_by_key(p)?, checkpoint_by_key(c)?);
+                contradiction(&a, &b).ok_or("the two checkpoints do not contradict each other")?
+            }
+            (None, Some(c), Some(r), None) => {
+                let r = rotation_by_key(r)?;
+                let c = checkpoint_by_key(c)?;
+                if c.counter <= r.handover_counter {
+                    return Err(format!(
+                        "checkpoint {} is within the key's lifetime (it retired after {})",
+                        c.counter, r.handover_counter
+                    ));
+                }
+                "retired-key-use"
+            }
+            (None, None, Some(a), Some(b)) => {
+                let (a, b) = (rotation_by_key(a)?, rotation_by_key(b)?);
+                if a.same_statement(&b) {
+                    return Err("the two key rotations are the same statement".into());
+                }
+                "conflicting-rotation"
+            }
+            _ => return Err(
+                "evidence must hold two checkpoints, a rotation and a checkpoint, or two rotations"
+                    .into(),
+            ),
+        };
     if kind != e.kind {
         return Err(format!("evidence claims '{}' but shows '{kind}'", e.kind));
     }
     Ok(kind)
 }
 
+/// The witness's latest signed head, rewritten after every accepted
+/// checkpoint, for `mnz-gossip serve-head`.
+pub const HEAD_FILE: &str = "head.json";
+
 pub struct Witness {
     dir: PathBuf,
     key: LazyKey,
+    /// the log key this witness pinned at init
     pub log_key_id: Hash,
+    /// the pinned key and every rotation followed since
+    schedule: KeySchedule,
+    rotations: Vec<WireKeyRotation>,
     pub state: Option<StoredCheckpoint>,
     /// every checkpoint this witness ever accepted, oldest first
     history: Vec<StoredCheckpoint>,
@@ -131,15 +198,26 @@ pub struct WitnessHead {
     pub checkpoint: StoredCheckpoint,
     /// the witness's cosignature over the checkpoint
     pub signature: String,
+    /// the log key rotations this witness followed (each is signed by the
+    /// log's keys, so it needs no signature from the witness)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_rotations: Vec<WireKeyRotation>,
 }
 
 /// Check a head: the log's signatures, the pinned log key, and the
 /// witness's own signature. Returns the checkpoint.
 pub fn verify_head(h: &WitnessHead, log_key_id: &Hash) -> Result<Checkpoint, String> {
-    let cp = h.checkpoint.verified()?.checkpoint;
+    let cp = verify_head_signatures(h)?;
     if cp.key_id != *log_key_id {
         return Err("the head is for a different log".into());
     }
+    Ok(cp)
+}
+
+/// The log's and the witness's signatures on a head, without deciding
+/// which log key is acceptable.
+fn verify_head_signatures(h: &WitnessHead) -> Result<Checkpoint, String> {
+    let cp = h.checkpoint.verified()?.checkpoint;
     let ok = match (from_hex(&h.witness_key), from_hex(&h.signature)) {
         (Ok(pk), Ok(sig)) => crate::verify_witness_sig(&pk, &cp, &sig),
         _ => false,
@@ -258,10 +336,23 @@ impl Witness {
                 history.push(st.clone()); // state written, history line lost in a crash
             }
         }
+        let log_key_id = hash32(&cfg.log_key_id)?;
+        let mut schedule = KeySchedule::new(log_key_id);
+        let mut rotations = Vec::new();
+        let lines =
+            crate::fsutil::read_lines(&dir.join("rotations.jsonl"), crate::store::MAX_LINE)?;
+        for (i, l) in lines.lines.iter().enumerate() {
+            let at = |e: String| format!("rotations.jsonl line {}: {e}", i + 1);
+            let w: WireKeyRotation = serde_json::from_str(l).map_err(|e| at(e.to_string()))?;
+            schedule.push(&w.to_rotation().map_err(at)?).map_err(at)?;
+            rotations.push(w);
+        }
         Ok(Witness {
             dir: dir.to_path_buf(),
             key,
-            log_key_id: hash32(&cfg.log_key_id)?,
+            log_key_id,
+            schedule,
+            rotations,
             state,
             history,
             _lock: lock,
@@ -316,11 +407,8 @@ impl Witness {
             signatures: b.signatures.clone(),
         };
         let cp = sc.verified().map_err(Rejected)?.checkpoint;
-        if cp.key_id != self.log_key_id {
-            return Err(Rejected(
-                "checkpoint is not signed by the pinned log key".into(),
-            ));
-        }
+        let (schedule, added) = self.follow_rotations(&b.key_rotations)?;
+        self.check_key(&schedule, &cp, &sc)?;
         if let Some(prev_sc) = &self.state {
             let prev = prev_sc
                 .verified()
@@ -358,7 +446,7 @@ impl Witness {
                 .map(|h| hash32(h))
                 .collect::<Result<_, _>>()
                 .map_err(Rejected)?;
-            check_progression(&prev, &cp, &proof).map_err(|e| {
+            check_progression_with(&schedule, &prev, &cp, &proof).map_err(|e| {
                 Rejected(format!(
                     "{e:?}: the new checkpoint is not proven to extend the one I hold; \
                      if a correct proof cannot be obtained, the log may have forked"
@@ -368,12 +456,35 @@ impl Witness {
         // sign before anything is recorded: if the key (token) fails, the
         // witness has not moved
         let cosig = self.cosign(&cp).map_err(Rejected)?;
+        for (w, _) in &added {
+            let line = serde_json::to_string(w).map_err(|e| Rejected(e.to_string()))?;
+            crate::fsutil::append_line(&self.dir.join("rotations.jsonl"), &line)
+                .map_err(Rejected)?;
+        }
+        self.rotations.extend(added.into_iter().map(|(w, _)| w));
+        self.schedule = schedule;
         let line = serde_json::to_string(&sc).map_err(|e| Rejected(e.to_string()))?;
         crate::fsutil::append_line(&self.dir.join("history.jsonl"), &line).map_err(Rejected)?;
         let text = serde_json::to_string_pretty(&sc).map_err(|e| Rejected(e.to_string()))?;
         atomic_write(&self.dir.join("state.json"), text.as_bytes(), false).map_err(Rejected)?;
         self.history.push(sc.clone());
-        self.state = Some(sc);
+        self.state = Some(sc.clone());
+        // publish the new head for gossip (`mnz-gossip serve-head`); the
+        // cosignature is the head's signature, so no second signing. If it
+        // cannot be written, remove the old one rather than serve it.
+        let head = WitnessHead {
+            witness_key: cosig.cosignature.witness_key.clone(),
+            checkpoint: sc,
+            signature: cosig.cosignature.signature.clone(),
+            key_rotations: self.rotations.clone(),
+        };
+        let path = self.dir.join(HEAD_FILE);
+        let written = serde_json::to_string(&head)
+            .map_err(|e| e.to_string())
+            .and_then(|t| atomic_write(&path, t.as_bytes(), false));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&path);
+        }
         Ok(cosig)
     }
 
@@ -382,11 +493,118 @@ impl Witness {
             let m = mine.to_hybrid().ok()?.checkpoint;
             contradiction(&m, cp).map(|kind| Evidence {
                 kind: kind.into(),
-                log_key_id: to_hex(&self.log_key_id),
-                previous: mine.clone(),
-                conflicting: sc.clone(),
+                log_key_id: to_hex(&cp.key_id),
+                previous: Some(mine.clone()),
+                conflicting: Some(sc.clone()),
+                rotation: None,
+                other_rotation: None,
             })
         })
+    }
+
+    /// The schedule extended by the rotations a bundle offers. A rotation
+    /// this witness already follows must be the same statement (else: two
+    /// successors, proven). Rotations from keys before the pinned one are
+    /// ignored; anything else must chain from the current key.
+    fn follow_rotations(
+        &self,
+        offered: &[WireKeyRotation],
+    ) -> Result<(KeySchedule, Vec<(WireKeyRotation, KeyRotation)>), ObserveError> {
+        use ObserveError::*;
+        let mut schedule = self.schedule.clone();
+        let mut added: Vec<(WireKeyRotation, KeyRotation)> = Vec::new();
+        for w in offered {
+            let r = w.to_rotation().map_err(Rejected)?;
+            let known = self
+                .rotations
+                .iter()
+                .chain(added.iter().map(|(w, _)| w))
+                .find(|k| {
+                    k.to_rotation()
+                        .is_ok_and(|k| k.old_key_id() == r.old_key_id())
+                });
+            if let Some(k) = known {
+                let kr = k.to_rotation().map_err(Rejected)?;
+                if !kr.same_statement(&r) {
+                    if !r.verify() {
+                        return Err(Rejected("a key rotation does not verify".into()));
+                    }
+                    return Err(Misbehaviour(Box::new(Evidence {
+                        kind: "conflicting-rotation".into(),
+                        log_key_id: to_hex(&r.old_key_id()),
+                        previous: None,
+                        conflicting: None,
+                        rotation: Some(k.clone()),
+                        other_rotation: Some(w.clone()),
+                    })));
+                }
+                continue;
+            }
+            if r.old_key_id() != schedule.current() {
+                continue; // before the key this witness pinned
+            }
+            schedule
+                .push(&r)
+                .map_err(|e| Rejected(format!("key rotation: {e}")))?;
+            // the key retires after checkpoint H, yet I hold a later one it signed
+            let late = self.history.iter().find(|h| {
+                h.to_hybrid().is_ok_and(|h| {
+                    h.checkpoint.key_id == r.old_key_id()
+                        && h.checkpoint.counter > r.handover_counter
+                })
+            });
+            if let Some(late) = late {
+                return Err(Misbehaviour(Box::new(Evidence {
+                    kind: "retired-key-use".into(),
+                    log_key_id: to_hex(&r.old_key_id()),
+                    previous: None,
+                    conflicting: Some(late.clone()),
+                    rotation: Some(w.clone()),
+                    other_rotation: None,
+                })));
+            }
+            added.push((w.clone(), r));
+        }
+        Ok((schedule, added))
+    }
+
+    /// The checkpoint must be signed by the key in force at its counter. A
+    /// retired key signing after its handover is proven misuse.
+    fn check_key(
+        &self,
+        schedule: &KeySchedule,
+        cp: &Checkpoint,
+        sc: &StoredCheckpoint,
+    ) -> Result<(), ObserveError> {
+        if schedule.key_at(cp.counter) == cp.key_id {
+            return Ok(());
+        }
+        if let Some(h) = schedule.retired_after(&cp.key_id) {
+            if cp.counter > h {
+                let rotation = self
+                    .rotations
+                    .iter()
+                    .find(|w| w.to_rotation().is_ok_and(|r| r.old_key_id() == cp.key_id))
+                    .cloned();
+                if let Some(rotation) = rotation {
+                    return Err(ObserveError::Misbehaviour(Box::new(Evidence {
+                        kind: "retired-key-use".into(),
+                        log_key_id: to_hex(&cp.key_id),
+                        previous: None,
+                        conflicting: Some(sc.clone()),
+                        rotation: Some(rotation),
+                        other_rotation: None,
+                    })));
+                }
+                return Err(ObserveError::Rejected(format!(
+                    "checkpoint {} is signed by a key retired after checkpoint {h}",
+                    cp.counter
+                )));
+            }
+        }
+        Err(ObserveError::Rejected(
+            "checkpoint is not signed by the pinned log key (or a key it rotated to)".into(),
+        ))
     }
 
     /// Every checkpoint this witness has accepted, oldest first.
@@ -403,7 +621,17 @@ impl Witness {
             witness_key: to_hex(&self.public_key()),
             checkpoint: sc.clone(),
             signature: self.sign(&cp)?,
+            key_rotations: self.rotations.clone(),
         })
+    }
+
+    /// Sign and write [`HEAD_FILE`] now (it is also rewritten after every
+    /// accepted checkpoint). Returns the head.
+    pub fn publish_head(&self) -> Result<WitnessHead, String> {
+        let h = self.head()?;
+        let text = serde_json::to_string(&h).map_err(|e| e.to_string())?;
+        atomic_write(&self.dir.join(HEAD_FILE), text.as_bytes(), false)?;
+        Ok(h)
     }
 
     /// Compare a peer's head with this witness's view. `proof` is a bundle
@@ -411,7 +639,25 @@ impl Witness {
     /// [`Gossip::NeedProof`]). An invalid head or a proof for the wrong
     /// checkpoints is an `Err`.
     pub fn gossip(&mut self, peer: &WitnessHead, proof: Option<&Bundle>) -> Result<Gossip, String> {
-        let pc = verify_head(peer, &self.log_key_id)?;
+        let pc = verify_head_signatures(peer)?;
+        // the peer may have followed a key rotation this witness has not
+        // seen yet: its head and the log's proof bundle carry them
+        let mut offered = peer.key_rotations.clone();
+        if let Some(b) = proof {
+            offered.extend(b.key_rotations.iter().cloned());
+        }
+        let schedule = match self.follow_rotations(&offered) {
+            Ok((s, _)) => s,
+            Err(ObserveError::Misbehaviour(ev)) => return Ok(Gossip::Misbehaviour(ev)),
+            Err(ObserveError::Rejected(r)) => return Err(r),
+        };
+        match self.check_key(&schedule, &pc, &peer.checkpoint) {
+            Ok(()) => {}
+            Err(ObserveError::Misbehaviour(ev)) => return Ok(Gossip::Misbehaviour(ev)),
+            Err(ObserveError::Rejected(_)) => {
+                return Err("the head is for a different log (or a key it never rotated to)".into())
+            }
+        }
         if let Some(ev) = self.find_contradiction(&pc, &peer.checkpoint) {
             return Ok(Gossip::Misbehaviour(Box::new(ev)));
         }
@@ -557,6 +803,9 @@ mod tests {
             trusted_keys: None,
             witness_cosignatures: vec![],
             trusted_witnesses: None,
+            key_rotations: Vec::new(),
+            anchors: Vec::new(),
+            trusted_tsa: None,
         }
     }
 
@@ -624,7 +873,7 @@ mod tests {
         assert_eq!(check_evidence(&ev).unwrap(), "equivocation");
         // tampered evidence does not convict
         let mut fake = (*ev).clone();
-        fake.conflicting.checkpoint.size += 1;
+        fake.conflicting.as_mut().unwrap().checkpoint.size += 1;
         assert!(check_evidence(&fake).is_err());
         let mut wrong_kind = (*ev).clone();
         wrong_kind.kind = "fork".into();
@@ -729,8 +978,10 @@ mod tests {
         let ok = Evidence {
             kind: "fork".into(),
             log_key_id: to_hex(&signer.key_id()),
-            previous: sa.clone(),
-            conflicting: sb.clone(),
+            previous: Some(sa.clone()),
+            conflicting: Some(sb.clone()),
+            rotation: None,
+            other_rotation: None,
         };
         assert_eq!(check_evidence(&ok).unwrap(), "fork");
         // one checkpoint by a different key: no conviction of the named log
@@ -745,8 +996,8 @@ mod tests {
             ),
         ] {
             let e = Evidence {
-                previous: p,
-                conflicting: c,
+                previous: Some(p),
+                conflicting: Some(c),
                 ..ok.clone()
             };
             assert!(check_evidence(&e).is_err());
@@ -944,7 +1195,7 @@ mod tests {
         match w.observe(&b) {
             Err(ObserveError::Misbehaviour(ev)) => {
                 assert_eq!(ev.kind, "equivocation");
-                assert_eq!(ev.previous.checkpoint.counter, 1);
+                assert_eq!(ev.previous.as_ref().unwrap().checkpoint.counter, 1);
             }
             r => panic!("{r:?}"),
         }
@@ -999,5 +1250,291 @@ mod tests {
         let v9 = serde_json::json!({ "version": 9, "pkcs11": v2["pkcs11"] });
         crate::fsutil::create_secret(&k, v9.to_string().as_bytes()).unwrap();
         assert!(Witness::open(&d).err().unwrap().contains("unsupported"));
+    }
+
+    fn hy(n: u8) -> HybridCheckpointSigner {
+        HybridCheckpointSigner::from_seeds(&[n; 32], &[n.wrapping_add(100); 32])
+    }
+
+    fn rot(a: &HybridCheckpointSigner, b: &HybridCheckpointSigner, h: u64) -> WireKeyRotation {
+        WireKeyRotation::from_rotation(&a.sign_rotation(b, h).unwrap())
+    }
+
+    fn with_rots(mut b: Bundle, r: &[WireKeyRotation]) -> Bundle {
+        b.key_rotations = r.to_vec();
+        b
+    }
+
+    #[test]
+    fn witnesses_follow_log_key_rotations() {
+        let (a, b, c) = (hy(1), hy(2), hy(3));
+        let d = crate::fsutil::test_dir("rot").join("w");
+        Witness::init(&d, &a.key_id()).unwrap();
+        let mut w = Witness::open(&d).unwrap();
+        let l1 = led_with(&["x"]);
+        let l3 = led_with(&["x", "y", "z"]);
+        let l4 = led_with(&["x", "y", "z", "u"]);
+        w.observe(&bundle_for(&l1, &a, 1, 1, None)).unwrap();
+        let r_ab = rot(&a, &b, 2);
+        // the new key without its rotation: refused
+        let b3 = bundle_for(&l3, &b, 3, 3, Some(1));
+        assert!(matches!(w.observe(&b3), Err(ObserveError::Rejected(_))));
+        // a tampered rotation: refused, nothing followed
+        let mut bad = r_ab.clone();
+        bad.handover_counter = 1;
+        assert!(matches!(
+            w.observe(&with_rots(b3.clone(), &[bad])),
+            Err(ObserveError::Rejected(_))
+        ));
+        assert!(w.rotations.is_empty());
+        // with it (the handover checkpoint 2 itself was never seen): followed
+        w.observe(&with_rots(b3.clone(), std::slice::from_ref(&r_ab)))
+            .unwrap();
+        assert_eq!(w.schedule.current(), b.key_id());
+        // the rotation is remembered across a restart
+        drop(w);
+        let mut w = Witness::open(&d).unwrap();
+        assert_eq!((w.schedule.rotations(), w.rotations.len()), (1, 1));
+        w.observe(&bundle_for(&l4, &b, 4, 4, Some(3))).unwrap();
+        // the same rotation offered again (fresh ML-DSA signatures) is fine
+        let again = with_rots(bundle_for(&l4, &b, 4, 4, Some(3)), &[rot(&a, &b, 2)]);
+        w.observe(&again).unwrap();
+        assert_eq!(w.rotations.len(), 1);
+
+        // the retired key signs after its handover: proven
+        let late = bundle_for(&l4, &a, 5, 5, Some(4));
+        let ev = match w.observe(&late) {
+            Err(ObserveError::Misbehaviour(ev)) => ev,
+            r => panic!("{r:?}"),
+        };
+        assert_eq!(ev.kind, "retired-key-use");
+        assert_eq!(check_evidence(&ev).unwrap(), "retired-key-use");
+        // a key with no rotation to it is simply refused
+        assert!(matches!(
+            w.observe(&bundle_for(&l4, &c, 5, 5, Some(4))),
+            Err(ObserveError::Rejected(_))
+        ));
+
+        // the old key hands over to a second successor: proven
+        let fork = with_rots(bundle_for(&l4, &b, 4, 4, Some(3)), &[rot(&a, &c, 2)]);
+        let ev = match w.observe(&fork) {
+            Err(ObserveError::Misbehaviour(ev)) => ev,
+            r => panic!("{r:?}"),
+        };
+        assert_eq!(check_evidence(&ev).unwrap(), "conflicting-rotation");
+        // ... or to the same successor at another point
+        let moved = with_rots(bundle_for(&l4, &b, 4, 4, Some(3)), &[rot(&a, &b, 3)]);
+        assert!(matches!(
+            w.observe(&moved),
+            Err(ObserveError::Misbehaviour(_))
+        ));
+
+        // a second rotation chains on
+        let l5 = led_with(&["x", "y", "z", "u", "v"]);
+        let r_bc = rot(&b, &c, 4);
+        w.observe(&with_rots(
+            bundle_for(&l5, &c, 5, 5, Some(4)),
+            &[r_ab.clone(), r_bc],
+        ))
+        .unwrap();
+        assert_eq!(w.schedule.current(), c.key_id());
+        let ev = match w.observe(&bundle_for(&l5, &b, 6, 6, Some(5))) {
+            Err(ObserveError::Misbehaviour(ev)) => ev,
+            r => panic!("{r:?}"),
+        };
+        assert_eq!(
+            (ev.kind.as_str(), check_evidence(&ev).unwrap()),
+            ("retired-key-use", "retired-key-use")
+        );
+    }
+
+    #[test]
+    fn a_rotation_that_retires_a_key_before_checkpoints_i_hold_convicts_it() {
+        let (a, b) = (hy(1), hy(2));
+        let mut w = witness("rot-late", &a);
+        let l2 = led_with(&["x", "y"]);
+        let l3 = led_with(&["x", "y", "z"]);
+        w.observe(&bundle_for(&l2, &a, 4, 4, None)).unwrap();
+        // the old key says it retired after 2, but I hold its checkpoint 4
+        let b5 = with_rots(bundle_for(&l3, &b, 5, 5, Some(2)), &[rot(&a, &b, 2)]);
+        let ev = match w.observe(&b5) {
+            Err(ObserveError::Misbehaviour(ev)) => ev,
+            r => panic!("{r:?}"),
+        };
+        assert_eq!(check_evidence(&ev).unwrap(), "retired-key-use");
+        assert_eq!(ev.conflicting.as_ref().unwrap().checkpoint.counter, 4);
+        assert!(w.rotations.is_empty());
+    }
+
+    #[test]
+    fn gossip_crosses_key_rotations() {
+        let (a, b) = (hy(1), hy(2));
+        let mut x = witness("rg-x", &a);
+        let mut y = witness("rg-y", &a);
+        let l1 = led_with(&["x"]);
+        let l3 = led_with(&["x", "y", "z"]);
+        for w in [&mut x, &mut y] {
+            w.observe(&bundle_for(&l1, &a, 1, 1, None)).unwrap();
+        }
+        let r_ab = rot(&a, &b, 2);
+        y.observe(&with_rots(
+            bundle_for(&l3, &b, 3, 3, Some(1)),
+            std::slice::from_ref(&r_ab),
+        ))
+        .unwrap();
+        let head = y.head().unwrap();
+        assert_eq!(head.key_rotations.len(), 1);
+        // y's head carries the rotation, so x knows the key and asks for a proof
+        match x.gossip(&head, None).unwrap() {
+            Gossip::NeedProof { counter, from_size } => assert_eq!((counter, from_size), (3, 1)),
+            g => panic!("{g:?}"),
+        }
+        // without the rotation the head looks like another log
+        let mut bare = head.clone();
+        bare.key_rotations.clear();
+        assert!(x.gossip(&bare, None).is_err());
+        // the log's proof (which carries the rotation too) moves x forward
+        let proof = with_rots(
+            bundle_for(&l3, &b, 3, 3, Some(1)),
+            std::slice::from_ref(&r_ab),
+        );
+        assert!(matches!(
+            x.gossip(&head, Some(&proof)).unwrap(),
+            Gossip::Advanced(_)
+        ));
+        assert_eq!(x.schedule.current(), b.key_id());
+        // now x's view and y's agree
+        assert!(matches!(
+            y.gossip(&x.head().unwrap(), None).unwrap(),
+            Gossip::Consistent(_)
+        ));
+        // a peer that followed a different successor: proven
+        let c = hy(3);
+        let mut z = witness("rg-z", &a);
+        z.observe(&bundle_for(&l1, &a, 1, 1, None)).unwrap();
+        z.observe(&with_rots(
+            bundle_for(&l3, &c, 3, 3, Some(1)),
+            &[rot(&a, &c, 2)],
+        ))
+        .unwrap();
+        match x.gossip(&z.head().unwrap(), None).unwrap() {
+            Gossip::Misbehaviour(ev) => {
+                assert_eq!(check_evidence(&ev).unwrap(), "conflicting-rotation")
+            }
+            g => panic!("{g:?}"),
+        }
+    }
+
+    #[test]
+    fn rotation_evidence_is_checked_strictly() {
+        let (a, b, c) = (hy(1), hy(2), hy(3));
+        let l = led_with(&["x"]);
+        let sc = |s: &HybridCheckpointSigner, n| {
+            StoredCheckpoint::from_hybrid(&s.sign(l.checkpoint_hybrid(n, n)))
+        };
+        let e = Evidence {
+            kind: "retired-key-use".into(),
+            log_key_id: to_hex(&a.key_id()),
+            previous: None,
+            conflicting: Some(sc(&a, 3)),
+            rotation: Some(rot(&a, &b, 2)),
+            other_rotation: None,
+        };
+        assert_eq!(check_evidence(&e).unwrap(), "retired-key-use");
+        // within the key's lifetime: not misuse
+        let mut x = e.clone();
+        x.conflicting = Some(sc(&a, 2));
+        assert!(check_evidence(&x).unwrap_err().contains("lifetime"));
+        // a checkpoint or rotation by another key does not convict this one
+        let mut x = e.clone();
+        x.conflicting = Some(sc(&b, 3));
+        assert!(check_evidence(&x).is_err());
+        let mut x = e.clone();
+        x.rotation = Some(rot(&b, &c, 2));
+        assert!(check_evidence(&x).is_err());
+        // a broken rotation proves nothing
+        let mut x = e.clone();
+        x.rotation.as_mut().unwrap().handover_counter = 1;
+        assert!(check_evidence(&x).is_err());
+        // the claimed kind must be what is shown
+        let mut x = e.clone();
+        x.kind = "conflicting-rotation".into();
+        assert!(check_evidence(&x).is_err());
+
+        let two = Evidence {
+            kind: "conflicting-rotation".into(),
+            log_key_id: to_hex(&a.key_id()),
+            previous: None,
+            conflicting: None,
+            rotation: Some(rot(&a, &b, 2)),
+            other_rotation: Some(rot(&a, &c, 2)),
+        };
+        assert_eq!(check_evidence(&two).unwrap(), "conflicting-rotation");
+        let mut x = two.clone();
+        x.other_rotation = Some(rot(&a, &b, 5));
+        assert_eq!(check_evidence(&x).unwrap(), "conflicting-rotation");
+        // the same statement signed twice is not a conflict
+        x.other_rotation = Some(rot(&a, &b, 2));
+        assert!(check_evidence(&x).unwrap_err().contains("same statement"));
+        let mut x = two.clone();
+        x.other_rotation = Some(rot(&b, &c, 2));
+        assert!(check_evidence(&x).is_err());
+        // shapes that hold nothing provable
+        for (p, cf, r, o) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (false, true, false, false),
+            (true, true, true, false),
+            (false, true, true, true),
+            (true, false, true, false),
+        ] {
+            let x = Evidence {
+                kind: "fork".into(),
+                log_key_id: to_hex(&a.key_id()),
+                previous: p.then(|| sc(&a, 1)),
+                conflicting: cf.then(|| sc(&a, 3)),
+                rotation: r.then(|| rot(&a, &b, 2)),
+                other_rotation: o.then(|| rot(&a, &c, 2)),
+            };
+            assert!(
+                check_evidence(&x).unwrap_err().contains("must hold"),
+                "{p} {cf} {r} {o}"
+            );
+        }
+        // the old file format still parses
+        let old = serde_json::json!({
+            "kind": "x", "log_key_id": to_hex(&a.key_id()),
+            "previous": sc(&a, 1), "conflicting": sc(&a, 1),
+        });
+        let parsed: Evidence = serde_json::from_value(old).unwrap();
+        assert!(parsed.rotation.is_none() && parsed.previous.is_some());
+    }
+
+    #[test]
+    fn a_damaged_rotations_file_stops_the_witness() {
+        let (a, b) = (hy(1), hy(2));
+        let d = crate::fsutil::test_dir("rot-file").join("w");
+        Witness::init(&d, &a.key_id()).unwrap();
+        let f = d.join("rotations.jsonl");
+        // a rotation that does not start from the pinned key
+        let mut r = serde_json::to_string(&rot(&b, &hy(3), 2)).unwrap();
+        r.push('\n');
+        std::fs::write(&f, &r).unwrap();
+        assert!(Witness::open(&d)
+            .err()
+            .unwrap()
+            .contains("rotations.jsonl line 1"));
+        let mut bad = rot(&a, &b, 2);
+        bad.handover_counter = 3;
+        std::fs::write(&f, serde_json::to_string(&bad).unwrap() + "\n").unwrap();
+        assert!(Witness::open(&d)
+            .err()
+            .unwrap()
+            .contains("rotations.jsonl line 1"));
+        std::fs::write(&f, "{}\n").unwrap();
+        assert!(Witness::open(&d)
+            .err()
+            .unwrap()
+            .contains("rotations.jsonl line 1"));
     }
 }

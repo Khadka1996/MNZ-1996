@@ -9,6 +9,8 @@ Properties checked on every iteration:
     cleanly, the store stays consistent);
   * `mnz-witness observe` never crashes or hangs on mutated bundles, and when
     it reports misbehaviour (exit 3) the evidence really proves it;
+  * the log key is rotated first, so bundles and heads carry a signed key
+    rotation chain, and mutated rotations are part of every case;
   * `mnz-witness gossip` never crashes on mutated peer heads, never advances
     on one, and any misbehaviour it reports is proven by the evidence.
 
@@ -111,6 +113,10 @@ def main():
                 # every accepted event for the host must be a genuine one
                 if not any(json.loads(g) == sub for g in genuine_set):
                     raise SystemExit(f"FAIL: forged event accepted: {rec}")
+        run([LEDGER, "checkpoint", "--store", store])
+        # rotate the log key, so every bundle and head below carries a key
+        # rotation chain for the mutations to attack too
+        run([LEDGER, "rotate-key", "--store", store])
         run([LEDGER, "checkpoint", "--store", store])
         run([LEDGER, "verify-store", "--store", store])
 

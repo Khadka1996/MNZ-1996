@@ -1,9 +1,10 @@
 # MNZ-1996 — Design vs. Built (complete inventory)
 
 Every capability promised anywhere in the docs, and where it really stands.
-Updated with each release. **Current release: v0.1.1 — research prototype.**
-This file describes `main`, which is ahead of v0.1.1 (Month-1 steps 1–4,
-network ingest, witness gossip, HSM keys and revocation, below).
+**No published release yet.** v0.1.1 (a research prototype) is published
+only when the work below is complete. This file describes `main` (Month-1
+steps 1–4, network ingest, witness gossip, HSM keys and revocation, log-key
+rotation, below).
 
 Legend: ✅ built and tested · 🟡 partial · ❌ not built (design only)
 
@@ -15,10 +16,10 @@ and Month 1 of the roadmap (TEST-PLAN.md) now has working MVPs on top of
 them: a persistent store (`mnz-ledger`), a host agent with forward-secure
 signing (`mnz-agent`), network ingest over mutual TLS (`mnz-ingest`,
 `mnz-send`, with certificate and host revocation), independent witnesses
-that gossip with each other (`mnz-witness`), and log/witness keys in a
-PKCS#11 HSM. Everything else in the design (external anchoring, key
-rotation, policy
-engine, deception grid, AI analyst, dashboard, and the whole crypto pillar)
+that gossip with each other (`mnz-witness`), log/witness keys in a
+PKCS#11 HSM, and log-key rotation that witnesses and verifiers follow.
+RFC 3161 timestamp anchors are built too. Everything else in the design
+(blockchain anchoring, policy engine, deception grid, AI analyst, dashboard, and the whole crypto pillar)
 does not exist as code yet.
 
 ## MNZ-1996-SHIELD
@@ -28,25 +29,25 @@ does not exist as code yet.
 | Capability (source doc) | Status | Notes |
 |---|---|---|
 | Canonical, length-prefixed, domain-tagged encoding (ARCHITECTURE) | ✅ | custom u64-length-prefixed form, not CBOR/JCS; frozen by vectors |
-| Merkle tree, inclusion proofs (ARCHITECTURE) | ✅ | exhaustive + fuzz + mutation tested |
-| Consistency proofs, RFC 6962 (ARCHITECTURE) | ✅ | cross-checked vs RFC 9162 algorithm |
+| Merkle tree, inclusion proofs (ARCHITECTURE) | ✅ | exhaustive + fuzz + mutation tested; **formally proved** (Kani) never to panic for any index or tree size |
+| Consistency proofs, RFC 6962 (ARCHITECTURE) | ✅ | cross-checked vs RFC 9162 algorithm; **formally proved** (Kani) never to panic for any sizes and to refuse truncation |
 | Per-host hash chain + sequence numbers | ✅ | gap / duplicate / backwards check per (tenant, host) in Rust and Python; parity vectors |
 | Python ↔ Rust byte parity (G10) | ✅ | published vectors |
 | Signed checkpoints, Ed25519 / hybrid Ed25519+ML-DSA | ✅ | Wycheproof 420/420 |
 | Key-ID inside every signature (KEY-MANAGEMENT rule 2) | ✅ | SHA3 key fingerprint bound into signed bytes; verifier checks it names the embedded keys |
 | Stable ML-DSA key across restarts | ✅ | keys derived from stored 32-byte seeds; Wycheproof seeded-keygen vectors pass |
-| Monotonic checkpoint counter enforced | ✅ | `check_progression`: rejects rollback, equivocation, shrink, time reversal, key change |
+| Monotonic checkpoint counter enforced | ✅ | `check_progression`: rejects rollback, equivocation, shrink, time reversal, and any key change not backed by a logged, doubly-signed rotation (`check_progression_with` + `KeySchedule`) |
 | **Persistent storage** (PostgreSQL append-only role) | 🟡 | `mnz-ledger`: append-only JSON-lines files, fsync per event, OS lock, crash repair, full self-audit (`verify-store`). Not PostgreSQL; whole log held in memory |
 | Offline verifier CLI `mnz-verify` | ✅ | strict, fuzzed, hostile-input tested |
 | Agent event signatures, forward-secure epoch keys | ✅ | `mnz-agent`: SHA3 seed ratchet, next key announced under the previous key; ledger enforces the key chain; enrolment revocable (`revoke-host`). Agent keys are files, not TPM |
-| Witnesses, gossip, split-view detection | 🟡 | `mnz-witness`: append-only countersigning, rollback refusal, offline-checkable equivocation/fork/truncation/time-reversal evidence checked against every checkpoint it ever accepted; signed witness heads exchanged by `gossip` (catch up with a log proof, convict split views); `mnz-verify` enforces a k-of-n witness threshold (`demo-gossip.sh`). Gossip transport is files/your own channel (no built-in network protocol or peer discovery); no external timestamp anchor |
-| External timestamping / Ethereum anchor | ❌ | |
+| Witnesses, gossip, split-view detection | 🟡 | `mnz-witness`: append-only countersigning, rollback refusal, offline-checkable equivocation/fork/truncation/time-reversal evidence checked against every checkpoint it ever accepted; signed witness heads exchanged by `gossip` (catch up with a log proof, convict split views); `mnz-verify` enforces a k-of-n witness threshold (`demo-gossip.sh`). Gossip over mutual TLS with `mnz-gossip` (witnesses serve signed heads, the log serves consistency proofs, `sync` catches up or convicts); peers configured by hand, no discovery; no external timestamp anchor |
+| External timestamping / Ethereum anchor | 🟡 | RFC 3161 TSA anchors (`mnz-anchor`): tokens over checkpoints stored in the log, carried in bundles, checked offline by `mnz-verify` against pinned TSA roots; tested against a real TSA (`openssl ts`). No blockchain anchor; anchoring is manual |
 
 ### Other layers and components
 
 | Component (source doc) | Status |
 |---|---|
-| Rust agent: collection, send-now, heartbeats, mTLS 24h certs (ARCHITECTURE, THREAT-MODEL) | 🟡 file tail, signing, send-now over mTLS (`mnz-send`), heartbeats, silence and truncation detection; 1-day client certs from `dev-certs.sh` (lifetime not enforced by the server); CRL revocation applied live, open connections cut off; ❌ OCSP, kernel sources |
+| Rust agent: collection, send-now, heartbeats, mTLS 24h certs (ARCHITECTURE, THREAT-MODEL) | 🟡 file tail, signing, send-now over mTLS (`mnz-send`), heartbeats, silence and truncation detection; 1-day client certs from `dev-certs.sh`, and the server refuses certificates valid longer than `--max-cert-days` (default 7); CRL revocation applied live, open connections cut off; ❌ OCSP, kernel sources |
 | Ingest API, Node LTS + Fastify, schema validation (ARCHITECTURE) | 🟡 built in **Rust** instead (`mnz-ingest`, decision record in DEPENDENCY-POLICY.md): TLS 1.3 mTLS, strict JSON schema (unknown fields rejected), certificate-to-host binding, rate/connection/reject limits. Fastify still planned for the public/dashboard API |
 | Streaming / cache (NATS or Redis) | ❌ |
 | Detection rules, ATT&CK mapping (THREAT-MODEL §18) | ❌ |
@@ -57,7 +58,7 @@ does not exist as code yet.
 | Deception grid, 5 honeytoken types, beacons, tarpits, PoW challenges (DECEPTION) | ❌ |
 | Behavioral fingerprinting (JA4) against IP spoofing (DECEPTION, G2) | ❌ |
 | Dashboard, Next.js, display-only | ❌ |
-| Key management: HSM/KMS, rotation, revocation list, key-transparency log, FROST 3-of-5 root (KEY-MANAGEMENT) | 🟡 log and witness Ed25519 keys in a PKCS#11 HSM (tested with SoftHSM2; ML-DSA half still a file); agent epoch-key rotation; host enrolment and client-certificate (CRL) revocation; ❌ log-key rotation, key-transparency log, FROST root |
+| Key management: HSM/KMS, rotation, revocation list, key-transparency log, FROST 3-of-5 root (KEY-MANAGEMENT) | 🟡 log and witness Ed25519 keys in a PKCS#11 HSM (tested with SoftHSM2; ML-DSA half still a file); agent epoch-key rotation; host enrolment and client-certificate (CRL) revocation; **log-key rotation** (`rotate-key`: old + new key sign the handover, logged and sealed by the old key's last checkpoint, followed by witnesses and `mnz-verify`, retired-key use and conflicting rotations provable); ❌ scheduled rotation, key-transparency log, FROST root |
 | Self-protection: Sigstore-signed releases, SLSA, SBOM, reproducible builds, anti-rollback updates (ARCHITECTURE, G8) | ❌ |
 
 ## MNZ-1996-CRYPTO
@@ -90,7 +91,7 @@ does not exist as code yet.
 
 | Goal | Status |
 |---|---|
-| G1 Tamper-evident | 🟡 ledger, agent signatures, several witnesses with gossip done; no external anchor |
+| G1 Tamper-evident | 🟡 ledger, agent signatures, several witnesses with gossip, RFC 3161 timestamp anchors done; no blockchain anchor |
 | G2 Anti-spoofing · G3 Deception · G4 AI-resistant · G5 Containment | ❌ |
 | G6 Shield survives attacks on itself | 🟡 ledger, verifier, agent-impersonation, split-view and rollback rows |
 | G7 Crypto correctness | 🟡 Wycheproof done; dudect not |
@@ -130,12 +131,51 @@ does not exist as code yet.
    the pinned key); client-certificate revocation by CRL, applied live to
    open connections; host enrolment revocation in the ledger.
 
+8. ✅ **Log-key rotation:** `mnz-ledger rotate-key` (files or a new key in
+   the token); the old and new key both sign the handover, it is logged and
+   sealed by the old key's last checkpoint, crashes are completed on the next
+   open; witnesses (directly and through gossip) and `mnz-verify` follow the
+   chain from the first key; `retired-key-use` and `conflicting-rotation`
+   are offline-checkable evidence.
+
+9. ✅ **Administration without a restart:** `register-host`, `revoke-host`,
+   `rotate-key` and `checkpoint` are sent to a running `mnz-ingest` over a
+   local admin socket (`STORE/admin/`, 0700, owner-checked) and applied by
+   its single writer between events; `demo-network.sh` revokes and
+   re-enrols a stolen host with the server running.
+
+10. ✅ **Gossip over the network:** `mnz-gossip serve-head` (a witness's
+    signed head, without touching its key), `serve-proofs` (the log's
+    consistency proofs, never events) and `sync` (fetch a peer's head and,
+    when needed, the log's proof; advance, or convict a fork), all over
+    mutual TLS 1.3 with the CA, CRL and certificate-lifetime checks of
+    `mnz-ingest`.
+
+11. ✅ **External timestamp anchors (RFC 3161):** `mnz-anchor request`
+    (a standard query for a checkpoint's hash; any TSA, any HTTP client),
+    `add` (verified against the TSA root, stored in `anchors.jsonl`) and
+    `pin`; bundles carry the tokens and `mnz-verify` checks them offline
+    against pinned TSA roots (CMS/TSTInfo parsing with RustCrypto crates,
+    chains and signatures with rustls-webpki/aws-lc-rs). Tested against
+    `openssl ts` as a real TSA.
+
 ## Next steps, in order
 
-1. **Log-key rotation** (announce the next key under the current one, witnesses
-   follow), ML-DSA in the HSM once a PKCS#11 3.2 token runs in CI, agent keys
-   in a TPM, server-side enforcement of short certificate lifetimes, admin
-   commands without stopping `mnz-ingest`.
-2. A network transport for gossip (witnesses fetching each other's heads)
-   and an external timestamp/anchor.
-3. Then Month 2 onward: honeytokens, detection, policy engine, independent audit.
+Goal: match or exceed established transparency logs (Sigstore Rekor, Google
+Trillian, immudb) where they are ahead today, while keeping what they lack
+(post-quantum signatures, offline-checkable split-view evidence, the full
+host-to-auditor pipeline, external time anchors).
+
+1. Interoperability with the open transparency-log specifications (C2SP):
+   signed-note checkpoints, the tlog-witness protocol (so existing public
+   witnesses can cosign our logs) and tlog-tiles static storage.
+2. Formal verification, started: the Merkle checks are proved crash-free
+   for every size (Kani, in CI). Next: longer proofs, the encoding and
+   the checkpoint progression rules.
+3. Reproducible release builds with signed SLSA provenance.
+4. Scale: tile storage benchmarks at millions of events per day.
+5. ML-DSA in the HSM once a PKCS#11 3.2 token runs in CI, agent keys in a
+   TPM.
+6. Then Month 2 onward: honeytokens, detection, policy engine. An
+   independent security audit needs an outside firm; it cannot be done
+   in-house.

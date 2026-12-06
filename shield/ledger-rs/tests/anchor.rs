@@ -1,0 +1,803 @@
+//! RFC 3161 anchors against a real TSA: `openssl ts -reply` answers our
+//! requests, and every token is checked by `anchor::verify_token`. Valid
+//! tokens verify; tampered ones, tokens for another checkpoint, from an
+//! unpinned TSA, from a certificate without the timeStamping usage, or
+//! stamped outside the certificate's validity are refused.
+#![cfg(feature = "anchor")]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use mnz1996_ledger::anchor::{imprint, pem_certs, request, token_from_response, verify_token};
+use mnz1996_ledger::{Checkpoint, ALG_HYBRID_ED25519_MLDSA65};
+
+fn openssl(dir: &Path, args: &[&str]) {
+    let o = Command::new("openssl")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("openssl must be installed for this test");
+    assert!(
+        o.status.success(),
+        "openssl {args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+fn cp(counter: u64) -> Checkpoint {
+    Checkpoint {
+        version: 1,
+        alg: ALG_HYBRID_ED25519_MLDSA65.into(),
+        key_id: [7; 32],
+        counter,
+        size: 10,
+        root: [1; 32],
+        chain_tip: [2; 32],
+        timestamp: 1_700_000_000,
+    }
+}
+
+/// A test PKI: a root CA, and a TSA certificate issued by it.
+struct Tsa {
+    dir: PathBuf,
+    root_pem: String,
+}
+
+impl Tsa {
+    /// `key`: "ec" or "rsa"; `eku`: the TSA certificate's extendedKeyUsage
+    /// line; `days`: its validity (negative start = already expired).
+    fn new(name: &str, key: &str, eku: &str, expired: bool) -> Tsa {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("anchor-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let newkey = |out: &str| match key {
+            "ec" => vec![
+                "genpkey".to_string(),
+                "-algorithm".into(),
+                "EC".into(),
+                "-pkeyopt".into(),
+                "ec_paramgen_curve:P-256".into(),
+                "-out".into(),
+                out.into(),
+            ],
+            _ => vec![
+                "genpkey".to_string(),
+                "-algorithm".into(),
+                "RSA".into(),
+                "-pkeyopt".into(),
+                "rsa_keygen_bits:2048".into(),
+                "-out".into(),
+                out.into(),
+            ],
+        };
+        let run = |v: Vec<String>| openssl(&dir, &v.iter().map(String::as_str).collect::<Vec<_>>());
+        run(newkey("ca-key.pem"));
+        openssl(
+            &dir,
+            &[
+                "req",
+                "-x509",
+                "-new",
+                "-key",
+                "ca-key.pem",
+                "-subj",
+                "/CN=Test TSA Root",
+                "-days",
+                "30",
+                "-out",
+                "ca.pem",
+            ],
+        );
+        run(newkey("tsa-key.pem"));
+        openssl(
+            &dir,
+            &[
+                "req",
+                "-new",
+                "-key",
+                "tsa-key.pem",
+                "-subj",
+                "/CN=Test TSA",
+                "-out",
+                "tsa.csr",
+            ],
+        );
+        fs::write(
+            dir.join("ext.cnf"),
+            format!("basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\n{eku}\n"),
+        )
+        .unwrap();
+        let mut sign = vec![
+            "x509",
+            "-req",
+            "-in",
+            "tsa.csr",
+            "-CA",
+            "ca.pem",
+            "-CAkey",
+            "ca-key.pem",
+            "-CAcreateserial",
+            "-extfile",
+            "ext.cnf",
+            "-out",
+            "tsa.pem",
+        ];
+        if expired {
+            // valid only in 2020, long before any token is stamped
+            sign.extend([
+                "-not_before",
+                "20200101000000Z",
+                "-not_after",
+                "20200102000000Z",
+            ]);
+        } else {
+            sign.extend(["-days", "2"]);
+        }
+        openssl(&dir, &sign);
+        fs::write(dir.join("serial"), "01\n").unwrap();
+        Tsa {
+            root_pem: fs::read_to_string(dir.join("ca.pem")).unwrap(),
+            dir,
+        }
+    }
+
+    /// Ask this TSA to stamp `req` (ESS signing certificate v1 or v2).
+    fn stamp(&self, req: &[u8], ess_v2: bool) -> Vec<u8> {
+        self.stamp_with(req, ess_v2, "sha256")
+    }
+
+    /// Same, signing with the given digest (sha256, sha384 or sha512).
+    fn stamp_with(&self, req: &[u8], ess_v2: bool, digest: &str) -> Vec<u8> {
+        let d = self.dir.display();
+        // certificates sent in the token: chain.pem if set, else the root
+        let chain = if self.dir.join("chain.pem").exists() {
+            "chain.pem"
+        } else {
+            "ca.pem"
+        };
+        fs::write(
+            self.dir.join("tsa.cnf"),
+            format!(
+                "[tsa]\ndefault_tsa = t\n[t]\nserial = {d}/serial\ncrypto_device = builtin\n\
+                 signer_cert = {d}/tsa.pem\ncerts = {d}/{chain}\nsigner_key = {d}/tsa-key.pem\n\
+                 signer_digest = {digest}\ndefault_policy = 1.2.3.4.1\ndigests = sha256\n\
+                 accuracy = secs:1\nordering = no\ntsa_name = no\ness_cert_id_chain = no\n\
+                 ess_cert_id_alg = {}\n",
+                if ess_v2 { "sha256" } else { "sha1" }
+            ),
+        )
+        .unwrap();
+        fs::write(self.dir.join("req.tsq"), req).unwrap();
+        openssl(
+            &self.dir,
+            &[
+                "ts",
+                "-reply",
+                "-config",
+                "tsa.cnf",
+                "-queryfile",
+                "req.tsq",
+                "-out",
+                "resp.tsr",
+            ],
+        );
+        fs::read(self.dir.join("resp.tsr")).unwrap()
+    }
+
+    /// Re-issue the TSA certificate from an intermediate CA (root ->
+    /// intermediate -> TSA). `send_intermediate`: whether tokens carry it.
+    fn via_intermediate(&self, send_intermediate: bool) {
+        let o = |args: &[&str]| openssl(&self.dir, args);
+        o(&[
+            "genpkey",
+            "-algorithm",
+            "EC",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-out",
+            "int-key.pem",
+        ]);
+        o(&[
+            "req",
+            "-new",
+            "-key",
+            "int-key.pem",
+            "-subj",
+            "/CN=Test TSA Intermediate",
+            "-out",
+            "int.csr",
+        ]);
+        fs::write(
+            self.dir.join("int.cnf"),
+            "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nextendedKeyUsage=timeStamping\n",
+        )
+        .unwrap();
+        o(&[
+            "x509",
+            "-req",
+            "-in",
+            "int.csr",
+            "-CA",
+            "ca.pem",
+            "-CAkey",
+            "ca-key.pem",
+            "-CAcreateserial",
+            "-extfile",
+            "int.cnf",
+            "-days",
+            "2",
+            "-out",
+            "int.pem",
+        ]);
+        o(&[
+            "x509",
+            "-req",
+            "-in",
+            "tsa.csr",
+            "-CA",
+            "int.pem",
+            "-CAkey",
+            "int-key.pem",
+            "-CAcreateserial",
+            "-extfile",
+            "ext.cnf",
+            "-days",
+            "2",
+            "-out",
+            "tsa.pem",
+        ]);
+        let chain = if send_intermediate {
+            "int.pem"
+        } else {
+            "ca.pem"
+        };
+        fs::copy(self.dir.join(chain), self.dir.join("chain.pem")).unwrap();
+    }
+
+    fn roots(&self) -> Vec<Vec<u8>> {
+        pem_certs(&self.root_pem).unwrap()
+    }
+}
+
+impl Drop for Tsa {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+const TS_EKU: &str = "extendedKeyUsage=critical,timeStamping";
+
+#[test]
+fn tokens_from_a_real_tsa_verify() {
+    for key in ["ec", "rsa"] {
+        let tsa = Tsa::new(&format!("ok-{key}"), key, TS_EKU, false);
+        for (ess_v2, digest) in [
+            (true, "sha256"),
+            (false, "sha256"),
+            (true, "sha384"),
+            (true, "sha512"),
+        ] {
+            let c = cp(5);
+            let reply = tsa.stamp_with(&request(&c).unwrap(), ess_v2, digest);
+            let token = token_from_response(&reply).unwrap();
+            let s = verify_token(&token, &c, &tsa.roots())
+                .unwrap_or_else(|e| panic!("{key} ess_v2={ess_v2} {digest}: {e}"));
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            assert!(s.gen_time.abs_diff(now) < 600, "{s:?}");
+            assert!(s.tsa.contains("Test TSA"), "{s:?}");
+            // openssl agrees the token is over our imprint
+            fs::write(tsa.dir.join("tok.der"), &token).unwrap();
+            openssl(
+                &tsa.dir,
+                &[
+                    "ts",
+                    "-verify",
+                    "-token_in",
+                    "-in",
+                    "tok.der",
+                    "-digest",
+                    &hex(&imprint(&c)),
+                    "-CAfile",
+                    "ca.pem",
+                ],
+            );
+        }
+    }
+}
+
+#[test]
+fn a_tsa_under_an_intermediate_ca_verifies_with_its_chain() {
+    for send in [true, false] {
+        let tsa = Tsa::new(&format!("int-{send}"), "ec", TS_EKU, false);
+        tsa.via_intermediate(send);
+        let c = cp(5);
+        let token = token_from_response(&tsa.stamp(&request(&c).unwrap(), true)).unwrap();
+        let r = verify_token(&token, &c, &tsa.roots());
+        // with the intermediate in the token the chain is built; without it
+        // the TSA cannot be linked to the pinned root
+        assert_eq!(r.is_ok(), send, "send_intermediate={send}: {r:?}");
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+#[test]
+fn bad_tokens_are_refused() {
+    let tsa = Tsa::new("bad", "ec", TS_EKU, false);
+    let c = cp(5);
+    let token = token_from_response(&tsa.stamp(&request(&c).unwrap(), true)).unwrap();
+    assert!(verify_token(&token, &c, &tsa.roots()).is_ok());
+
+    // another checkpoint (any field changed) is not covered
+    let mut other = cp(5);
+    other.timestamp += 1;
+    let e = verify_token(&token, &other, &tsa.roots()).unwrap_err();
+    assert!(e.contains("different checkpoint"), "{e}");
+    assert!(verify_token(&token, &cp(6), &tsa.roots()).is_err());
+
+    // a TSA nobody pinned
+    let stranger = Tsa::new("stranger", "ec", TS_EKU, false);
+    let e = verify_token(&token, &c, &stranger.roots()).unwrap_err();
+    assert!(e.contains("not trusted"), "{e}");
+    assert!(verify_token(&token, &c, &[]).is_err());
+
+    // every single-bit change is refused, except inside the copy of the
+    // root certificate the TSA includes (it is never used: the root is
+    // pinned), and then the token still proves exactly the same
+    let ca = pem_certs(&tsa.root_pem).unwrap().remove(0);
+    let ca_at = token
+        .windows(ca.len())
+        .position(|w| w == ca.as_slice())
+        .expect("the TSA includes its root");
+    let good = verify_token(&token, &c, &tsa.roots()).unwrap();
+
+    // a digest-algorithm SET out of DER order (SHA-512 before SHA-256): the
+    // parser accepts it and it is not signed, so only the canonical-DER
+    // check can refuse it
+    {
+        let at = token
+            .windows(4)
+            .position(|w| w == [0x02, 0x01, 0x03, 0x31])
+            .expect("SignedData version 3, then the digest set");
+        let set_len = usize::from(token[at + 4]);
+        assert!(set_len < 0x80);
+        let sha256 = token[at + 5..at + 5 + set_len].to_vec();
+        assert_eq!(
+            &sha256[2..13],
+            &[6, 9, 0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, 1]
+        );
+        let mut sha512 = sha256.clone();
+        sha512[12] = 3;
+        let mut bad = token[..at + 4].to_vec();
+        bad.push(u8::try_from(2 * set_len).unwrap());
+        bad.extend(&sha512);
+        bad.extend(&sha256);
+        bad.extend(&token[at + 5 + set_len..]);
+        // grow the three enclosing lengths (ContentInfo, [0], SignedData)
+        let grow = |b: &mut Vec<u8>, hdr: usize| {
+            assert_eq!(b[hdr + 1], 0x82, "two-byte length at {hdr}");
+            let l = u16::from_be_bytes([b[hdr + 2], b[hdr + 3]]) + set_len as u16;
+            b[hdr + 2..hdr + 4].copy_from_slice(&l.to_be_bytes());
+        };
+        let explicit0 = 4 + 2 + 9; // after ContentInfo header and the OID
+        grow(&mut bad, 0);
+        grow(&mut bad, explicit0);
+        grow(&mut bad, explicit0 + 4);
+        let e = verify_token(&bad, &c, &tsa.roots()).unwrap_err();
+        assert!(e.contains("canonical"), "{e}");
+        // the same set in DER order is fine: the check is about order only
+        let mut sorted = bad.clone();
+        sorted[at + 5..at + 5 + 2 * set_len].copy_from_slice(&[sha256.clone(), sha512].concat());
+        verify_token(&sorted, &c, &tsa.roots()).expect("a sorted digest set verifies");
+    }
+
+    // a TSA may add CRLs (the [1] set after the certificates); they are
+    // parsed but not used, and the token still verifies
+    {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        p.key_usages = vec![rcgen::KeyUsagePurpose::CrlSign];
+        let issuer = rcgen::Issuer::new(p, key);
+        let crl = rcgen::CertificateRevocationListParams {
+            this_update: rcgen::date_time_ymd(2020, 1, 1),
+            next_update: rcgen::date_time_ymd(2100, 1, 1),
+            crl_number: rcgen::SerialNumber::from(1u64),
+            issuing_distribution_point: None,
+            revoked_certs: Vec::new(),
+            key_identifier_method: rcgen::KeyIdMethod::Sha256,
+        }
+        .signed_by(&issuer)
+        .unwrap()
+        .der()
+        .to_vec();
+        // skip a TLV with a short or 0x81/0x82 length; returns its end
+        let tlv_end = |b: &[u8], at: usize| -> usize {
+            match b[at + 1] {
+                l if l < 0x80 => at + 2 + usize::from(l),
+                0x81 => at + 3 + usize::from(b[at + 2]),
+                0x82 => at + 4 + usize::from(u16::from_be_bytes([b[at + 2], b[at + 3]])),
+                l => panic!("length form {l:#x}"),
+            }
+        };
+        let ver = token
+            .windows(4)
+            .position(|w| w == [0x02, 0x01, 0x03, 0x31])
+            .unwrap();
+        let encap = tlv_end(&token, ver + 3);
+        let certs = tlv_end(&token, encap);
+        assert_eq!(token[certs], 0xa0, "certificates follow the content");
+        let after_certs = tlv_end(&token, certs);
+        // DER: the shortest length form
+        let mut set = vec![0xa1];
+        match crl.len() {
+            l if l < 0x80 => set.push(l as u8),
+            l if l < 0x100 => set.extend([0x81, l as u8]),
+            l => {
+                set.push(0x82);
+                set.extend(u16::try_from(l).unwrap().to_be_bytes());
+            }
+        }
+        set.extend(&crl);
+        let mut with_crl = token[..after_certs].to_vec();
+        with_crl.extend(&set);
+        with_crl.extend(&token[after_certs..]);
+        let grow = |b: &mut Vec<u8>, hdr: usize| {
+            assert_eq!(b[hdr + 1], 0x82, "two-byte length at {hdr}");
+            let l = u16::from_be_bytes([b[hdr + 2], b[hdr + 3]]) + set.len() as u16;
+            b[hdr + 2..hdr + 4].copy_from_slice(&l.to_be_bytes());
+        };
+        let explicit0 = 4 + 2 + 9;
+        grow(&mut with_crl, 0);
+        grow(&mut with_crl, explicit0);
+        grow(&mut with_crl, explicit0 + 4);
+        assert_eq!(
+            verify_token(&with_crl, &c, &tsa.roots()).expect("a token with CRLs verifies"),
+            good
+        );
+    }
+
+    let mut outside = Vec::new();
+    for i in 0..token.len() {
+        let mut t = token.clone();
+        t[i] ^= 0x01;
+        if let Ok(s) = verify_token(&t, &c, &tsa.roots()) {
+            assert_eq!(s, good);
+            if !(ca_at..ca_at + ca.len()).contains(&i) {
+                outside.push(i);
+            }
+        }
+    }
+    assert!(
+        outside.is_empty(),
+        "tampered tokens accepted at {outside:?}"
+    );
+    // truncated
+    for n in [0, 1, token.len() / 2, token.len() - 1] {
+        assert!(verify_token(&token[..n], &c, &tsa.roots()).is_err());
+    }
+}
+
+/// The TSTInfo inside a token (to re-sign it with another certificate).
+fn tst_info(token: &[u8]) -> Vec<u8> {
+    use der::Decode;
+    let ci = cms::content_info::ContentInfo::from_der(token).unwrap();
+    let sd: cms::signed_data::SignedData = ci.content.decode_as().unwrap();
+    sd.encap_content_info.econtent.unwrap().value().to_vec()
+}
+
+/// A token over `tst` signed by this TSA's certificate with `openssl cms`
+/// (which, unlike `openssl ts`, signs with any certificate).
+fn cms_token(tsa: &Tsa, tst: &[u8]) -> Vec<u8> {
+    fs::write(tsa.dir.join("tst.der"), tst).unwrap();
+    openssl(
+        &tsa.dir,
+        &[
+            "cms",
+            "-sign",
+            "-binary",
+            "-nodetach",
+            "-nosmimecap",
+            "-md",
+            "sha256",
+            "-econtent_type",
+            "1.2.840.113549.1.9.16.1.4",
+            "-in",
+            "tst.der",
+            "-signer",
+            "tsa.pem",
+            "-inkey",
+            "tsa-key.pem",
+            "-outform",
+            "DER",
+            "-out",
+            "cms.der",
+        ],
+    );
+    fs::read(tsa.dir.join("cms.der")).unwrap()
+}
+
+#[test]
+fn the_tsa_certificate_must_be_for_time_stamping_and_valid_then() {
+    let c = cp(9);
+    // every certificate exists before anything is stamped (a certificate
+    // made after the stamp would rightly not be valid at its time)
+    let real = Tsa::new("real", "ec", TS_EKU, false);
+    let good = Tsa::new("cms-good", "ec", TS_EKU, false);
+    let wrong: Vec<(&str, Tsa)> = [
+        ("cms-none", ""),
+        ("cms-tls", "extendedKeyUsage=serverAuth,clientAuth"),
+    ]
+    .into_iter()
+    .map(|(n, eku)| (n, Tsa::new(n, "ec", eku, false)))
+    .collect();
+    let old = Tsa::new("cms-expired", "ec", TS_EKU, true);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let tst = tst_info(&token_from_response(&real.stamp(&request(&c).unwrap(), true)).unwrap());
+    // control: the same path with a proper TSA certificate verifies
+    verify_token(&cms_token(&good, &tst), &c, &good.roots()).unwrap();
+    // no extended key usage at all, or one for TLS only: refused
+    for (name, t) in &wrong {
+        let e = verify_token(&cms_token(t, &tst), &c, &t.roots()).unwrap_err();
+        assert!(e.contains("not trusted for time stamping"), "{name}: {e}");
+    }
+    // a TSA certificate that had expired when it stamped: refused
+    let e = verify_token(&cms_token(&old, &tst), &c, &old.roots()).unwrap_err();
+    assert!(e.contains("not trusted for time stamping"), "{e}");
+    // the TSTInfo signed under a different content type: refused
+    fs::write(good.dir.join("tst.der"), &tst).unwrap();
+    openssl(
+        &good.dir,
+        &[
+            "cms",
+            "-sign",
+            "-binary",
+            "-nodetach",
+            "-nosmimecap",
+            "-md",
+            "sha256",
+            "-in",
+            "tst.der",
+            "-signer",
+            "tsa.pem",
+            "-inkey",
+            "tsa-key.pem",
+            "-outform",
+            "DER",
+            "-out",
+            "data.der",
+        ],
+    );
+    let data = fs::read(good.dir.join("data.der")).unwrap();
+    assert!(verify_token(&data, &c, &good.roots()).is_err());
+}
+
+const LEDGER: &str = env!("CARGO_BIN_EXE_mnz-ledger");
+const ANCHOR: &str = env!("CARGO_BIN_EXE_mnz-anchor");
+const VERIFY: &str = env!("CARGO_BIN_EXE_mnz-verify");
+
+fn run(bin: &str, args: &[&str], stdin: Option<&[u8]>) -> std::process::Output {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut c = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut i = c.stdin.take().unwrap();
+        if let Some(s) = stdin {
+            let _ = i.write_all(s);
+        }
+    }
+    c.wait_with_output().unwrap()
+}
+
+fn ok(bin: &str, args: &[&str]) -> String {
+    let o = run(bin, args, None);
+    assert!(
+        o.status.success(),
+        "{bin} {args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    String::from_utf8(o.stdout).unwrap()
+}
+
+#[test]
+fn bundles_carry_anchors_that_mnz_verify_checks() {
+    let tsa = Tsa::new("e2e", "ec", TS_EKU, false);
+    let stranger = Tsa::new("e2e-stranger", "ec", TS_EKU, false);
+    let d = tsa.dir.join("log");
+    let store = d.to_str().unwrap();
+    ok(LEDGER, &["init", "--store", store]);
+    ok(LEDGER, &["checkpoint", "--store", store]);
+    ok(LEDGER, &["checkpoint", "--store", store]);
+    let root = tsa.dir.join("ca.pem");
+    let root = root.to_str().unwrap();
+    let other_root = stranger.dir.join("ca.pem");
+    let other_root = other_root.to_str().unwrap();
+
+    // anchor checkpoint 1: query -> TSA -> reply -> stored
+    let req = tsa.dir.join("q1.tsq");
+    ok(
+        ANCHOR,
+        &[
+            "request",
+            "--store",
+            store,
+            "--counter",
+            "1",
+            "--out",
+            req.to_str().unwrap(),
+        ],
+    );
+    let reply = tsa.stamp(&fs::read(&req).unwrap(), true);
+    let o = run(
+        ANCHOR,
+        &["add", "--store", store, "--tsa-root", root, "-"],
+        Some(&reply),
+    );
+    let msg = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        o.status.success() && msg.contains("checkpoint 1 anchored"),
+        "{msg}"
+    );
+    // again: already stored, not duplicated
+    let o = run(
+        ANCHOR,
+        &["add", "--store", store, "--tsa-root", root, "-"],
+        Some(&reply),
+    );
+    assert!(String::from_utf8_lossy(&o.stderr).contains("already stored"));
+    // a reply checked against a root that did not issue it: refused (exit 1)
+    let o = run(
+        ANCHOR,
+        &["add", "--store", store, "--tsa-root", other_root, "-"],
+        Some(&reply),
+    );
+    assert_eq!(
+        o.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    // garbage instead of a reply: refused
+    let o = run(
+        ANCHOR,
+        &["add", "--store", store, "--tsa-root", root, "-"],
+        Some(b"junk"),
+    );
+    assert_eq!(o.status.code(), Some(1));
+    // replies are read up to 1 MiB: exactly 1 MiB is parsed (and refused as
+    // garbage), one byte more is refused unread
+    for (len, size_refusal) in [(1024 * 1024, false), (1024 * 1024 + 1, true)] {
+        let o = run(
+            ANCHOR,
+            &["add", "--store", store, "--tsa-root", root, "-"],
+            Some(&vec![0x30; len]),
+        );
+        let msg = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(1), "{msg}");
+        assert_eq!(msg.contains("larger than"), size_refusal, "{len}: {msg}");
+    }
+    // the store still verifies, with the anchor in it
+    let o = run(LEDGER, &["verify-store", "--store", store], None);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+
+    // the bundle for checkpoint 1 carries the token; an auditor pins the TSA
+    let mut b: serde_json::Value =
+        serde_json::from_str(&ok(LEDGER, &["prove", "--store", store, "--counter", "1"])).unwrap();
+    assert_eq!(b["anchors"].as_array().map(Vec::len), Some(1));
+    let pin: serde_json::Value =
+        serde_json::from_str(&ok(ANCHOR, &["pin", "--tsa-root", root])).unwrap();
+    b["trusted_tsa"] = pin;
+    let verify = |b: &serde_json::Value| {
+        let o = run(VERIFY, &["verify", "-"], Some(b.to_string().as_bytes()));
+        (
+            o.status.code(),
+            String::from_utf8_lossy(&o.stderr).to_string(),
+        )
+    };
+    let (code, out) = verify(&b);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("[ok  ] timestamp anchor (TSA time"), "{out}");
+
+    // anchors removed from the bundle: NOT VERIFIED
+    let mut x = b.clone();
+    x.as_object_mut().unwrap().remove("anchors");
+    let (code, out) = verify(&x);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(
+        out.contains("no timestamp anchor from a pinned TSA verifies"),
+        "{out}"
+    );
+    // pinned to another TSA: NOT VERIFIED
+    let mut x = b.clone();
+    x["trusted_tsa"] =
+        serde_json::from_str(&ok(ANCHOR, &["pin", "--tsa-root", other_root])).unwrap();
+    assert_eq!(verify(&x).0, Some(1));
+    // checkpoint 1's token moved onto checkpoint 2's bundle: NOT VERIFIED
+    let mut x: serde_json::Value =
+        serde_json::from_str(&ok(LEDGER, &["prove", "--store", store, "--counter", "2"])).unwrap();
+    x["anchors"] = b["anchors"].clone();
+    x["trusted_tsa"] = b["trusted_tsa"].clone();
+    let (code, out) = verify(&x);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("different checkpoint"), "{out}");
+    // a bundle with anchors but no pinned TSA: verified, anchors not counted
+    let mut x = b.clone();
+    x.as_object_mut().unwrap().remove("trusted_tsa");
+    let (code, out) = verify(&x);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("no TSA root pinned; not checked"), "{out}");
+}
+
+#[test]
+fn a_log_clock_ahead_of_the_tsa_is_caught() {
+    use mnz1996_ledger::bundle::{
+        to_hex, verify_bundle, Bundle, WireAnchor, WireCheckpoint, WireEd25519, WireMlDsa,
+        WireSignatures, WireTrustedTsa, ANCHOR_MAX_SKEW_SECS,
+    };
+    use mnz1996_ledger::{HybridCheckpointSigner, Ledger};
+    let tsa = Tsa::new("clock", "ec", TS_EKU, false);
+    let signer = HybridCheckpointSigner::from_seeds(&[3; 32], &[4; 32]);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let bundle_at = |claimed: u64| {
+        let h = signer
+            .try_sign(Ledger::new().checkpoint_hybrid(1, claimed))
+            .unwrap();
+        let reply = tsa.stamp(&request(&h.checkpoint).unwrap(), true);
+        Bundle {
+            checkpoint: WireCheckpoint::from_checkpoint(&h.checkpoint),
+            signatures: WireSignatures {
+                ed25519: Some(WireEd25519 {
+                    public_key: to_hex(&h.ed25519_pub),
+                    signature: to_hex(&h.ed25519_sig),
+                }),
+                mldsa: Some(WireMlDsa {
+                    public_key: to_hex(&h.mldsa_pub),
+                    signature: to_hex(&h.mldsa_sig),
+                }),
+            },
+            inclusion: None,
+            consistency: None,
+            trusted_keys: None,
+            witness_cosignatures: Vec::new(),
+            trusted_witnesses: None,
+            key_rotations: Vec::new(),
+            anchors: vec![WireAnchor {
+                token: to_hex(&token_from_response(&reply).unwrap()),
+            }],
+            trusted_tsa: Some(WireTrustedTsa {
+                roots: tsa.roots().iter().map(|r| to_hex(r)).collect(),
+            }),
+        }
+    };
+    // an honest clock (and one a little ahead, within the skew) passes
+    for claimed in [now - 60, now + ANCHOR_MAX_SKEW_SECS / 2] {
+        let r = verify_bundle(&bundle_at(claimed));
+        assert!(r.overall_ok && r.anchor_ok == Some(true), "{r:?}");
+    }
+    // a checkpoint claiming a time an hour after the TSA stamped it: the
+    // log's clock is wrong (or the checkpoint was backdated into the future)
+    let r = verify_bundle(&bundle_at(now + 3600));
+    assert!(!r.overall_ok && r.anchor_ok == Some(false), "{r:?}");
+    assert!(
+        r.notes
+            .iter()
+            .any(|n| n.contains("the log's clock is wrong")),
+        "{r:?}"
+    );
+}

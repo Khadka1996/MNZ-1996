@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Network demo: agent -> mnz-send --(mTLS)--> mnz-ingest -> store, then a
 # host tries to send another host's events, a stranger tries to connect, and
-# a stolen host key is revoked (certificate via CRL, enrolment in the ledger).
+# a stolen host key is revoked (certificate via CRL, enrolment in the ledger),
+# all while the server keeps running.
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release --quiet --locked
@@ -67,20 +68,19 @@ if send "$D/pki" web-1 < "$D/stolen.jsonl" 2>/dev/null; then echo "NOT REFUSED";
 echo "refused: the revoked certificate can no longer connect"
 
 say "9. revoke web-1's enrolment in the ledger too (the agent key is stolen as well)"
-kill "$PID"; wait "$PID" 2>/dev/null || true; PID=""   # revoke-host needs the store lock
+# no restart: the command goes to the running server over its admin socket
 "$B/mnz-ledger" revoke-host --store "$D/store" --tenant acme --host web-1 --reason "host compromised"
-out=$("$B/mnz-ledger" append --store "$D/store" --require-auth < "$D/stolen.jsonl" 2>&1)
-echo "$out"
-echo "$out" | grep -q "accepted 0" || { echo "STOLEN KEY ACCEPTED"; exit 1; }
-
-say "10. re-enrol web-1 after rebuilding it: new agent key, new certificate"
-NEWKEY=$("$B/mnz-agent" init --state "$D/agent2.json" --tenant acme --host web-1 2>/dev/null)
-"$B/mnz-ledger" register-host --store "$D/store" --tenant acme --host web-1 --key "$NEWKEY"
+# even with a fresh, valid web-1 certificate the stolen agent key is refused
 mv "$D/pki/web-1.pem" "$D/pki/web-1-revoked.pem"
 ./dev-certs.sh "$D/pki" client acme web-1
-start_ingest
-ADDR=$(sed -n 's/.*listening on \([^ ]*\).*/\1/p' "$D/ingest.log" | head -1)
+if send "$D/pki" web-1 < "$D/stolen.jsonl" 2>/dev/null; then echo "STOLEN KEY ACCEPTED"; exit 1; fi
+echo "refused: the host's enrolment is revoked in the ledger"
+
+say "10. re-enrol web-1 after rebuilding it (new agent key), still without a restart"
+NEWKEY=$("$B/mnz-agent" init --state "$D/agent2.json" --tenant acme --host web-1 2>/dev/null)
+"$B/mnz-ledger" register-host --store "$D/store" --tenant acme --host web-1 --key "$NEWKEY"
 printf 'sshd: Accepted publickey for alice (rebuilt host)\n' > "$D/auth2.log"
 "$B/mnz-agent" run --state "$D/agent2.json" --file "$D/auth2.log" | send "$D/pki" web-1
+"$B/mnz-ledger" checkpoint --store "$D/store" > /dev/null
 "$B/mnz-ledger" verify-store --store "$D/store" 2>&1 | tail -1
-say "network demo complete: only the right certificate could send for web-1, and revocation cut off the stolen one"
+say "network demo complete: only the right certificate could send for web-1, and revocation cut off the stolen one, with no restart"

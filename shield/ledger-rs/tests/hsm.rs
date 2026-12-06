@@ -344,5 +344,72 @@ fn log_and_witness_keys_live_in_a_pkcs11_token() {
     e.ok(LEDGER, &["checkpoint", "--store", &store], None);
     e.ok(LEDGER, &["verify-store", "--store", &store], None);
 
+    // 9. rotate the log key to a new key in the token. Reusing a label, or
+    //    a wrong PIN, changes nothing.
+    let events_before = fs::read_to_string(e.dir.join("log/events.jsonl")).unwrap();
+    let o = e.run(
+        LEDGER,
+        &args(&["rotate-key", "--store", &store], &hsm("log-1"))
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        None,
+        Some(&e.pin_file),
+    );
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("already has a key"));
+    let o = e.run(
+        LEDGER,
+        &args(&["rotate-key", "--store", &store], &hsm("log-2"))
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        None,
+        Some(&bad_pin),
+    );
+    assert!(!o.status.success());
+    assert!(!e.dir.join("log/keys.next.json").exists());
+    assert_eq!(
+        fs::read_to_string(e.dir.join("log/events.jsonl")).unwrap(),
+        events_before,
+        "a failed rotation must not log anything"
+    );
+    let keys2: serde_json::Value = serde_json::from_str(&call(
+        LEDGER,
+        &args(&["rotate-key", "--store", &store], &hsm("log-2")),
+        None,
+    ))
+    .unwrap();
+    assert_eq!(keys2["first_key_id"], keys["key_id"]);
+    assert_eq!(private_key_flags(&e, "log-2"), (true, false, false));
+    let kf2 = fs::read_to_string(e.dir.join("log/keys.json")).unwrap();
+    assert!(kf2.contains("\"log-2\"") && !kf2.contains("ed25519_seed"));
+    e.ok(
+        LEDGER,
+        &["append", "--store", &store],
+        Some(&(ev(6) + "\n")),
+    );
+    e.ok(LEDGER, &["checkpoint", "--store", &store], None);
+    e.ok(LEDGER, &["verify-store", "--store", &store], None);
+    // the witness (key in the token too) follows the rotation
+    let size = e.ok(WITNESS, &["size", "--dir", &e.p("w")], None);
+    let bundle = e.ok(
+        LEDGER,
+        &["prove", "--store", &store, "--from-size", size.trim()],
+        None,
+    );
+    let cosig = e.ok(
+        WITNESS,
+        &["observe", "--dir", &e.p("w"), "-"],
+        Some(&bundle),
+    );
+    e.ok(LEDGER, &["add-cosig", "--store", &store, "-"], Some(&cosig));
+    // an auditor holding the ORIGINAL pins verifies the newest checkpoint
+    let proof = e.ok(LEDGER, &["prove", "--store", &store, "--index", "6"], None);
+    let mut b: serde_json::Value = serde_json::from_str(&proof).unwrap();
+    b["trusted_keys"] = keys["trusted_keys"].clone();
+    b["trusted_witnesses"] = serde_json::json!({ "keys": [wpk.trim()], "threshold": 1 });
+    e.ok(VERIFY, &["verify", "-"], Some(&b.to_string()));
+
     let _ = fs::remove_dir_all(&e.dir);
 }

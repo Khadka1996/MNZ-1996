@@ -47,10 +47,13 @@ push. Everything else is a design document only.
 | Wycheproof: Ed25519 + ML-DSA-65 (420 adversarial cases) | ✅ **Passing** | [`shield/testvectors/wycheproof`](shield/testvectors/wycheproof) |
 | Persistent append-only store + `mnz-ledger` CLI (signed checkpoints, proofs, self-audit) | ✅ **MVP** | `shield/ledger-rs` |
 | Agent MVP `mnz-agent`: tail a log, sign each event with forward-secure epoch keys, send now, heartbeats | ✅ **MVP** | `shield/ledger-rs` |
-| Witnesses `mnz-witness`: countersign only append-only growth, gossip signed heads to catch split views, output verifiable fork/equivocation evidence; k-of-n witness policy in `mnz-verify` | ✅ **MVP** (gossip over files; no network transport or external anchor yet) | `shield/ledger-rs` |
+| Witnesses `mnz-witness`: countersign only append-only growth, gossip signed heads to catch split views, output verifiable fork/equivocation evidence; k-of-n witness policy in `mnz-verify`; gossip over mutual TLS (`mnz-gossip`) | ✅ **MVP** (peers configured by hand; no external anchor yet) | `shield/ledger-rs` |
 | Network ingest `mnz-ingest` + `mnz-send`: TLS 1.3 mutual TLS, a certificate speaks only for its own host, rate/connection limits, CRL revocation applied live | ✅ **MVP** | `shield/ledger-rs` |
 | Log and witness keys in a PKCS#11 HSM (non-extractable; tested with SoftHSM2); host enrolment revocation | ✅ **MVP** (Ed25519 half in the HSM; ML-DSA half and agent keys still files) | `shield/ledger-rs` |
-| External anchoring, key rotation, policy engine, AI analyst, deception grid, dashboard | 📝 Design only | [`shield/docs`](shield/docs) |
+| Administration of a running ingest server (register/revoke host, rotate key, checkpoint) over a private local admin socket, no restart | ✅ **MVP** (Unix only) | `shield/ledger-rs` |
+| Log-key rotation: old and new key sign the handover, it is logged, witnesses and `mnz-verify` follow it from the first key; a retired key signing again is proven misuse | ✅ **MVP** (manual, no schedule) | `shield/ledger-rs` |
+| External timestamp anchors (RFC 3161 TSA): tokens over checkpoints in the log and in bundles, checked offline by `mnz-verify` against pinned TSA roots | ✅ **MVP** (manual; no blockchain anchor) | `shield/ledger-rs` |
+| Blockchain anchoring, policy engine, AI analyst, deception grid, dashboard | 📝 Design only | [`shield/docs`](shield/docs) |
 | Honeytokens / deception grid | 📝 Design only | [`shield/docs/DECEPTION.md`](shield/docs/DECEPTION.md) |
 | MNZ-1996-HASH (original hash) | 🔬 Research design only — no code, multi-year | [`crypto/docs`](crypto/docs) |
 | MNZ-1996-Sig / Words / Honey / PoW | 📝 Design only | [`crypto/docs/COMPONENTS.md`](crypto/docs/COMPONENTS.md) |

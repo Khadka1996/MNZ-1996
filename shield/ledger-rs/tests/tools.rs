@@ -614,3 +614,69 @@ fn operational_safety_checks() {
     );
     let _ = fs::remove_dir_all(&w.base);
 }
+
+#[test]
+fn log_key_rotation_is_followed_by_witnesses_and_auditors() {
+    let w = World::new("rotation");
+    let keys1: serde_json::Value =
+        serde_json::from_str(&ok(LEDGER, &["pubkey", "--store", p(&w.store)], None)).unwrap();
+    w.log_lines(&["sshd: accepted publickey for alice"]);
+    w.ship();
+    assert!(w.witness_round().status.success());
+
+    // rotate: the old key's last checkpoint covers the handover
+    let o = run(LEDGER, &["rotate-key", "--store", p(&w.store)], None);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let keys2: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_ne!(keys2["key_id"], keys1["key_id"]);
+    assert_eq!(keys2["first_key_id"], keys1["key_id"]);
+    assert_eq!(keys2["rotations"], 1);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("must never sign again"));
+    assert!(!w.store.join("keys.next.json").exists());
+
+    // the witness (pinned to the first key) follows, across the handover
+    w.log_lines(&["sudo: alice : COMMAND=/bin/ls"]);
+    w.ship();
+    let o = w.witness_round();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        fs::read_to_string(w.witness.join("rotations.jsonl"))
+            .unwrap()
+            .lines()
+            .count()
+            == 1
+    );
+    assert!(w.verify_store().status.success());
+
+    // an auditor who pinned the first key verifies the newest checkpoint
+    let mut b: serde_json::Value = serde_json::from_str(&ok(
+        LEDGER,
+        &["prove", "--store", p(&w.store), "--index", "0"],
+        None,
+    ))
+    .unwrap();
+    b["trusted_keys"] = keys1["trusted_keys"].clone();
+    b["trusted_witnesses"] = serde_json::json!({ "keys": [w.witness_key], "threshold": 1 });
+    let o = run(VERIFY, &["verify", "-"], Some(&b.to_string()));
+    let report = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(code(&o), 0, "{report}");
+    assert!(
+        report.contains("1 followed from the pinned key"),
+        "{report}"
+    );
+    // dropping the rotation from the bundle breaks the pin
+    b.as_object_mut().unwrap().remove("key_rotations");
+    assert_eq!(
+        code(&run(VERIFY, &["verify", "-"], Some(&b.to_string()))),
+        1
+    );
+
+    // usage errors
+    let o = run(
+        LEDGER,
+        &["rotate-key", "--store", p(&w.store), "--pkcs11-key", "x"],
+        None,
+    );
+    assert_eq!(code(&o), 2);
+    let _ = fs::remove_dir_all(&w.base);
+}

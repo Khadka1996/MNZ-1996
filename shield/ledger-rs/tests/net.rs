@@ -109,6 +109,11 @@ fn leaf(
     if expired {
         p.not_before = rcgen::date_time_ymd(2020, 1, 1);
         p.not_after = rcgen::date_time_ymd(2020, 1, 2);
+    } else {
+        // short-lived, as the server requires (7 days at most by default)
+        let now = time::OffsetDateTime::now_utc();
+        p.not_before = now - time::Duration::hours(1);
+        p.not_after = now + time::Duration::days(1);
     }
     let cert = p.signed_by(&key, &ca.issuer).unwrap();
     let (c, k) = (
@@ -373,6 +378,18 @@ fn agent_to_ingest_over_the_network_with_the_real_binaries() {
     fs::write(&ca_path, &ca.pem).unwrap();
     let server = leaf(&ca, &d, "server", "localhost", false, false);
     let cl = leaf(&ca, &d, "web1", "web-1.acme.mnz", true, false);
+    {
+        // a 30-day client certificate: over the default limit (7 days), so
+        // it only works because the server is started with --max-cert-days 60
+        let key = KeyPair::generate().unwrap();
+        let mut cp = CertificateParams::new(vec!["web-1.acme.mnz".to_string()]).unwrap();
+        cp.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let now = time::OffsetDateTime::now_utc();
+        cp.not_before = now - time::Duration::hours(1);
+        cp.not_after = now + time::Duration::days(30);
+        fs::write(&cl.0, cp.signed_by(&key, &ca.issuer).unwrap().pem()).unwrap();
+        write_secret(&cl.1, &key.serialize_pem());
+    }
     let store = d.join("store");
     let ledger = env!("CARGO_BIN_EXE_mnz-ledger");
     let agent_bin = env!("CARGO_BIN_EXE_mnz-agent");
@@ -415,26 +432,30 @@ fn agent_to_ingest_over_the_network_with_the_real_binaries() {
         ],
     );
 
-    let mut ingest = Command::new(env!("CARGO_BIN_EXE_mnz-ingest"))
-        .args([
-            "serve",
-            "--store",
-            &p(&store),
-            "--listen",
-            "127.0.0.1:0",
-            "--ca",
-            &p(&ca_path),
-            "--cert",
-            &p(&server.0),
-            "--key",
-            &p(&server.1),
-            "--checkpoint-every",
-            "2",
-        ])
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut err = BufReader::new(ingest.stderr.take().unwrap());
+    let mut ingest = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_mnz-ingest"))
+            .args([
+                "serve",
+                "--store",
+                &p(&store),
+                "--listen",
+                "127.0.0.1:0",
+                "--ca",
+                &p(&ca_path),
+                "--cert",
+                &p(&server.0),
+                "--key",
+                &p(&server.1),
+                "--checkpoint-every",
+                "2",
+                "--max-cert-days",
+                "60",
+            ])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut err = BufReader::new(ingest.0.stderr.take().unwrap());
     let mut first = String::new();
     err.read_line(&mut first).unwrap();
     let addr = first
@@ -490,15 +511,148 @@ fn agent_to_ingest_over_the_network_with_the_real_binaries() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     // but a second writer cannot open it
     let o = Command::new(ledger)
-        .args(["checkpoint", "--store", &p(&store)])
+        .args(["append", "--store", &p(&store)])
+        .stdin(Stdio::null())
         .output()
         .unwrap();
     assert_eq!(o.status.code(), Some(2));
-    ingest.kill().unwrap();
-    ingest.wait().unwrap();
-    // after the server stops, the lock is gone
-    run(ledger, &["checkpoint", "--store", &p(&store)]);
+
+    // administration goes through the server's admin socket instead
+    let admin = |args: &[&str]| {
+        let o = Command::new(ledger).args(args).output().unwrap();
+        let msg = String::from_utf8_lossy(&o.stderr).to_string();
+        assert!(o.status.success(), "{args:?}: {msg}");
+        assert!(msg.contains("applied by the running mnz-ingest"), "{msg}");
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let agent2 = d.join("agent2.json");
+    let key2 = run(
+        agent_bin,
+        &[
+            "init",
+            "--state",
+            &p(&agent2),
+            "--tenant",
+            "acme",
+            "--host",
+            "web-2",
+        ],
+    );
+    let s = p(&store);
+    admin(&[
+        "register-host",
+        "--store",
+        &s,
+        "--tenant",
+        "acme",
+        "--host",
+        "web-2",
+        "--key",
+        key2.trim(),
+    ]);
+    admin(&[
+        "revoke-host",
+        "--store",
+        &s,
+        "--tenant",
+        "acme",
+        "--host",
+        "web-2",
+        "--reason",
+        "decommissioned",
+    ]);
+    admin(&["checkpoint", "--store", &s]);
+    let keys: serde_json::Value =
+        serde_json::from_str(&admin(&["rotate-key", "--store", &s])).unwrap();
+    assert_eq!(keys["rotations"], 1, "{keys}");
+    assert_ne!(keys["key_id"], keys["first_key_id"]);
+    admin(&["checkpoint", "--store", &s]);
+    // a request the store refuses is refused through the socket too (exit 1)
+    let o = Command::new(ledger)
+        .args([
+            "register-host",
+            "--store",
+            &s,
+            "--tenant",
+            "acme",
+            "--host",
+            "web-3",
+            "--key",
+            "not-a-key",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        o.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    // the server keeps taking events after all of that
+    fs::write(&log, "one\ntwo\nthree\nfour\n").unwrap();
+    let more = run(
+        agent_bin,
+        &["run", "--state", &p(&agent), "--file", &p(&log)],
+    );
+    let mut send = Command::new(env!("CARGO_BIN_EXE_mnz-send"))
+        .args([
+            "--connect",
+            &addr,
+            "--server-name",
+            "localhost",
+            "--ca",
+            &p(&ca_path),
+            "--cert",
+            &p(&cl.0),
+            "--key",
+            &p(&cl.1),
+            "--give-up-after",
+            "10",
+        ])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    send.stdin
+        .take()
+        .unwrap()
+        .write_all(more.as_bytes())
+        .unwrap();
+    let out = send.wait_with_output().unwrap();
+    let msg = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && msg.contains("accepted 1"), "{msg}");
+
+    ingest.0.kill().unwrap();
+    ingest.0.wait().unwrap();
+    // after the server stops, the lock is gone and the stale socket is
+    // ignored: the same command works on the store directly
+    let o = Command::new(ledger)
+        .args(["checkpoint", "--store", &s])
+        .output()
+        .unwrap();
+    let msg = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        o.status.success() && !msg.contains("applied by the running"),
+        "{msg}"
+    );
+    let o = Command::new(ledger)
+        .args(["verify-store", "--store", &s])
+        .output()
+        .unwrap();
+    let msg = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success() && msg.contains("STORE OK"), "{msg}");
     let _ = fs::remove_dir_all(&d);
+}
+
+/// Kills the child when dropped, so a failed assertion does not leave a
+/// server running (and holding the test harness's pipes) forever.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 #[test]
@@ -613,6 +767,74 @@ fn a_certificate_that_expires_mid_connection_is_cut_off() {
                 .unwrap_or("")
                 .contains("no longer valid")),
         "{r:?}"
+    );
+    let _ = fs::remove_dir_all(&e.d);
+}
+
+/// A client certificate for web-1 valid from an hour ago for `valid_for`.
+fn client_cert_valid_for(e: &Env, name: &str, valid_for: time::Duration) -> (PathBuf, PathBuf) {
+    let key = KeyPair::generate().unwrap();
+    let mut p = CertificateParams::new(vec!["web-1.acme.mnz".to_string()]).unwrap();
+    p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let now = time::OffsetDateTime::now_utc();
+    p.not_before = now - time::Duration::hours(1);
+    p.not_after = now + valid_for;
+    let cert = p.signed_by(&key, &e.ca_issuer.issuer).unwrap();
+    let (c, k) = (
+        e.d.join(format!("{name}.pem")),
+        e.d.join(format!("{name}-key.pem")),
+    );
+    fs::write(&c, cert.pem()).unwrap();
+    write_secret(&k, &key.serialize_pem());
+    (c, k)
+}
+
+#[test]
+fn long_lived_client_certificates_are_refused() {
+    let e = start("lifetime", IngestConfig::default());
+    let lines = agent_lines(&e, 1);
+    // a stolen 30-day certificate would work for a month: refused
+    let long = client_cert_valid_for(&e, "long", time::Duration::days(30));
+    let r = client(&e, &long).send(&lines[0]);
+    assert!(
+        r.as_ref().map_or(true, |r| r.result == "rejected"
+            && r.reason.as_deref().unwrap_or("").contains("expire sooner")),
+        "{r:?}"
+    );
+    // nothing from it reached the log
+    assert_eq!(Store::open(&e.store, false).unwrap().ledger.size(), 1);
+    // 6 days is within the default 7
+    let short = client_cert_valid_for(&e, "short", time::Duration::days(6));
+    assert_eq!(
+        client(&e, &short).send(&lines[0]).unwrap().result,
+        "accepted"
+    );
+    let _ = fs::remove_dir_all(&e.d);
+
+    // the operator can tighten or lift the limit
+    let e = start(
+        "lifetime-1d",
+        IngestConfig {
+            max_cert_validity: Some(Duration::from_secs(86_400)),
+            ..Default::default()
+        },
+    );
+    let two = client_cert_valid_for(&e, "two", time::Duration::days(2));
+    let r = client(&e, &two).send(&agent_lines(&e, 1)[0]);
+    assert!(r.as_ref().map_or(true, |r| r.result == "rejected"), "{r:?}");
+    let _ = fs::remove_dir_all(&e.d);
+    let e = start(
+        "lifetime-off",
+        IngestConfig {
+            max_cert_validity: None,
+            ..Default::default()
+        },
+    );
+    let long = client_cert_valid_for(&e, "long", time::Duration::days(3650));
+    let lines = agent_lines(&e, 1);
+    assert_eq!(
+        client(&e, &long).send(&lines[0]).unwrap().result,
+        "accepted"
     );
     let _ = fs::remove_dir_all(&e.d);
 }

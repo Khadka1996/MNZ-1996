@@ -5,7 +5,9 @@
 //!   mnz-witness size     --dir DIR          (prints the tree size it holds)
 //!   mnz-witness observe  --dir DIR [FILE|-]  (bundle in, cosignature out)
 //!   mnz-witness check-evidence [FILE|-]
-//!   mnz-witness head     --dir DIR          (signed latest view, for gossip)
+//!   mnz-witness head     --dir DIR          (signed latest view, for gossip;
+//!                                            also written to DIR/head.json, as
+//!                                            after every accepted checkpoint)
 //!   mnz-witness gossip   --dir DIR --peer HEAD.json [--proof BUNDLE.json]
 //!
 //! With `--pkcs11-*` the witness key is generated inside a PKCS#11 token; the
@@ -114,7 +116,7 @@ fn main() {
         }
         "head" => {
             let w = Witness::open(&dir()).unwrap_or_else(|e| die(2, e));
-            let h = w.head().unwrap_or_else(|e| die(1, e));
+            let h = w.publish_head().unwrap_or_else(|e| die(1, e));
             println!("{}", serde_json::to_string(&h).unwrap_or_default());
         }
         "gossip" => {
@@ -196,7 +198,9 @@ fn main() {
             let ev: Evidence = serde_json::from_str(&text)
                 .unwrap_or_else(|e| die(1, format!("invalid evidence: {e}")));
             match check_evidence(&ev) {
-                Ok(kind) => println!("PROVEN: the log signed contradictory checkpoints ({kind})"),
+                Ok(kind) => {
+                    println!("PROVEN: the log key signed contradictory statements ({kind})")
+                }
                 Err(e) => die(1, format!("NOT PROVEN: {e}")),
             }
         }

@@ -15,10 +15,19 @@
 //!   certificate against the new CRL (and every `cert_recheck`), so a
 //!   revoked or expired certificate is cut off mid-connection. A CRL past its
 //!   `nextUpdate` refuses everyone (fail closed): keep it fresh.
+//! * **Short-lived certificates only:** a client chain that would still be
+//!   valid `max_cert_validity` from now (default 7 days) is refused, so a
+//!   stolen certificate stops working on its own soon, even if nobody
+//!   revokes it.
 //! * Abuse limits: a cap on concurrent connections, a per-connection rate
 //!   (the server slows the sender down rather than dropping events), a cap on
 //!   rejections per connection, handshake and idle timeouts, and the store's
 //!   line-length limit.
+//!
+//! * **Administration without a restart:** `mnz-ledger register-host`,
+//!   `revoke-host`, `rotate-key` and `checkpoint` reach the running server
+//!   through its local admin socket (see [`crate::admin`]); the single
+//!   writer applies them between events.
 //!
 //! mTLS is transport security. It does not replace the agent's own event
 //! signatures, which still prove which host produced each event.
@@ -134,13 +143,15 @@ impl TlsFiles {
 pub struct TlsState {
     pub config: Arc<ServerConfig>,
     verifier: Arc<dyn ClientCertVerifier>,
+    /// the same CA without CRLs: asks only "is this chain valid at time T"
+    pub(crate) lifetime: Arc<dyn ClientCertVerifier>,
     generation: u64,
 }
 
-fn client_verifier(files: &TlsFiles) -> Result<Arc<dyn ClientCertVerifier>, String> {
+fn client_verifier(files: &TlsFiles, crls: bool) -> Result<Arc<dyn ClientCertVerifier>, String> {
     let mut b =
         WebPkiClientVerifier::builder_with_provider(Arc::new(roots(&files.ca)?), provider());
-    if let Some(crl) = &files.crl {
+    if let (Some(crl), true) = (&files.crl, crls) {
         // a stale CRL is an error, not "not revoked": fail closed
         b = b.with_crls(load_crls(crl)?).enforce_revocation_expiration();
     }
@@ -149,7 +160,8 @@ fn client_verifier(files: &TlsFiles) -> Result<Arc<dyn ClientCertVerifier>, Stri
 
 /// Load the server's TLS material.
 pub fn load_server_tls(files: &TlsFiles) -> Result<TlsState, String> {
-    let verifier = client_verifier(files)?;
+    let verifier = client_verifier(files, true)?;
+    let lifetime = client_verifier(files, false)?;
     let cfg = ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&tls13_only())
         .map_err(|e| e.to_string())?
@@ -159,6 +171,7 @@ pub fn load_server_tls(files: &TlsFiles) -> Result<TlsState, String> {
     Ok(TlsState {
         config: Arc::new(cfg),
         verifier,
+        lifetime,
         generation: 0,
     })
 }
@@ -186,6 +199,31 @@ fn still_valid(
         .verify_client_cert(ee, rest, UnixTime::now())
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+/// Refuse a client chain that is still valid `max` after `now`. The check
+/// asks the CA verifier (without CRLs) to verify the chain at `now + max`:
+/// if it passes, the chain would outlive the limit; if it fails, the
+/// end-entity certificate (or an intermediate) expires sooner. Nothing else
+/// can fail there, because the same chain verified at the handshake. (As at
+/// the handshake, a trust anchor's own expiry date is not checked.)
+pub(crate) fn lifetime_ok(
+    verifier: &dyn ClientCertVerifier,
+    chain: &[CertificateDer<'static>],
+    now: UnixTime,
+    max: Duration,
+) -> Result<(), String> {
+    let (ee, rest) = chain.split_first().ok_or("no client certificate")?;
+    let later = UnixTime::since_unix_epoch(Duration::from_secs(
+        now.as_secs().saturating_add(max.as_secs()),
+    ));
+    if verifier.verify_client_cert(ee, rest, later).is_ok() {
+        return Err(format!(
+            "the client certificate is valid for more than {}s from now; this server accepts only certificates that expire sooner (issue short-lived ones)",
+            max.as_secs()
+        ));
+    }
+    Ok(())
 }
 
 /// Client side: the CA the server cert must chain to, and our cert + key.
@@ -264,7 +302,10 @@ impl Reply {
 /// Read one line of at most `max` bytes (newline excluded). `Ok(None)` at a
 /// clean end of stream; an over-long line is an error (the connection is
 /// then closed, since its framing can no longer be trusted).
-fn read_line_bounded(r: &mut impl BufRead, max: usize) -> std::io::Result<Option<String>> {
+pub(crate) fn read_line_bounded(
+    r: &mut impl BufRead,
+    max: usize,
+) -> std::io::Result<Option<String>> {
     let mut buf = Vec::new();
     let n = r.take(max as u64 + 2).read_until(b'\n', &mut buf)?;
     if n == 0 {
@@ -308,6 +349,9 @@ pub struct IngestConfig {
     /// re-check each open connection's client certificate this often (and
     /// at once after a reload)
     pub cert_recheck: Duration,
+    /// refuse client certificates still valid this long from now (None =
+    /// accept any lifetime)
+    pub max_cert_validity: Option<Duration>,
 }
 
 impl Default for IngestConfig {
@@ -323,7 +367,55 @@ impl Default for IngestConfig {
             checkpoint_interval: Duration::from_secs(60),
             reload_interval: Duration::from_secs(5),
             cert_recheck: Duration::from_secs(60),
+            max_cert_validity: Some(Duration::from_secs(7 * 24 * 3600)),
         }
+    }
+}
+
+impl IngestConfig {
+    /// The `mnz-ingest serve` options (with a value) that set the config.
+    pub const OPTIONS: &'static [&'static str] = &[
+        "rate",
+        "max-conns",
+        "max-rejects",
+        "idle-timeout",
+        "checkpoint-every",
+        "checkpoint-interval",
+        "reload-interval",
+        "cert-recheck",
+        "max-cert-days",
+    ];
+    /// The switches that set the config.
+    pub const SWITCHES: &'static [&'static str] = &["allow-unregistered"];
+
+    /// The config `mnz-ingest serve` runs with: defaults, overridden by
+    /// command-line options.
+    pub fn from_args(a: &crate::cli::Args) -> Result<IngestConfig, String> {
+        let num = |n: &str| a.u64_opt(n);
+        let secs = |n: &str, d: Duration, min: u64| -> Result<Duration, String> {
+            Ok(num(n)?.map_or(d, |v| Duration::from_secs(v.max(min))))
+        };
+        let d = IngestConfig::default();
+        Ok(IngestConfig {
+            require_auth: !a.flag("allow-unregistered"),
+            rate: num("rate")?.unwrap_or(d.rate),
+            max_conns: num("max-conns")?.map_or(d.max_conns, |v| v as usize),
+            max_rejects: num("max-rejects")?.unwrap_or(d.max_rejects).max(1),
+            idle_timeout: secs("idle-timeout", d.idle_timeout, 0)?,
+            checkpoint_every: num("checkpoint-every")?.unwrap_or(d.checkpoint_every),
+            checkpoint_interval: secs("checkpoint-interval", d.checkpoint_interval, 0)?,
+            reload_interval: secs("reload-interval", d.reload_interval, 1)?,
+            cert_recheck: secs("cert-recheck", d.cert_recheck, 1)?,
+            max_cert_validity: match num("max-cert-days")? {
+                None => d.max_cert_validity,
+                Some(0) => None,
+                Some(days) => Some(Duration::from_secs(
+                    days.checked_mul(86_400)
+                        .ok_or("--max-cert-days is too large")?,
+                )),
+            },
+            ..d
+        })
     }
 }
 
@@ -331,6 +423,15 @@ struct Job {
     line: String,
     peer: CertificateDer<'static>,
     reply: mpsc::Sender<Reply>,
+}
+
+/// Work for the single writer: an event from a client, or an admin command.
+enum Work {
+    Event(Job),
+    Admin(
+        crate::admin::AdminRequest,
+        mpsc::Sender<crate::admin::AdminReply>,
+    ),
 }
 
 /// Whether the writer should sign a checkpoint now: `since` events arrived
@@ -346,7 +447,7 @@ fn checkpoint_due(cfg: &IngestConfig, since: u64, elapsed: Duration, closing: bo
 
 /// The single writer: owns the store, applies jobs in arrival order, signs
 /// checkpoints on count or time.
-fn writer(mut store: Store, jobs: mpsc::Receiver<Job>, cfg: IngestConfig, log: impl Fn(&str)) {
+fn writer(mut store: Store, jobs: mpsc::Receiver<Work>, cfg: IngestConfig, log: impl Fn(&str)) {
     let mut since = 0u64;
     let mut last_cp = Instant::now();
     let tick = if cfg.checkpoint_interval.is_zero() {
@@ -356,7 +457,16 @@ fn writer(mut store: Store, jobs: mpsc::Receiver<Job>, cfg: IngestConfig, log: i
     };
     loop {
         let job = jobs.recv_timeout(tick);
-        if let Ok(j) = &job {
+        if let Ok(Work::Admin(req, reply)) = &job {
+            let r = crate::admin::apply(&mut store, req);
+            log(&format!(
+                "admin {}: {}",
+                if r.ok { "done" } else { "REFUSED" },
+                r.message.lines().next().unwrap_or("")
+            ));
+            let _ = reply.send(r);
+        }
+        if let Ok(Work::Event(j)) = &job {
             let peer = &j.peer;
             let check = |s: &Submission| cert_allows(peer, &s.tenant_id, &s.host_id);
             let out = store.submit_with(&j.line, cfg.require_auth, &check);
@@ -427,9 +537,9 @@ impl Bucket {
     }
 }
 
-type SharedTls = Arc<RwLock<Arc<TlsState>>>;
+pub(crate) type SharedTls = Arc<RwLock<Arc<TlsState>>>;
 
-fn current(tls: &SharedTls) -> Arc<TlsState> {
+pub(crate) fn current(tls: &SharedTls) -> Arc<TlsState> {
     match tls.read() {
         Ok(g) => g.clone(),
         Err(p) => p.into_inner().clone(),
@@ -439,7 +549,7 @@ fn current(tls: &SharedTls) -> Arc<TlsState> {
 fn handle(
     tcp: TcpStream,
     tls: SharedTls,
-    jobs: mpsc::Sender<Job>,
+    jobs: mpsc::Sender<Work>,
     cfg: &IngestConfig,
 ) -> Result<(), String> {
     tcp.set_read_timeout(Some(cfg.handshake_timeout))
@@ -467,6 +577,17 @@ fn handle(
         .set_read_timeout(Some(cfg.idle_timeout))
         .and_then(|_| s.sock.set_write_timeout(Some(cfg.idle_timeout)))
         .map_err(|e| e.to_string())?;
+    if let Some(max) = cfg.max_cert_validity {
+        if let Err(e) = lifetime_ok(&*current(&tls).lifetime, &chain, UnixTime::now(), max) {
+            let reply = Reply::from_outcome(Ok(Outcome::Rejected(e.clone())));
+            let text = serde_json::to_string(&reply).map_err(|e| e.to_string())?;
+            let _ = s
+                .write_all(text.as_bytes())
+                .and_then(|_| s.write_all(b"\n"))
+                .and_then(|_| s.flush());
+            return Err(format!("closed: {e}"));
+        }
+    }
     let mut r = BufReader::new(s);
     let mut rejects = 0u64;
     let mut bucket = Bucket::new(cfg.rate, Instant::now());
@@ -502,11 +623,11 @@ fn handle(
         // a token is available)
         std::thread::sleep(bucket.take(Instant::now()));
         let (tx, rx) = mpsc::channel();
-        jobs.send(Job {
+        jobs.send(Work::Event(Job {
             line,
             peer: peer.clone(),
             reply: tx,
-        })
+        }))
         .map_err(|_| "ledger writer stopped")?;
         let reply = rx.recv().map_err(|_| "ledger writer stopped")?;
         let rejected = reply.result == "rejected";
@@ -555,7 +676,17 @@ pub fn serve(
     if let Some(r) = ready {
         let _ = r.send(addr);
     }
-    let (jtx, jrx) = mpsc::channel::<Job>();
+    let (jtx, jrx) = mpsc::channel::<Work>();
+    #[cfg(unix)]
+    {
+        let admin = crate::admin::listen(store.dir())?;
+        log(&format!(
+            "admin socket {}",
+            crate::admin::socket_path(store.dir()).display()
+        ));
+        let (jobs, log) = (jtx.clone(), log.clone());
+        std::thread::spawn(move || admin_loop(admin, jobs, move |m| log(m)));
+    }
     {
         let cfg = cfg.clone();
         let log = log.clone();
@@ -590,13 +721,57 @@ pub fn serve(
     Ok(())
 }
 
+/// Serve the admin socket: one request per connection, applied by the
+/// writer, answered, closed.
+#[cfg(unix)]
+fn admin_loop(
+    listener: std::os::unix::net::UnixListener,
+    jobs: mpsc::Sender<Work>,
+    log: impl Fn(&str) + Send + Sync + 'static,
+) {
+    let log = Arc::new(log);
+    for conn in listener.incoming() {
+        let Ok(mut c) = conn else { continue };
+        let (jobs, log) = (jobs.clone(), log.clone());
+        std::thread::spawn(move || {
+            let _ = c.set_read_timeout(Some(Duration::from_secs(10)));
+            let reply = match crate::admin::read_request(&mut c) {
+                Err(e) => {
+                    log(&format!("admin request refused: {e}"));
+                    crate::admin::AdminReply {
+                        ok: false,
+                        message: e,
+                        output: None,
+                    }
+                }
+                Ok(req) => {
+                    let (tx, rx) = mpsc::channel();
+                    if jobs.send(Work::Admin(req, tx)).is_err() {
+                        return;
+                    }
+                    match rx.recv() {
+                        Ok(r) => r,
+                        Err(_) => return,
+                    }
+                }
+            };
+            if let Ok(text) = serde_json::to_string(&reply) {
+                let _ = c
+                    .write_all(text.as_bytes())
+                    .and_then(|_| c.write_all(b"\n"))
+                    .and_then(|_| c.flush());
+            }
+        });
+    }
+}
+
 // --------------------------------- client ---------------------------------
 
 type ClientStream = BufReader<StreamOwned<ClientConnection, TcpStream>>;
 
 /// Watch the TLS files; on a change, load them and swap them in. A load that
 /// fails keeps the previous material (and says so loudly).
-fn reloader(files: TlsFiles, tls: SharedTls, every: Duration, log: impl Fn(&str)) {
+pub(crate) fn reloader(files: TlsFiles, tls: SharedTls, every: Duration, log: impl Fn(&str)) {
     let mut seen = files.fingerprint();
     loop {
         std::thread::sleep(every.max(Duration::from_millis(50)));
@@ -704,6 +879,85 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ingest_cfg(args: &[&str]) -> Result<IngestConfig, String> {
+        let argv = ["mnz-ingest", "serve"]
+            .iter()
+            .chain(args)
+            .map(|s| std::ffi::OsString::from(*s))
+            .collect();
+        let a = crate::cli::Args::parse(argv, IngestConfig::OPTIONS, IngestConfig::SWITCHES)?;
+        IngestConfig::from_args(&a)
+    }
+
+    #[test]
+    fn every_ingest_option_reaches_the_config() {
+        // no options: the defaults, registration required
+        let d = ingest_cfg(&[]).unwrap();
+        let def = IngestConfig::default();
+        assert!(d.require_auth);
+        assert_eq!(d.rate, def.rate);
+        assert_eq!(d.max_cert_validity, def.max_cert_validity);
+        // each option changes exactly its own setting
+        let c = ingest_cfg(&[
+            "--allow-unregistered",
+            "--rate",
+            "7",
+            "--max-conns",
+            "8",
+            "--max-rejects",
+            "9",
+            "--idle-timeout",
+            "10",
+            "--checkpoint-every",
+            "11",
+            "--checkpoint-interval",
+            "12",
+            "--reload-interval",
+            "13",
+            "--cert-recheck",
+            "14",
+            "--max-cert-days",
+            "15",
+        ])
+        .unwrap();
+        let s = Duration::from_secs;
+        assert!(!c.require_auth);
+        assert_eq!(
+            (c.rate, c.max_conns, c.max_rejects, c.checkpoint_every),
+            (7, 8, 9, 11)
+        );
+        assert_eq!(c.idle_timeout, s(10));
+        assert_eq!(c.checkpoint_interval, s(12));
+        assert_eq!(c.reload_interval, s(13));
+        assert_eq!(c.cert_recheck, s(14));
+        assert_eq!(c.max_cert_validity, Some(s(15 * 86_400)));
+        assert_eq!(c.handshake_timeout, def.handshake_timeout);
+        // floors and special values
+        let z = ingest_cfg(&[
+            "--max-rejects",
+            "0",
+            "--reload-interval",
+            "0",
+            "--cert-recheck",
+            "0",
+            "--idle-timeout",
+            "0",
+            "--checkpoint-interval",
+            "0",
+            "--max-cert-days",
+            "0",
+        ])
+        .unwrap();
+        assert_eq!(z.max_rejects, 1, "at least one reject before hanging up");
+        assert_eq!((z.reload_interval, z.cert_recheck), (s(1), s(1)));
+        assert_eq!((z.idle_timeout, z.checkpoint_interval), (s(0), s(0)));
+        assert_eq!(z.max_cert_validity, None, "0 = no lifetime limit");
+        // nonsense is refused, never silently defaulted
+        assert!(ingest_cfg(&["--max-cert-days", "999999999999999"]).is_err());
+        assert!(ingest_cfg(&["--rate", "fast"]).is_err());
+        assert!(ingest_cfg(&["--allow-unregistred"]).is_err());
+    }
 
     #[test]
     fn identity_names_are_strict_dns_labels() {
@@ -822,5 +1076,59 @@ mod tests {
         for _ in 0..1000 {
             assert_eq!(u.take(t0), Duration::ZERO);
         }
+    }
+
+    /// (CA verifier without CRLs, [leaf]) with fixed validity dates.
+    fn chain_valid_until(
+        leaf_until: time::OffsetDateTime,
+        ca_until: time::OffsetDateTime,
+    ) -> (Arc<dyn ClientCertVerifier>, Vec<CertificateDer<'static>>) {
+        use rcgen::{
+            BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+            KeyUsagePurpose,
+        };
+        let start = rcgen::date_time_ymd(2029, 1, 1);
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        (ca.not_before, ca.not_after) = (start, ca_until);
+        let ca_cert = ca.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::new(ca, ca_key);
+        let key = KeyPair::generate().unwrap();
+        let mut p = CertificateParams::new(vec!["web-1.acme.mnz".to_string()]).unwrap();
+        p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        (p.not_before, p.not_after) = (start, leaf_until);
+        let leaf = p.signed_by(&key, &issuer).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(ca_cert.der().clone()).unwrap();
+        let v = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider())
+            .build()
+            .unwrap();
+        (v, vec![leaf.der().clone()])
+    }
+
+    #[test]
+    fn certificate_lifetime_limit_is_exact() {
+        let day = Duration::from_secs(86_400);
+        let t = rcgen::date_time_ymd(2030, 1, 11);
+        let at = |secs: i64| UnixTime::since_unix_epoch(Duration::from_secs(secs as u64));
+        let now = at(t.unix_timestamp() - 5 * 86_400);
+        let (v, chain) = chain_valid_until(t, rcgen::date_time_ymd(2040, 1, 1));
+        // the chain is still valid exactly `max` from now: refused
+        let e = lifetime_ok(&*v, &chain, now, 5 * day).unwrap_err();
+        assert!(e.contains("432000s"), "{e}");
+        assert!(lifetime_ok(&*v, &chain, now, 4 * day).is_err());
+        // one second later it has expired: accepted
+        assert!(lifetime_ok(&*v, &chain, now, 5 * day + Duration::from_secs(1)).is_ok());
+        assert!(lifetime_ok(&*v, &chain, now, 6 * day).is_ok());
+        // a root CA's own expiry is not checked (as at the handshake), so a
+        // root that expires sooner does not shorten the client's lifetime
+        let (v, chain) = chain_valid_until(t, rcgen::date_time_ymd(2030, 1, 8));
+        assert!(lifetime_ok(&*v, &chain, now, 3 * day).is_err());
+        assert!(lifetime_ok(&*v, &chain, now, 6 * day).is_ok());
+        // no overflow at the end of time, and no chain at all is an error
+        assert!(lifetime_ok(&*v, &chain, at(i64::MAX), Duration::MAX).is_ok());
+        assert!(lifetime_ok(&*v, &[], now, day).is_err());
     }
 }

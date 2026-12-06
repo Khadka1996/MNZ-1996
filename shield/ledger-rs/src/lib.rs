@@ -20,15 +20,23 @@ pub mod bundle;
 // Operational tools: persistent store (`mnz-ledger`), witness (`mnz-witness`)
 // and agent (`mnz-agent`). Feature `tools`, on by default.
 #[cfg(feature = "tools")]
+pub mod admin;
+#[cfg(feature = "tools")]
 pub mod agent;
+#[cfg(feature = "anchor")]
+pub mod anchor;
 #[cfg(feature = "tools")]
 pub mod cli;
 #[cfg(feature = "tools")]
 pub(crate) mod fsutil;
+#[cfg(feature = "net")]
+pub mod gossipnet;
 #[cfg(feature = "tools")]
 pub mod keys;
 #[cfg(feature = "net")]
 pub mod net;
+#[cfg(kani)]
+mod proofs;
 #[cfg(feature = "tools")]
 pub mod store;
 #[cfg(feature = "tools")]
@@ -667,27 +675,67 @@ impl HybridCheckpointSigner {
         self.ml_pk_bytes.clone()
     }
 
+    /// Sign `msg` (already domain-tagged) with both halves. The Ed25519
+    /// signature is checked before it is returned.
+    fn sign_both(&self, msg: &[u8]) -> Result<([u8; 64], Vec<u8>), String> {
+        let ed_sig = self.ed.sign(msg)?;
+        if !verify_ed25519_sig(&self.ed_pub, msg, &ed_sig) {
+            return Err("the Ed25519 signer returned a signature that does not verify".into());
+        }
+        // ML-DSA sign with empty context (the message is already domain-tagged).
+        let ml_sig = self
+            .ml_sk
+            .try_sign(msg, b"")
+            .map_err(|e| format!("ml-dsa signing failed: {e}"))?;
+        Ok((ed_sig, ml_sig.to_vec()))
+    }
+
+    /// Hand the log over from this key to `next`: checkpoints up to and
+    /// including `handover_counter` are signed by this key, later ones by
+    /// `next`. Both keys sign the statement (the new key proves it is held).
+    pub fn sign_rotation(
+        &self,
+        next: &HybridCheckpointSigner,
+        handover_counter: u64,
+    ) -> Result<KeyRotation, String> {
+        if next.key_id() == self.key_id() {
+            return Err("the new key is the current key".into());
+        }
+        let mut r = KeyRotation {
+            version: 1,
+            alg: ALG_HYBRID_ED25519_MLDSA65.into(),
+            old_ed25519: self.ed_pub,
+            old_mldsa: self.ml_pk_bytes.clone(),
+            new_ed25519: next.ed_pub,
+            new_mldsa: next.ml_pk_bytes.clone(),
+            handover_counter,
+            old_sig_ed25519: [0; 64],
+            old_sig_mldsa: Vec::new(),
+            new_sig_ed25519: [0; 64],
+            new_sig_mldsa: Vec::new(),
+        };
+        let msg = r.signing_bytes();
+        (r.old_sig_ed25519, r.old_sig_mldsa) = self.sign_both(&msg)?;
+        (r.new_sig_ed25519, r.new_sig_mldsa) = next.sign_both(&msg)?;
+        if !r.verify() {
+            return Err("the key rotation statement does not verify".into());
+        }
+        Ok(r)
+    }
+
     /// Sign a checkpoint. Fails only if the Ed25519 signer fails (e.g. a
     /// hardware token is unreachable) or returns a signature that does not
     /// verify under its public key; nothing unverified is ever returned.
     pub fn try_sign(&self, mut checkpoint: Checkpoint) -> Result<HybridSignedCheckpoint, String> {
         checkpoint.key_id = key_id(&checkpoint.alg, &self.ed_pub, &self.ml_pk_bytes);
         let msg = checkpoint.signing_bytes();
-        let ed_sig = self.ed.sign(&msg)?;
-        if !verify_ed25519_sig(&self.ed_pub, &msg, &ed_sig) {
-            return Err("the Ed25519 signer returned a signature that does not verify".into());
-        }
-        // ML-DSA sign with empty context (the message is already domain-tagged).
-        let ml_sig = self
-            .ml_sk
-            .try_sign(&msg, b"")
-            .map_err(|e| format!("ml-dsa signing failed: {e}"))?;
+        let (ed_sig, ml_sig) = self.sign_both(&msg)?;
         Ok(HybridSignedCheckpoint {
             checkpoint,
             ed25519_pub: self.ed_pub,
             ed25519_sig: ed_sig,
             mldsa_pub: self.ml_pk_bytes.clone(),
-            mldsa_sig: ml_sig.to_vec(),
+            mldsa_sig: ml_sig,
         })
     }
 
@@ -749,6 +797,164 @@ impl HybridSignedCheckpoint {
     }
 }
 
+// ============================ log-key rotation ============================
+//
+// KEY-MANAGEMENT.md: the log key rotates. The old key signs a statement
+// "after checkpoint H, my successor is key N" and the new key signs the same
+// statement (proof it is held). The statement is logged, and checkpoint H —
+// the last one the old key signs — covers it. Verifiers that pinned the old
+// key follow the chain. Because the old key itself declared where its
+// lifetime ends, a checkpoint it signs after H, or a second, different
+// successor, is proof of misuse that anyone can check offline.
+
+const DOMAIN_ROTATE: &[u8] = b"SHIELD-v1-KEYROTATE";
+
+/// A log key handing over to its successor, signed by both.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyRotation {
+    pub version: u64,
+    /// algorithm of both keys (hybrid only)
+    pub alg: String,
+    pub old_ed25519: [u8; 32],
+    pub old_mldsa: Vec<u8>,
+    pub new_ed25519: [u8; 32],
+    pub new_mldsa: Vec<u8>,
+    /// the last checkpoint counter signed by the old key
+    pub handover_counter: u64,
+    pub old_sig_ed25519: [u8; 64],
+    pub old_sig_mldsa: Vec<u8>,
+    pub new_sig_ed25519: [u8; 64],
+    pub new_sig_mldsa: Vec<u8>,
+}
+
+impl KeyRotation {
+    pub fn old_key_id(&self) -> Hash {
+        key_id(&self.alg, &self.old_ed25519, &self.old_mldsa)
+    }
+
+    pub fn new_key_id(&self) -> Hash {
+        key_id(&self.alg, &self.new_ed25519, &self.new_mldsa)
+    }
+
+    /// The signed statement. It names both keys by key-ID (which hashes the
+    /// algorithm and every public key), so it cannot be presented for
+    /// other keys.
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(DOMAIN_ROTATE);
+        put_u64(&mut b, self.version);
+        put_lp(&mut b, self.alg.as_bytes());
+        b.extend_from_slice(&self.old_key_id());
+        b.extend_from_slice(&self.new_key_id());
+        put_u64(&mut b, self.handover_counter);
+        b
+    }
+
+    /// Valid only if it is version 1, hybrid, names two different keys, and
+    /// all four signatures (both halves of both keys) verify.
+    pub fn verify(&self) -> bool {
+        let msg = self.signing_bytes();
+        self.version == 1
+            && self.alg == ALG_HYBRID_ED25519_MLDSA65
+            && self.old_key_id() != self.new_key_id()
+            && verify_ed25519_sig(&self.old_ed25519, &msg, &self.old_sig_ed25519)
+            && verify_mldsa65_sig(&self.old_mldsa, &msg, &self.old_sig_mldsa, b"")
+            && verify_ed25519_sig(&self.new_ed25519, &msg, &self.new_sig_ed25519)
+            && verify_mldsa65_sig(&self.new_mldsa, &msg, &self.new_sig_mldsa, b"")
+    }
+
+    /// Same statement (ML-DSA signatures are randomised, so two signings of
+    /// one statement differ in their signatures only).
+    pub fn same_statement(&self, other: &KeyRotation) -> bool {
+        self.signing_bytes() == other.signing_bytes()
+    }
+}
+
+/// Which log key is in force at each checkpoint counter: the first key,
+/// then each successor after its predecessor's handover counter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeySchedule {
+    first: Hash,
+    /// (handover counter, key in force after it), handovers increasing
+    steps: Vec<(u64, Hash)>,
+}
+
+impl KeySchedule {
+    pub fn new(first: Hash) -> Self {
+        KeySchedule {
+            first,
+            steps: Vec::new(),
+        }
+    }
+
+    pub fn first(&self) -> Hash {
+        self.first
+    }
+
+    /// The key in force for new checkpoints.
+    pub fn current(&self) -> Hash {
+        self.steps.last().map_or(self.first, |s| s.1)
+    }
+
+    pub fn rotations(&self) -> usize {
+        self.steps.len()
+    }
+
+    /// The key that must have signed checkpoint `counter`.
+    pub fn key_at(&self, counter: u64) -> Hash {
+        let mut k = self.first;
+        for (h, next) in &self.steps {
+            if counter <= *h {
+                break;
+            }
+            k = *next;
+        }
+        k
+    }
+
+    /// If `key` is a retired key in this schedule, the last counter it was
+    /// allowed to sign.
+    pub fn retired_after(&self, key: &Hash) -> Option<u64> {
+        let mut k = self.first;
+        for (h, next) in &self.steps {
+            if k == *key {
+                return Some(*h);
+            }
+            k = *next;
+        }
+        None
+    }
+
+    /// Whether `key` appears anywhere in the schedule.
+    pub fn knows(&self, key: &Hash) -> bool {
+        self.first == *key || self.steps.iter().any(|s| s.1 == *key)
+    }
+
+    /// Append a rotation. It must verify, start from the current key, hand
+    /// over after the previous handover, and name a key never used before.
+    pub fn push(&mut self, r: &KeyRotation) -> Result<(), String> {
+        if !r.verify() {
+            return Err("key rotation signatures do not verify".into());
+        }
+        if r.old_key_id() != self.current() {
+            return Err("key rotation does not start from the current log key".into());
+        }
+        if let Some((h, _)) = self.steps.last() {
+            if r.handover_counter <= *h {
+                return Err(format!(
+                    "key rotation hands over at checkpoint {}, not after the previous handover ({h})",
+                    r.handover_counter
+                ));
+            }
+        }
+        if self.knows(&r.new_key_id()) {
+            return Err("key rotation returns to a key used before".into());
+        }
+        self.steps.push((r.handover_counter, r.new_key_id()));
+        Ok(())
+    }
+}
+
 // ===================== checkpoint progression (anti-rollback) =====================
 
 /// Why a newer checkpoint is not a valid successor of an older one.
@@ -763,7 +969,8 @@ pub enum ProgressionError {
     SizeShrank,
     /// Timestamp went backwards.
     TimeWentBackwards,
-    /// Signed by a different key (rotation is not supported yet).
+    /// Not signed by the key in force at that counter (a different key with
+    /// no rotation to it, or a retired key after its handover).
     KeyChanged,
     /// The consistency proof does not show the old tree is a prefix.
     NotAppendOnly,
@@ -778,7 +985,19 @@ pub fn check_progression(
     next: &Checkpoint,
     consistency: &[Hash],
 ) -> Result<(), ProgressionError> {
-    if next.key_id != prev.key_id {
+    check_progression_with(&KeySchedule::new(prev.key_id), prev, next, consistency)
+}
+
+/// [`check_progression`] across key rotations: each checkpoint must be
+/// signed by the key `schedule` puts in force at its counter.
+pub fn check_progression_with(
+    schedule: &KeySchedule,
+    prev: &Checkpoint,
+    next: &Checkpoint,
+    consistency: &[Hash],
+) -> Result<(), ProgressionError> {
+    if schedule.key_at(prev.counter) != prev.key_id || schedule.key_at(next.counter) != next.key_id
+    {
         return Err(ProgressionError::KeyChanged);
     }
     if next.counter == prev.counter {
@@ -1853,5 +2072,121 @@ mod tests {
         // a failing signer is an error, not a panic
         let down = HybridCheckpointSigner::with_ed25519(Box::new(DownSigner), &[2; 32]);
         assert_eq!(down.try_sign(cp).unwrap_err(), "token unreachable");
+    }
+
+    fn hy(n: u8) -> HybridCheckpointSigner {
+        HybridCheckpointSigner::from_seeds(&[n; 32], &[n.wrapping_add(100); 32])
+    }
+
+    #[test]
+    fn key_rotations_bind_both_keys_and_the_handover() {
+        let (a, b) = (hy(1), hy(2));
+        let r = a.sign_rotation(&b, 5).unwrap();
+        assert!(r.verify());
+        assert_eq!((r.old_key_id(), r.new_key_id()), (a.key_id(), b.key_id()));
+        // a second signing is the same statement with fresh ML-DSA signatures
+        let r2 = a.sign_rotation(&b, 5).unwrap();
+        assert!(r.same_statement(&r2));
+        assert!(!r.same_statement(&a.sign_rotation(&b, 6).unwrap()));
+        assert!(a.sign_rotation(&a, 5).unwrap_err().contains("current key"));
+        // every field and every signature is bound
+        let c = hy(3);
+        type Tamper<'a> = Box<dyn Fn(&mut KeyRotation) + 'a>;
+        let tampered: Vec<Tamper> = vec![
+            Box::new(|r| r.version = 2),
+            Box::new(|r| r.alg = ALG_ED25519.into()),
+            Box::new(|r| r.handover_counter += 1),
+            Box::new(|r| r.old_ed25519 = c.ed25519_public_key()),
+            Box::new(|r| r.old_mldsa = c.mldsa_public_key()),
+            Box::new(|r| r.new_ed25519 = c.ed25519_public_key()),
+            Box::new(|r| r.new_mldsa = c.mldsa_public_key()),
+            Box::new(|r| r.old_sig_ed25519[0] ^= 1),
+            Box::new(|r| r.old_sig_mldsa[0] ^= 1),
+            Box::new(|r| r.new_sig_ed25519[0] ^= 1),
+            Box::new(|r| r.new_sig_mldsa[0] ^= 1),
+            // the new key did not sign (no proof it is held)
+            Box::new(|r| {
+                r.new_sig_ed25519 = r.old_sig_ed25519;
+                r.new_sig_mldsa = r.old_sig_mldsa.clone();
+            }),
+        ];
+        for (i, t) in tampered.iter().enumerate() {
+            let mut x = r.clone();
+            t(&mut x);
+            assert!(!x.verify(), "tampering {i} not detected");
+        }
+        // old == new is refused even with valid signatures
+        let mut same = a.sign_rotation(&b, 5).unwrap();
+        same.new_ed25519 = same.old_ed25519;
+        same.new_mldsa = same.old_mldsa.clone();
+        let msg = same.signing_bytes();
+        (same.old_sig_ed25519, same.old_sig_mldsa) = a.sign_both(&msg).unwrap();
+        (same.new_sig_ed25519, same.new_sig_mldsa) =
+            (same.old_sig_ed25519, same.old_sig_mldsa.clone());
+        assert!(!same.verify());
+    }
+
+    #[test]
+    fn key_schedule_follows_handovers_exactly() {
+        let (a, b, c) = (hy(1), hy(2), hy(3));
+        let mut s = KeySchedule::new(a.key_id());
+        assert_eq!(
+            (s.current(), s.key_at(0), s.key_at(u64::MAX)),
+            (a.key_id(), a.key_id(), a.key_id())
+        );
+        assert_eq!(s.retired_after(&a.key_id()), None);
+        // must start from the current key
+        assert!(s.push(&b.sign_rotation(&c, 3).unwrap()).is_err());
+        s.push(&a.sign_rotation(&b, 3).unwrap()).unwrap();
+        assert_eq!(s.key_at(3), a.key_id());
+        assert_eq!(s.key_at(4), b.key_id());
+        assert_eq!(s.retired_after(&a.key_id()), Some(3));
+        assert_eq!(s.retired_after(&b.key_id()), None);
+        // the next handover must come later, and may not return to a used key
+        assert!(s.push(&b.sign_rotation(&c, 3).unwrap()).is_err());
+        assert!(s
+            .push(&b.sign_rotation(&a, 9).unwrap())
+            .unwrap_err()
+            .contains("used before"));
+        s.push(&b.sign_rotation(&c, 4).unwrap()).unwrap();
+        assert_eq!(
+            (s.key_at(3), s.key_at(4), s.key_at(5)),
+            (a.key_id(), b.key_id(), c.key_id())
+        );
+        assert_eq!(
+            (s.current(), s.first(), s.rotations()),
+            (c.key_id(), a.key_id(), 2)
+        );
+        assert_eq!(s.retired_after(&b.key_id()), Some(4));
+        assert!(s.knows(&b.key_id()) && !s.knows(&hy(4).key_id()));
+        // a tampered rotation is refused
+        let mut bad = c.sign_rotation(&hy(4), 9).unwrap();
+        bad.handover_counter = 10;
+        assert!(s.push(&bad).unwrap_err().contains("do not verify"));
+    }
+
+    #[test]
+    fn progression_crosses_a_rotation_only_where_the_schedule_says() {
+        use ProgressionError::*;
+        let (a, b) = (hy(1), hy(2));
+        let led = filled_ledger();
+        let mut s = KeySchedule::new(a.key_id());
+        s.push(&a.sign_rotation(&b, 2).unwrap()).unwrap();
+        let ca = |n| a.sign(led.checkpoint_hybrid(n, 10)).checkpoint;
+        let cb = |n| b.sign(led.checkpoint_hybrid(n, 10)).checkpoint;
+        assert_eq!(check_progression_with(&s, &ca(1), &cb(3), &[]), Ok(()));
+        assert_eq!(check_progression_with(&s, &ca(2), &cb(3), &[]), Ok(()));
+        assert_eq!(check_progression_with(&s, &cb(3), &cb(4), &[]), Ok(()));
+        // the old key after its handover, the new key before it
+        assert_eq!(
+            check_progression_with(&s, &ca(2), &ca(3), &[]),
+            Err(KeyChanged)
+        );
+        assert_eq!(
+            check_progression_with(&s, &cb(2), &cb(3), &[]),
+            Err(KeyChanged)
+        );
+        // without the rotation, the change is refused
+        assert_eq!(check_progression(&ca(2), &cb(3), &[]), Err(KeyChanged));
     }
 }

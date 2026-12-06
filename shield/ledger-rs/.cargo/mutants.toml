@@ -16,6 +16,9 @@ exclude_re = [
   # fsync of the parent directory: affects durability across power loss only,
   # which no in-process test can observe.
   'replace sync_parent with \(\)',
+  # Wiping key seeds from memory: defence in depth against memory disclosure,
+  # not observable by a test in the same process.
+  'replace KeysFile::erase with \(\)',
   # Test helper.
   'in test_dir',
   # seq == last is handled by the guard just before this one (duplicate),
@@ -31,4 +34,32 @@ exclude_re = [
   # (consistent) or contradicts it (equivocation) before this comparison,
   # so `>` and `>=` select the same cases.
   'src/witness.rs:.*replace > with >= in Witness::gossip',
+  # At counter == handover the retiring key is still the key in force
+  # (key_at uses `counter <= h`), so check_key returns Ok before this test.
+  'src/witness.rs:.*replace > with >= in Witness::check_key',
+  # Equal counters return earlier in check_progression_with (equivocation
+  # or a repeat), so `<` and `<=` select the same cases.
+  'src/lib.rs:.*replace < with <= in check_progression_with',
+  # Ignoring every error from creating the admin directory (not only
+  # "already exists") changes nothing: the symlink_metadata call right after
+  # then fails on the missing directory, so the result is an error either way.
+  # The /proc/self/fd route works for socket paths of any length on Linux,
+  # so taking it for short paths too is not observable there; the length
+  # test matters only on systems without /proc (not where tests run).
+  'src/admin.rs:.*replace < with .* in unix::via_short_path',
+  'src/admin.rs:.*replace match guard e.kind\(\) == std::io::ErrorKind::AlreadyExists with true in unix::private_dir',
+  # Likewise in listen: if removing an old socket fails for any reason but
+  # "not found", the file is still there and bind fails, so the server does
+  # not start either way.
+  'src/admin.rs:.*replace match guard e.kind\(\) == std::io::ErrorKind::NotFound with true in unix::listen',
+  # canonical(): the re-encoding always holds a header plus the summed parts,
+  # so `x.len() < body` is never true (nor `==`, `<=`), and a token of a
+  # different length fails the head comparison anyway (the outer length is
+  # part of the head).
+  'src/anchor.rs:.*replace \|\| with && in canonical',
+  'src/anchor.rs:.*replace < with .* in canonical',
+  # `x.len() / body` instead of `x.len() - body` shrinks the compared head
+  # by the 3-4 header bytes at its end, which lie inside the encapsulated
+  # TSTInfo: signed (message digest) and checked canonical on its own.
+  'src/anchor.rs:.*replace - with / in canonical',
 ]

@@ -5,9 +5,11 @@
 //! | file | contents |
 //! |---|---|
 //! | `keys.json` | the log's ML-DSA seed and its Ed25519 seed or PKCS#11 token reference (mode 0600) |
+//! | `keys.next.json` | only during a key rotation: the successor key (mode 0600) |
 //! | `events.jsonl` | one [`Record`] per line: the event + the agent's signature |
 //! | `checkpoints.jsonl` | one signed hybrid checkpoint per line |
 //! | `cosigs.jsonl` | witness countersignatures |
+//! | `anchors.jsonl` | RFC 3161 time-stamp tokens over checkpoints (external anchors, added by `mnz-anchor`) |
 //!
 //! Every line is written with one `write` and `fsync`ed before the call
 //! returns. Nothing is ever rewritten in place. Anyone with write access to
@@ -31,17 +33,19 @@ use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
 
 use crate::bundle::{
-    from_hex, hash32, to_hex, Bundle, WireCheckpoint, WireConsistency, WireCosignature,
-    WireEd25519, WireEvent, WireInclusion, WireMlDsa, WireSignatures, WireTrustedKeys,
+    from_hex, hash32, to_hex, Bundle, WireAnchor, WireCheckpoint, WireConsistency, WireCosignature,
+    WireEd25519, WireEvent, WireInclusion, WireKeyRotation, WireMlDsa, WireSignatures,
+    WireTrustedKeys,
 };
 use crate::fsutil::{
     append_line, create_secret, now_secs, read_lines, read_secret, truncate_to, Lock,
 };
 use crate::keys::{generate_pkcs11, new_seed_hex, parse_seed, KeySource, LazyKey, Pkcs11Ref};
 use crate::{
-    agent_signing_bytes, check_progression, consistency_proof, inclusion_proof, merkle_root,
+    agent_signing_bytes, check_progression_with, consistency_proof, inclusion_proof, merkle_root,
     verify_agent_sig, verify_witness_sig, Checkpoint, Event, Hash, HybridCheckpointSigner,
-    HybridSignedCheckpoint, Ledger, SeqAnomalyKind, AGENT_KEY_EVENT, ALG_HYBRID_ED25519_MLDSA65,
+    HybridSignedCheckpoint, KeyRotation, KeySchedule, Ledger, SeqAnomalyKind, AGENT_KEY_EVENT,
+    ALG_HYBRID_ED25519_MLDSA65,
 };
 
 /// Tenant and host id of events the ledger writes itself. Ids starting
@@ -60,6 +64,9 @@ pub const EV_REJECTED: &str = "ledger.rejected";
 /// events are refused until it is enrolled again with a new key.
 pub const EV_HOST_REVOKED: &str = "ledger.host-revoked";
 pub const EV_TORN_WRITE: &str = "ledger.recovered-torn-write";
+/// The log key handed over to a successor; the payload is a
+/// [`WireKeyRotation`] signed by both keys.
+pub const EV_KEY_ROTATED: &str = "ledger.key-rotated";
 
 // ------------------------------- wire formats -------------------------------
 
@@ -222,6 +229,17 @@ pub struct StoredCosig {
     pub cosignature: WireCosignature,
 }
 
+/// One line of `anchors.jsonl`: an RFC 3161 time-stamp token (DER, hex)
+/// over checkpoint number `counter`. `mnz-anchor` verifies it against the
+/// TSA's root before adding it; auditors check it again with their own
+/// pinned roots.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StoredAnchor {
+    pub counter: u64,
+    pub token: String,
+}
+
 /// `keys.json`. Version 1: both halves are seeds. Version 2: the Ed25519
 /// half lives in a PKCS#11 token (HSM).
 #[derive(Serialize, Deserialize)]
@@ -243,6 +261,69 @@ impl KeysFile {
             (1 | 2, _, _) => Err("keys.json: version and key fields do not match".into()),
             _ => Err("keys.json: unsupported version".into()),
         }
+    }
+
+    /// Fresh random keys; with `hsm`, the Ed25519 key is generated inside
+    /// that PKCS#11 token (module, token label, key label).
+    fn generate(hsm: Option<(&str, &str, &str)>) -> Result<KeysFile, String> {
+        let mldsa_seed = new_seed_hex()?;
+        Ok(match hsm {
+            None => KeysFile {
+                version: 1,
+                ed25519_seed: Some(new_seed_hex()?.to_string()),
+                ed25519_pkcs11: None,
+                mldsa_seed: mldsa_seed.to_string(),
+            },
+            Some((module, token, key)) => KeysFile {
+                version: 2,
+                ed25519_seed: None,
+                ed25519_pkcs11: Some(generate_pkcs11(module, token, key)?),
+                mldsa_seed: mldsa_seed.to_string(),
+            },
+        })
+    }
+
+    /// Write as a new secret file (mode 0600, refuses to overwrite), then
+    /// erase the seeds from memory.
+    fn write_new(self, path: &Path) -> Result<(), String> {
+        let text = serde_json::to_string(&self).map_err(|e| e.to_string());
+        self.erase();
+        let text = zeroize::Zeroizing::new(text?);
+        create_secret(path, text.as_bytes())
+    }
+
+    fn erase(self) {
+        if let Some(seed) = self.ed25519_seed {
+            drop(zeroize::Zeroizing::new(seed));
+        }
+        drop(zeroize::Zeroizing::new(self.mldsa_seed));
+    }
+
+    /// Load a keys file: the signer and where its Ed25519 key lives. The
+    /// token (if any) is not opened until the first signature.
+    fn load(path: &Path) -> Result<(HybridCheckpointSigner, String), String> {
+        let name = path
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let text = read_secret(path)?;
+        let keys: KeysFile = serde_json::from_str(&text).map_err(|e| format!("{name}: {e}"))?;
+        let loaded: Result<(HybridCheckpointSigner, String), String> = (|| {
+            let ed = LazyKey::new(keys.ed25519_source()?)?;
+            let location = ed.describe();
+            let ml = parse_seed(&keys.mldsa_seed)?;
+            Ok((
+                HybridCheckpointSigner::with_ed25519(Box::new(ed), &ml),
+                location,
+            ))
+        })();
+        keys.erase();
+        loaded.map_err(|e| {
+            if e.starts_with("keys.json") {
+                e.replacen("keys.json", &name, 1)
+            } else {
+                format!("{name}: {e}")
+            }
+        })
     }
 }
 
@@ -272,6 +353,10 @@ struct Tracker {
     /// every agent key any host has used: a key is never enrolled twice
     keys_used: std::collections::HashSet<[u8; 32]>,
     ledger_seq: u64,
+    /// the log-key schedule from the logged rotations (None: never rotated)
+    schedule: Option<KeySchedule>,
+    /// logged key rotations and the index of the event that carries each
+    rotations: Vec<(usize, WireKeyRotation)>,
 }
 
 /// Outcome of offering an event to the admission rules.
@@ -430,7 +515,7 @@ impl Tracker {
 
     /// Apply an event the ledger wrote itself. Returns a problem if it is not
     /// a well-formed ledger event in sequence.
-    fn apply_ledger_event(&mut self, e: &Event) -> Result<(), String> {
+    fn apply_ledger_event(&mut self, e: &Event, index: usize) -> Result<(), String> {
         let mut problem = None;
         if e.seq_no != self.ledger_seq {
             problem = Some(format!(
@@ -474,6 +559,16 @@ impl Tracker {
                     ));
                 }
                 self.revoked.insert(key);
+            }
+            EV_KEY_ROTATED => {
+                let w: WireKeyRotation = serde_json::from_str(&e.payload)
+                    .map_err(|err| format!("bad key rotation: {err}"))?;
+                let r = w.to_rotation()?;
+                let s = self
+                    .schedule
+                    .get_or_insert_with(|| KeySchedule::new(r.old_key_id()));
+                s.push(&r)?;
+                self.rotations.push((index, w));
             }
             EV_REJECTED | EV_TORN_WRITE => {}
             other => return Err(format!("unknown ledger event type '{other}'")),
@@ -530,6 +625,7 @@ pub struct Store {
     records: Vec<Record>,
     checkpoints: Vec<StoredCheckpoint>,
     cosigs: Vec<StoredCosig>,
+    anchors: Vec<StoredAnchor>,
     tracker: Tracker,
     replay_problems: Vec<String>,
     torn: Vec<String>,
@@ -538,9 +634,11 @@ pub struct Store {
 
 impl Store {
     const KEYS: &'static str = "keys.json";
+    const NEXT_KEYS: &'static str = "keys.next.json";
     const EVENTS: &'static str = "events.jsonl";
     const CHECKPOINTS: &'static str = "checkpoints.jsonl";
     const COSIGS: &'static str = "cosigs.jsonl";
+    const ANCHORS: &'static str = "anchors.jsonl";
 
     /// Create a new store with fresh random keys. Refuses to touch an
     /// existing store.
@@ -564,28 +662,12 @@ impl Store {
         if dir.join(Self::KEYS).exists() {
             return Err(format!("{} already contains a store", dir.display()));
         }
-        let mldsa_seed = new_seed_hex()?;
-        let file = match hsm {
-            None => KeysFile {
-                version: 1,
-                ed25519_seed: Some(new_seed_hex()?.to_string()),
-                ed25519_pkcs11: None,
-                mldsa_seed: mldsa_seed.to_string(),
-            },
-            Some((module, token, key)) => KeysFile {
-                version: 2,
-                ed25519_seed: None,
-                ed25519_pkcs11: Some(generate_pkcs11(module, token, key)?),
-                mldsa_seed: mldsa_seed.to_string(),
-            },
-        };
-        let text = serde_json::to_string(&file).map_err(|e| e.to_string());
-        if let Some(seed) = file.ed25519_seed {
-            drop(zeroize::Zeroizing::new(seed));
-        }
-        drop(zeroize::Zeroizing::new(file.mldsa_seed));
-        let keys = zeroize::Zeroizing::new(text?);
-        create_secret(&dir.join(Self::KEYS), keys.as_bytes())
+        KeysFile::generate(hsm)?.write_new(&dir.join(Self::KEYS))
+    }
+
+    /// The store's directory.
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     /// Where the log's Ed25519 key lives, for messages.
@@ -601,17 +683,7 @@ impl Store {
         } else {
             None
         };
-        let keys_text = read_secret(&dir.join(Self::KEYS))?;
-        let keys: KeysFile =
-            serde_json::from_str(&keys_text).map_err(|e| format!("keys.json: {e}"))?;
-        let ed = LazyKey::new(keys.ed25519_source()?)?;
-        let key_location = ed.describe();
-        let signer =
-            HybridCheckpointSigner::with_ed25519(Box::new(ed), &*parse_seed(&keys.mldsa_seed)?);
-        drop(zeroize::Zeroizing::new(keys.mldsa_seed));
-        if let Some(seed) = keys.ed25519_seed {
-            drop(zeroize::Zeroizing::new(seed));
-        }
+        let (signer, key_location) = KeysFile::load(&dir.join(Self::KEYS))?;
         let mut torn = Vec::new();
         let mut read = |name: &str| -> Result<Vec<String>, String> {
             let path = dir.join(name);
@@ -631,6 +703,7 @@ impl Store {
         // Checkpoints first, then events: a writer appends events before the
         // checkpoint that covers them, so a concurrent reader never sees a
         // checkpoint for events it has not read.
+        let an_lines = read(Self::ANCHORS)?;
         let cs_lines = read(Self::COSIGS)?;
         let cp_lines = read(Self::CHECKPOINTS)?;
         let ev_lines = read(Self::EVENTS)?;
@@ -645,6 +718,7 @@ impl Store {
             records: Vec::new(),
             checkpoints: Vec::new(),
             cosigs: Vec::new(),
+            anchors: Vec::new(),
             tracker: Tracker::default(),
             replay_problems: Vec::new(),
             torn,
@@ -662,6 +736,10 @@ impl Store {
             s.cosigs
                 .push(serde_json::from_str(l).map_err(|e| parse(Self::COSIGS, i, e))?);
         }
+        for (i, l) in an_lines.iter().enumerate() {
+            s.anchors
+                .push(serde_json::from_str(l).map_err(|e| parse(Self::ANCHORS, i, e))?);
+        }
         if write {
             for t in s.torn.clone() {
                 s.append_ledger_event(
@@ -670,15 +748,128 @@ impl Store {
                     &serde_json::json!({ "detail": t }).to_string(),
                 )?;
             }
+            s.finish_rotation()?;
         }
         Ok(s)
+    }
+
+    /// Complete a key rotation interrupted by a crash (`keys.next.json`
+    /// present). If the rotation was logged, the old key signs its handover
+    /// checkpoint (if it has not yet) and the new key takes over. If it was
+    /// not logged, the new key was never used or published: it is removed.
+    fn finish_rotation(&mut self) -> Result<(), String> {
+        let next_path = self.dir.join(Self::NEXT_KEYS);
+        if !next_path.exists() {
+            return Ok(());
+        }
+        let (next, location) = KeysFile::load(&next_path)?;
+        let logged = self
+            .tracker
+            .rotations
+            .last()
+            .map(|(_, w)| w.to_rotation())
+            .transpose()?
+            .filter(|r| r.new_key_id() == next.key_id());
+        let Some(r) = logged else {
+            std::fs::remove_file(&next_path)
+                .map_err(|e| format!("{}: {e}", next_path.display()))?;
+            crate::fsutil::sync_parent(&next_path);
+            return Ok(());
+        };
+        if r.old_key_id() != self.key_id() {
+            return Err("keys.next.json: the logged rotation does not start from keys.json".into());
+        }
+        if !self
+            .checkpoints
+            .iter()
+            .any(|c| c.checkpoint.counter == r.handover_counter)
+        {
+            self.checkpoint()?;
+        }
+        self.promote(next, location)
+    }
+
+    /// Make the successor key the log key: `keys.next.json` replaces
+    /// `keys.json` in one rename (the old seeds are gone with it).
+    fn promote(&mut self, next: HybridCheckpointSigner, location: String) -> Result<(), String> {
+        let from = self.dir.join(Self::NEXT_KEYS);
+        let to = self.dir.join(Self::KEYS);
+        std::fs::rename(&from, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+        crate::fsutil::sync_parent(&to);
+        self.signer = next;
+        self.key_location = location;
+        Ok(())
+    }
+
+    /// Rotate the log key. The old key and a new one (fresh seeds, or with
+    /// `hsm` a new key inside that PKCS#11 token) both sign a
+    /// [`KeyRotation`]; it is logged; the old key signs one last checkpoint
+    /// covering it; then the new key replaces the old one in `keys.json`.
+    /// A crash at any point is completed (or undone, if nothing was logged
+    /// yet) the next time the store is opened for writing.
+    pub fn rotate_key(&mut self, hsm: Option<(&str, &str, &str)>) -> Result<KeyRotation, String> {
+        if self._lock.is_none() {
+            return Err("open the store for writing to rotate its key".into());
+        }
+        let next_path = self.dir.join(Self::NEXT_KEYS);
+        if next_path.exists() {
+            return Err("a key rotation is already in progress".into());
+        }
+        let handover = match self.checkpoints.last() {
+            Some(c) => c
+                .checkpoint
+                .counter
+                .checked_add(1)
+                .ok_or("checkpoint counter exhausted")?,
+            None => 1,
+        };
+        if self.schedule().key_at(handover) != self.key_id() {
+            return Err("keys.json does not hold the log key in force".into());
+        }
+        KeysFile::generate(hsm)?.write_new(&next_path)?;
+        let prepared = KeysFile::load(&next_path).and_then(|(next, location)| {
+            let r = self.signer.sign_rotation(&next, handover)?;
+            Ok((next, location, r))
+        });
+        let (next, location, r) = match prepared {
+            Ok(x) => x,
+            Err(e) => {
+                // nothing was logged: the new key was never used
+                let _ = std::fs::remove_file(&next_path);
+                return Err(e);
+            }
+        };
+        let payload = serde_json::to_string(&WireKeyRotation::from_rotation(&r))
+            .map_err(|e| e.to_string())?;
+        self.append_ledger_event(EV_KEY_ROTATED, "warn", &payload)?;
+        self.checkpoint()?;
+        self.promote(next, location)?;
+        Ok(r)
+    }
+
+    /// Which key must sign each checkpoint: the first key, then each
+    /// logged successor after its handover.
+    pub fn schedule(&self) -> KeySchedule {
+        self.tracker
+            .schedule
+            .clone()
+            .unwrap_or_else(|| KeySchedule::new(self.key_id()))
+    }
+
+    /// Every logged key rotation, oldest first.
+    pub fn key_rotations(&self) -> Vec<WireKeyRotation> {
+        self.tracker
+            .rotations
+            .iter()
+            .map(|(_, w)| w.clone())
+            .collect()
     }
 
     /// Re-run the admission rules over a stored record.
     fn replay(&mut self, i: usize, rec: Record) {
         let e: Event = (&rec.event).into();
         if e.tenant_id == LEDGER_ID && e.host_id == LEDGER_ID {
-            if let Err(p) = self.tracker.apply_ledger_event(&e) {
+            if let Err(p) = self.tracker.apply_ledger_event(&e, i) {
                 self.replay_problems.push(format!("event {i}: {p}"));
             }
         } else {
@@ -707,7 +898,7 @@ impl Store {
         append_line(&self.dir.join(Self::EVENTS), &line)?;
         let e: Event = (&rec.event).into();
         if e.tenant_id == LEDGER_ID {
-            self.tracker.apply_ledger_event(&e)?;
+            self.tracker.apply_ledger_event(&e, self.ledger.size())?;
         } else {
             self.tracker.apply(&e, rec.auth.as_ref(), true);
         }
@@ -906,6 +1097,15 @@ impl Store {
         let ts = prev
             .as_ref()
             .map_or(now_secs(), |p| p.timestamp.max(now_secs()));
+        let schedule = self.schedule();
+        if schedule.key_at(counter) != self.key_id() {
+            return Err(format!(
+                "checkpoint {counter} must be signed by key {}, but keys.json holds {}: \
+                 a key rotation is unfinished (open the store for writing to finish it)",
+                to_hex(&schedule.key_at(counter)),
+                to_hex(&self.key_id())
+            ));
+        }
         let signed = self
             .signer
             .try_sign(self.ledger.checkpoint_hybrid(counter, ts))
@@ -915,8 +1115,13 @@ impl Store {
             if size > self.ledger.size() {
                 return Err("the store is shorter than its last checkpoint (truncated?)".into());
             }
-            check_progression(p, &signed.checkpoint, &self.ledger.consistency_proof(size))
-                .map_err(|e| format!("refusing to sign: {e:?} against the previous checkpoint"))?;
+            check_progression_with(
+                &schedule,
+                p,
+                &signed.checkpoint,
+                &self.ledger.consistency_proof(size),
+            )
+            .map_err(|e| format!("refusing to sign: {e:?} against the previous checkpoint"))?;
         }
         let sc = StoredCheckpoint::from_hybrid(&signed);
         let line = serde_json::to_string(&sc).map_err(|e| e.to_string())?;
@@ -1005,6 +1210,16 @@ impl Store {
                 .map(|c| c.cosignature.clone())
                 .collect(),
             trusted_witnesses: None,
+            key_rotations: self.key_rotations(),
+            anchors: self
+                .anchors
+                .iter()
+                .filter(|a| a.counter == sc.checkpoint.counter)
+                .map(|a| WireAnchor {
+                    token: a.token.clone(),
+                })
+                .collect(),
+            trusted_tsa: None,
         })
     }
 
@@ -1043,6 +1258,31 @@ impl Store {
         Ok(true)
     }
 
+    /// Store a time-stamp token for a checkpoint. The caller has verified it
+    /// (`mnz-anchor add`); this checks only that the checkpoint exists and
+    /// that the token is hex. Returns false if it is already stored.
+    pub fn add_anchor(&mut self, a: StoredAnchor) -> Result<bool, String> {
+        if !self
+            .checkpoints
+            .iter()
+            .any(|s| s.checkpoint.counter == a.counter)
+        {
+            return Err(format!("no checkpoint with counter {}", a.counter));
+        }
+        let token = to_hex(&from_hex(&a.token)?);
+        let a = StoredAnchor {
+            counter: a.counter,
+            token,
+        };
+        if self.anchors.contains(&a) {
+            return Ok(false);
+        }
+        let line = serde_json::to_string(&a).map_err(|e| e.to_string())?;
+        append_line(&self.dir.join(Self::ANCHORS), &line)?;
+        self.anchors.push(a);
+        Ok(true)
+    }
+
     /// Registered hosts that have sent nothing (not even a heartbeat) for
     /// more than `max_silence` seconds, judged by the ledger's own clock.
     /// Returns (tenant, host, seconds silent).
@@ -1061,6 +1301,46 @@ impl Store {
         out
     }
 
+    /// Key rotations: keys.json holds the key in force, and each rotation is
+    /// covered by its handover checkpoint (the old key's last) once the new
+    /// key has signed anything.
+    fn verify_rotations(&self, schedule: &KeySchedule, r: &mut StoreReport) {
+        let pending = self.dir.join(Self::NEXT_KEYS).exists();
+        if schedule.current() != self.key_id() {
+            if pending {
+                r.warnings.push(
+                    "a key rotation is unfinished (keys.next.json); open the store for writing to finish it"
+                        .into(),
+                );
+            } else {
+                r.problems.push(
+                    "keys.json does not hold the log key that the logged rotations put in force"
+                        .into(),
+                );
+            }
+        } else if pending {
+            r.warnings.push(
+                "keys.next.json is present but no rotation to it is logged; it is removed when the store is opened for writing"
+                    .into(),
+            );
+        }
+        for (idx, w) in &self.tracker.rotations {
+            let h = w.handover_counter;
+            if !self.checkpoints.iter().any(|c| c.checkpoint.counter > h) {
+                continue; // the new key has not signed yet
+            }
+            let sealed = self
+                .checkpoints
+                .iter()
+                .any(|c| c.checkpoint.counter == h && c.checkpoint.size > *idx as u64);
+            if !sealed {
+                r.problems.push(format!(
+                    "the key rotation logged as event {idx} is not covered by checkpoint {h}, the old key's last"
+                ));
+            }
+        }
+    }
+
     /// Check the whole store: every record against the admission rules,
     /// every checkpoint's signatures, key, prefix root and chain tip, the
     /// progression between consecutive checkpoints, and every cosignature.
@@ -1074,7 +1354,7 @@ impl Store {
         r.warnings.extend(self.torn.iter().cloned());
         let leaves = self.ledger.leaves();
         let tips = self.ledger.chain_tips();
-        let key_id = self.key_id();
+        let schedule = self.schedule();
         let mut prev: Option<Checkpoint> = None;
         for sc in &self.checkpoints {
             let c = sc.checkpoint.counter;
@@ -1085,9 +1365,9 @@ impl Store {
                     continue;
                 }
             };
-            if cp.key_id != key_id {
+            if cp.key_id != schedule.key_at(cp.counter) {
                 r.problems.push(format!(
-                    "checkpoint {c}: signed by a key that is not this store's key"
+                    "checkpoint {c}: signed by a key that is not this store's key at that counter"
                 ));
             }
             match usize::try_from(cp.size) {
@@ -1114,7 +1394,7 @@ impl Store {
                     }
                     _ => Vec::new(),
                 };
-                if let Err(e) = check_progression(p, &cp, &proof) {
+                if let Err(e) = check_progression_with(&schedule, p, &cp, &proof) {
                     r.problems.push(format!(
                         "checkpoint {c} does not follow checkpoint {}: {e:?}",
                         p.counter
@@ -1122,6 +1402,19 @@ impl Store {
                 }
             }
             prev = Some(cp);
+        }
+        self.verify_rotations(&schedule, &mut r);
+        for a in &self.anchors {
+            if !self
+                .checkpoints
+                .iter()
+                .any(|s| s.checkpoint.counter == a.counter)
+            {
+                r.problems.push(format!(
+                    "timestamp anchor for checkpoint {}, which does not exist",
+                    a.counter
+                ));
+            }
         }
         for cs in &self.cosigs {
             let ok = self
@@ -1611,6 +1904,50 @@ mod tests {
     }
 
     #[test]
+    fn anchors_attach_only_to_existing_checkpoints() {
+        let d = tmpdir("anchors");
+        Store::init(&d).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        s.checkpoint().unwrap();
+        s.checkpoint().unwrap();
+        let a = |counter: u64, token: &str| StoredAnchor {
+            counter,
+            token: token.into(),
+        };
+        // no checkpoint 3 (two others exist): refused, nothing stored
+        let e = s.add_anchor(a(3, "3000")).unwrap_err();
+        assert!(e.contains("no checkpoint"), "{e}");
+        assert!(s.add_anchor(a(1, "zz")).is_err(), "not hex");
+        assert_eq!(s.add_anchor(a(2, "30AB")), Ok(true));
+        // the same token again (any hex case) is not stored twice
+        assert_eq!(s.add_anchor(a(2, "30ab")), Ok(false));
+        drop(s);
+        let s = Store::open(&d, false).unwrap();
+        assert_eq!(s.anchors, vec![a(2, "30ab")]);
+        assert!(s.verify().problems.is_empty(), "{:?}", s.verify().problems);
+        // an anchor for a missing checkpoint written into the file by hand
+        // is reported by verify
+        drop(s);
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(d.join(Store::ANCHORS))
+            .unwrap();
+        std::io::Write::write_all(
+            &mut f,
+            format!("{}\n", serde_json::to_string(&a(9, "3000")).unwrap()).as_bytes(),
+        )
+        .unwrap();
+        drop(f);
+        let s = Store::open(&d, false).unwrap();
+        let p = s.verify().problems;
+        assert!(
+            p.iter()
+                .any(|x| x.contains("checkpoint 9, which does not exist")),
+            "{p:?}"
+        );
+    }
+
+    #[test]
     fn verify_survives_truncation_below_several_checkpoints() {
         let d = tmpdir("trunc2");
         Store::init(&d).unwrap();
@@ -1820,5 +2157,345 @@ mod tests {
         let e = s.checkpoint().unwrap_err();
         assert!(e.contains("PKCS#11"), "{e}");
         assert!(s.checkpoints().is_empty()); // nothing half-written
+    }
+
+    fn accepted(s: &mut Store, seed: &[u8; 32], seq: u64) {
+        assert_eq!(
+            s.submit(&signed_line(seed, 0, seq, "log.line", "x"), true)
+                .unwrap(),
+            Outcome::Accepted { gap: None }
+        );
+    }
+
+    fn rotation_payload(r: &KeyRotation) -> String {
+        serde_json::to_string(&WireKeyRotation::from_rotation(r)).unwrap()
+    }
+
+    #[test]
+    fn log_key_rotation_end_to_end() {
+        use crate::bundle::verify_bundle;
+        let d = tmpdir("rotate");
+        Store::init(&d).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        let agent = [5u8; 32];
+        s.register_host("acme", "web-1", &to_hex(&agent_public_key(&agent)))
+            .unwrap();
+        accepted(&mut s, &agent, 0);
+        let c1 = s.checkpoint().unwrap();
+        let (k1, pin1) = s.public_keys();
+        let (old, _) = KeysFile::load(&d.join("keys.json")).unwrap();
+        let r = s.rotate_key(None).unwrap();
+        assert_eq!((r.handover_counter, r.old_key_id()), (2, k1));
+        assert_eq!(r.new_key_id(), s.key_id());
+        assert!(!d.join("keys.next.json").exists());
+        // checkpoint 2 is the old key's last, and it covers the rotation
+        let c2 = s.checkpoints()[1].clone();
+        assert_eq!(
+            (c2.checkpoint.counter, c2.checkpoint.key_id),
+            (2, to_hex(&k1))
+        );
+        assert_eq!(c2.checkpoint.size as usize, s.ledger.size());
+        accepted(&mut s, &agent, 1);
+        let c3 = s.checkpoint().unwrap();
+        assert_eq!(c3.checkpoint.key_id, to_hex(&s.key_id()));
+        let rep = s.verify();
+        assert!(
+            rep.problems.is_empty() && rep.warnings.is_empty(),
+            "{rep:?}"
+        );
+
+        // an auditor that pinned the first key follows the rotation
+        let mut b = s.prove(None, Some(1), Some(c1.checkpoint.size)).unwrap();
+        assert_eq!(b.key_rotations.len(), 1);
+        b.trusted_keys = Some(pin1.clone());
+        let v = verify_bundle(&b);
+        assert!(v.overall_ok, "{v:?}");
+        assert_eq!(
+            (v.rotations_ok, v.key_pin_ok, v.rotations_followed),
+            (Some(true), Some(true), 1)
+        );
+        // either pinned half alone is enough to follow
+        for (e, m) in [(true, false), (false, true)] {
+            let mut x = b.clone();
+            x.trusted_keys = Some(WireTrustedKeys {
+                ed25519: pin1.ed25519.clone().filter(|_| e),
+                mldsa: pin1.mldsa.clone().filter(|_| m),
+            });
+            assert!(verify_bundle(&x).overall_ok);
+        }
+        // without the rotations, the old pin does not match
+        let mut x = b.clone();
+        x.key_rotations.clear();
+        let v = verify_bundle(&x);
+        assert!(!v.overall_ok && v.key_pin_ok == Some(false) && v.rotations_ok.is_none());
+        // a tampered rotation fails the bundle, pinned or not
+        let mut x = b.clone();
+        x.key_rotations[0].handover_counter = 3;
+        x.trusted_keys = None;
+        let v = verify_bundle(&x);
+        assert!(!v.overall_ok && v.rotations_ok == Some(false), "{v:?}");
+        // a pin outside the chain fails, and says which half
+        let mut x = b.clone();
+        x.trusted_keys = Some(WireTrustedKeys {
+            ed25519: Some(to_hex(&[9u8; 32])),
+            mldsa: None,
+        });
+        let v = verify_bundle(&x);
+        assert!(!v.overall_ok && v.key_pin_ok == Some(false));
+        assert!(v
+            .notes
+            .iter()
+            .any(|n| n.contains("ed25519 public key does not match")));
+        assert!(!v
+            .notes
+            .iter()
+            .any(|n| n.contains("ML-DSA public key does not match")));
+        // the old key's own checkpoints verify under the old pin
+        let mut x = s.prove(Some(2), None, None).unwrap();
+        x.trusted_keys = Some(pin1.clone());
+        let v = verify_bundle(&x);
+        assert!(v.overall_ok && v.rotations_followed == 0, "{v:?}");
+        // the new key's pin does not vouch for them
+        x.trusted_keys = Some(s.public_keys().1);
+        assert!(!verify_bundle(&x).overall_ok);
+
+        // the retired key signs after its handover: bundles and verify fail
+        let late = old
+            .try_sign(s.ledger.checkpoint_hybrid(4, now_secs()))
+            .unwrap();
+        let late = StoredCheckpoint::from_hybrid(&late);
+        let mut x = b.clone();
+        x.checkpoint = late.checkpoint.clone();
+        x.signatures = late.signatures.clone();
+        (x.inclusion, x.consistency) = (None, None);
+        let v = verify_bundle(&x);
+        assert!(!v.overall_ok && v.rotations_ok == Some(false), "{v:?}");
+        append_line(
+            &d.join("checkpoints.jsonl"),
+            &serde_json::to_string(&late).unwrap(),
+        )
+        .unwrap();
+        drop(s);
+        let rep = Store::open(&d, false).unwrap().verify();
+        assert!(
+            rep.problems
+                .iter()
+                .any(|p| p.contains("checkpoint 4: signed by a key that is not this store's key")),
+            "{rep:?}"
+        );
+    }
+
+    #[test]
+    fn rotations_chain_and_survive_reopening() {
+        let d = tmpdir("rotate2");
+        Store::init(&d).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        let (k1, pin1) = s.public_keys();
+        // before any checkpoint, the handover is checkpoint 1
+        assert_eq!(s.rotate_key(None).unwrap().handover_counter, 1);
+        let (_, pin2) = s.public_keys();
+        s.checkpoint().unwrap();
+        assert_eq!(s.rotate_key(None).unwrap().handover_counter, 3);
+        s.checkpoint().unwrap();
+        drop(s);
+        let mut s = Store::open(&d, false).unwrap();
+        let sched = s.schedule();
+        assert_eq!(
+            (sched.first(), sched.rotations(), sched.current()),
+            (k1, 2, s.key_id())
+        );
+        assert_eq!(s.key_rotations().len(), 2);
+        assert!(s.verify().problems.is_empty());
+        let mut b = s.prove(None, None, None).unwrap();
+        b.trusted_keys = Some(pin1.clone());
+        let v = crate::bundle::verify_bundle(&b);
+        assert!(v.overall_ok && v.rotations_followed == 2, "{v:?}");
+        // checkpoint 3 is the second key's last (its handover): from the
+        // first key that is exactly one rotation, not two
+        let mut b = s.prove(Some(3), None, None).unwrap();
+        b.trusted_keys = Some(pin1);
+        let v = crate::bundle::verify_bundle(&b);
+        assert!(v.overall_ok && v.rotations_followed == 1, "{v:?}");
+        // pinned to the middle key, the latest checkpoint is one rotation on
+        let mut b = s.prove(None, None, None).unwrap();
+        b.trusted_keys = Some(pin2);
+        let v = crate::bundle::verify_bundle(&b);
+        assert!(v.overall_ok && v.rotations_followed == 1, "{v:?}");
+        // read-only stores cannot rotate
+        assert!(s.rotate_key(None).unwrap_err().contains("for writing"));
+    }
+
+    #[test]
+    fn interrupted_rotations_are_finished_or_undone() {
+        // (a) crashed before the rotation was logged: the unused key goes
+        let d = tmpdir("rot-crash-a");
+        Store::init(&d).unwrap();
+        let next_path = d.join("keys.next.json");
+        let k1 = Store::open(&d, false).unwrap().key_id();
+        KeysFile::generate(None)
+            .unwrap()
+            .write_new(&next_path)
+            .unwrap();
+        let rep = Store::open(&d, false).unwrap().verify();
+        assert!(rep
+            .warnings
+            .iter()
+            .any(|w| w.contains("no rotation to it is logged")));
+        assert!(rep.problems.is_empty());
+        let s = Store::open(&d, true).unwrap();
+        assert!(!next_path.exists());
+        assert_eq!(s.key_id(), k1);
+        drop(s);
+
+        // (b) crashed after logging it, before the handover checkpoint
+        let d = tmpdir("rot-crash-b");
+        Store::init(&d).unwrap();
+        let next_path = d.join("keys.next.json");
+        let mut s = Store::open(&d, true).unwrap();
+        s.checkpoint().unwrap();
+        let k1 = s.key_id();
+        KeysFile::generate(None)
+            .unwrap()
+            .write_new(&next_path)
+            .unwrap();
+        let (next, _) = KeysFile::load(&next_path).unwrap();
+        let k2 = next.key_id();
+        let r = s.signer.sign_rotation(&next, 2).unwrap();
+        s.append_ledger_event(EV_KEY_ROTATED, "warn", &rotation_payload(&r))
+            .unwrap();
+        drop(s);
+        let rep = Store::open(&d, false).unwrap().verify();
+        assert!(rep.problems.is_empty(), "{rep:?}");
+        assert!(rep.warnings.iter().any(|w| w.contains("unfinished")));
+        let mut s = Store::open(&d, true).unwrap();
+        assert_eq!(s.key_id(), k2);
+        assert!(!next_path.exists());
+        assert_eq!(s.checkpoints().len(), 2);
+        assert_eq!(s.checkpoints()[1].checkpoint.key_id, to_hex(&k1));
+        s.checkpoint().unwrap();
+        assert!(s.verify().problems.is_empty());
+        drop(s);
+
+        // (c) crashed after the handover checkpoint, before keys.json moved
+        let d = tmpdir("rot-crash-c");
+        Store::init(&d).unwrap();
+        let next_path = d.join("keys.next.json");
+        let mut s = Store::open(&d, true).unwrap();
+        KeysFile::generate(None)
+            .unwrap()
+            .write_new(&next_path)
+            .unwrap();
+        let (next, _) = KeysFile::load(&next_path).unwrap();
+        let k2 = next.key_id();
+        let r = s.signer.sign_rotation(&next, 1).unwrap();
+        s.append_ledger_event(EV_KEY_ROTATED, "warn", &rotation_payload(&r))
+            .unwrap();
+        s.checkpoint().unwrap();
+        // the next checkpoint needs the new key, which keys.json lacks
+        let e = s.checkpoint().unwrap_err();
+        assert!(e.contains("unfinished"), "{e}");
+        drop(s);
+        let mut s = Store::open(&d, true).unwrap();
+        assert_eq!((s.key_id(), s.checkpoints().len()), (k2, 1));
+        s.checkpoint().unwrap();
+        assert!(s.verify().problems.is_empty());
+        // one rotation at a time
+        KeysFile::generate(None)
+            .unwrap()
+            .write_new(&next_path)
+            .unwrap();
+        assert!(s.rotate_key(None).unwrap_err().contains("in progress"));
+    }
+
+    #[test]
+    fn verify_catches_bad_rotations_and_a_swapped_key_file() {
+        // the handover checkpoint was signed before the rotation was logged
+        let d = tmpdir("rot-unsealed");
+        Store::init(&d).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        s.checkpoint().unwrap();
+        let next_path = d.join("keys.next.json");
+        KeysFile::generate(None)
+            .unwrap()
+            .write_new(&next_path)
+            .unwrap();
+        let (next, loc) = KeysFile::load(&next_path).unwrap();
+        let r = s.signer.sign_rotation(&next, 1).unwrap();
+        s.append_ledger_event(EV_KEY_ROTATED, "warn", &rotation_payload(&r))
+            .unwrap();
+        s.promote(next, loc).unwrap();
+        // not yet a problem: the new key has signed nothing
+        assert!(s.verify().problems.is_empty());
+        s.checkpoint().unwrap();
+        let rep = s.verify();
+        assert!(
+            rep.problems
+                .iter()
+                .any(|p| p.contains("is not covered by checkpoint 1")),
+            "{rep:?}"
+        );
+        drop(s);
+
+        // keys.json replaced by an unrelated key after a rotation
+        let d = tmpdir("rot-swapped");
+        Store::init(&d).unwrap();
+        Store::open(&d, true).unwrap().rotate_key(None).unwrap();
+        std::fs::remove_file(d.join("keys.json")).unwrap();
+        KeysFile::generate(None)
+            .unwrap()
+            .write_new(&d.join("keys.json"))
+            .unwrap();
+        let rep = Store::open(&d, false).unwrap().verify();
+        assert!(
+            rep.problems
+                .iter()
+                .any(|p| p.contains("keys.json does not hold")),
+            "{rep:?}"
+        );
+
+        // a rotation between two keys this log never had
+        let d = tmpdir("rot-foreign");
+        Store::init(&d).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        s.checkpoint().unwrap();
+        let x = HybridCheckpointSigner::from_seeds(&[7; 32], &[8; 32]);
+        let y = HybridCheckpointSigner::from_seeds(&[9; 32], &[10; 32]);
+        let r = x.sign_rotation(&y, 5).unwrap();
+        s.append_ledger_event(EV_KEY_ROTATED, "warn", &rotation_payload(&r))
+            .unwrap();
+        assert!(s
+            .checkpoint()
+            .unwrap_err()
+            .contains("must be signed by key"));
+        let rep = s.verify();
+        assert!(
+            rep.problems
+                .iter()
+                .any(|p| p.contains("checkpoint 1: signed by a key")),
+            "{rep:?}"
+        );
+        assert!(rep
+            .problems
+            .iter()
+            .any(|p| p.contains("keys.json does not hold")));
+        // a second rotation must chain from the first
+        let r = x.sign_rotation(&y, 6).unwrap();
+        assert!(s
+            .append_ledger_event(EV_KEY_ROTATED, "warn", &rotation_payload(&r))
+            .unwrap_err()
+            .contains("does not start from the current"));
+        drop(s);
+
+        // a malformed rotation event is reported on replay
+        let d = tmpdir("rot-garbage");
+        Store::init(&d).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        assert!(s.append_ledger_event(EV_KEY_ROTATED, "warn", "{}").is_err());
+        drop(s);
+        let rep = Store::open(&d, false).unwrap().verify();
+        assert!(
+            rep.problems.iter().any(|p| p.contains("bad key rotation")),
+            "{rep:?}"
+        );
     }
 }

@@ -193,6 +193,126 @@ pub struct WireTrustedKeys {
     pub mldsa: Option<String>,
 }
 
+/// A log key handing over to its successor (see [`crate::KeyRotation`]):
+/// each side's public keys and its signatures over the statement.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WireKeyRotation {
+    pub version: u64,
+    pub alg: String,
+    pub handover_counter: u64,
+    pub old_key: WireSignatures,
+    pub new_key: WireSignatures,
+}
+
+fn wire_pair(ed: &[u8; 32], ed_sig: &[u8; 64], ml: &[u8], ml_sig: &[u8]) -> WireSignatures {
+    WireSignatures {
+        ed25519: Some(WireEd25519 {
+            public_key: to_hex(ed),
+            signature: to_hex(ed_sig),
+        }),
+        mldsa: Some(WireMlDsa {
+            public_key: to_hex(ml),
+            signature: to_hex(ml_sig),
+        }),
+    }
+}
+
+type ParsedPair = ([u8; 32], [u8; 64], Vec<u8>, Vec<u8>);
+
+fn parse_pair(w: &WireSignatures, which: &str) -> Result<ParsedPair, String> {
+    let ed = w
+        .ed25519
+        .as_ref()
+        .ok_or_else(|| format!("{which} key: missing Ed25519"))?;
+    let ml = w
+        .mldsa
+        .as_ref()
+        .ok_or_else(|| format!("{which} key: missing ML-DSA"))?;
+    let sig: [u8; 64] = from_hex(&ed.signature)?
+        .try_into()
+        .map_err(|_| format!("{which} key: Ed25519 signature must be 64 bytes"))?;
+    Ok((
+        hash32(&ed.public_key)?,
+        sig,
+        from_hex(&ml.public_key)?,
+        from_hex(&ml.signature)?,
+    ))
+}
+
+impl WireKeyRotation {
+    pub fn from_rotation(r: &crate::KeyRotation) -> Self {
+        WireKeyRotation {
+            version: r.version,
+            alg: r.alg.clone(),
+            handover_counter: r.handover_counter,
+            old_key: wire_pair(
+                &r.old_ed25519,
+                &r.old_sig_ed25519,
+                &r.old_mldsa,
+                &r.old_sig_mldsa,
+            ),
+            new_key: wire_pair(
+                &r.new_ed25519,
+                &r.new_sig_ed25519,
+                &r.new_mldsa,
+                &r.new_sig_mldsa,
+            ),
+        }
+    }
+
+    /// Parse only; call `verify()` on the result.
+    pub fn to_rotation(&self) -> Result<crate::KeyRotation, String> {
+        let (old_ed25519, old_sig_ed25519, old_mldsa, old_sig_mldsa) =
+            parse_pair(&self.old_key, "old")?;
+        let (new_ed25519, new_sig_ed25519, new_mldsa, new_sig_mldsa) =
+            parse_pair(&self.new_key, "new")?;
+        Ok(crate::KeyRotation {
+            version: self.version,
+            alg: self.alg.clone(),
+            old_ed25519,
+            old_mldsa,
+            new_ed25519,
+            new_mldsa,
+            handover_counter: self.handover_counter,
+            old_sig_ed25519,
+            old_sig_mldsa,
+            new_sig_ed25519,
+            new_sig_mldsa,
+        })
+    }
+
+    /// Parse and verify.
+    pub fn verified(&self) -> Result<crate::KeyRotation, String> {
+        let r = self.to_rotation()?;
+        if !r.verify() {
+            return Err("key rotation signatures do not verify".into());
+        }
+        Ok(r)
+    }
+}
+
+/// Follow a chain of rotations: each must verify and start where the
+/// previous one ended. Returns the schedule (starting at the first
+/// rotation's old key) and the parsed rotations.
+pub fn rotation_chain(
+    rotations: &[WireKeyRotation],
+) -> Result<(crate::KeySchedule, Vec<crate::KeyRotation>), String> {
+    let first = rotations.first().ok_or("no key rotations")?;
+    let first = first.to_rotation()?;
+    let mut s = crate::KeySchedule::new(first.old_key_id());
+    let mut out = Vec::with_capacity(rotations.len());
+    for (i, w) in rotations.iter().enumerate() {
+        let r = w
+            .to_rotation()
+            .map_err(|e| format!("key rotation {}: {e}", i + 1))?;
+        s.push(&r)
+            .map_err(|e| format!("key rotation {}: {e}", i + 1))?;
+        out.push(r);
+    }
+    Ok((s, out))
+}
+
 /// A witness countersignature over the bundle's checkpoint
 /// (`SHIELD-v1-WITNESS` || checkpoint signing bytes, Ed25519).
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
@@ -230,7 +350,36 @@ pub struct Bundle {
     /// Optional witness policy; when present it must be met.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trusted_witnesses: Option<WireTrustedWitnesses>,
+    /// The log's key rotations, oldest first, so a verifier that pinned an
+    /// earlier key can follow the chain to the key that signed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_rotations: Vec<WireKeyRotation>,
+    /// RFC 3161 time-stamp tokens over this checkpoint (external anchors).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anchors: Vec<WireAnchor>,
+    /// Optional TSA pinning; when present, an anchor from one of these TSAs
+    /// must verify.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_tsa: Option<WireTrustedTsa>,
 }
+
+/// An RFC 3161 time-stamp token (DER, hex) over the bundle's checkpoint.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WireAnchor {
+    pub token: String,
+}
+
+/// TSA root certificates (DER, hex) an auditor trusts for anchors.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WireTrustedTsa {
+    pub roots: Vec<String>,
+}
+
+/// A checkpoint may claim a time at most this much later than the TSA's
+/// stamp over it (clock skew): it cannot have been stamped before it existed.
+pub const ANCHOR_MAX_SKEW_SECS: u64 = 300;
 
 impl Bundle {
     pub fn to_json(&self) -> String {
@@ -256,8 +405,18 @@ pub struct VerifyReport {
     pub key_id_ok: Option<bool>,
     /// The witness policy (`trusted_witnesses`) is met.
     pub witness_ok: Option<bool>,
+    /// The key rotations form a valid chain that puts the checkpoint's key
+    /// in force at its counter.
+    pub rotations_ok: Option<bool>,
+    /// Rotations followed from the pinned key to the checkpoint's key.
+    pub rotations_followed: usize,
     /// Distinct trusted witnesses with a valid cosignature.
     pub witnesses_valid: usize,
+    /// An anchor from a pinned TSA verifies (`trusted_tsa`), and the
+    /// checkpoint does not claim a time after it.
+    pub anchor_ok: Option<bool>,
+    /// The earliest verified TSA time over the checkpoint (Unix seconds).
+    pub anchored_at: Option<u64>,
     pub overall_ok: bool,
     pub notes: Vec<String>,
 }
@@ -341,21 +500,80 @@ pub fn verify_bundle(b: &Bundle) -> VerifyReport {
         r.notes.push("no signatures present".into());
     }
 
+    // ---- key rotations ----
+    // When present they must form one valid chain, and that chain must put
+    // the checkpoint's key in force at its counter: a retired key signing
+    // after its own handover fails here.
+    let mut chain = None;
+    if !b.key_rotations.is_empty() {
+        match rotation_chain(&b.key_rotations) {
+            Ok((s, rots)) => {
+                let ok = s.key_at(cp.counter) == cp.key_id;
+                if !ok {
+                    r.notes.push(format!(
+                        "checkpoint {} is not signed by the key the rotations put in force (a retired key, or one outside the chain)",
+                        cp.counter
+                    ));
+                } else {
+                    chain = Some((s, rots));
+                }
+                r.rotations_ok = Some(ok);
+            }
+            Err(e) => {
+                r.rotations_ok = Some(false);
+                r.notes.push(e);
+            }
+        }
+    }
+
     // ---- key pinning ----
     if let Some(tk) = &b.trusted_keys {
-        let mut ok = true;
-        if let Some(exp) = &tk.ed25519 {
-            let got = ed.map(|e| e.public_key.to_lowercase());
-            if got.as_deref() != Some(exp.to_lowercase().as_str()) {
-                ok = false;
+        // a pin that is set must equal the key; one that is not set matches
+        let want = |pin: &Option<String>, got: &Option<String>| {
+            pin.as_ref()
+                .is_none_or(|p| got.as_deref() == Some(p.to_lowercase().as_str()))
+        };
+        let matches = |ed_hex: Option<String>, ml_hex: Option<String>| {
+            want(&tk.ed25519, &ed_hex) && want(&tk.mldsa, &ml_hex)
+        };
+        let ed_hex = ed.map(|e| e.public_key.to_lowercase());
+        let ml_hex = ml.map(|m| m.public_key.to_lowercase());
+        let mut ok = matches(ed_hex.clone(), ml_hex.clone());
+        if !ok {
+            if let Some((s, rots)) = &chain {
+                // keys in order: the first rotation's old key, then each new key
+                let k = rots
+                    .iter()
+                    .take_while(|x| cp.counter > x.handover_counter)
+                    .count();
+                debug_assert_eq!(s.key_at(cp.counter), cp.key_id);
+                let key_hex = |i: usize| {
+                    let (e, m) = if i == 0 {
+                        (&rots[0].old_ed25519, &rots[0].old_mldsa)
+                    } else {
+                        (&rots[i - 1].new_ed25519, &rots[i - 1].new_mldsa)
+                    };
+                    (Some(to_hex(e)), Some(to_hex(m)))
+                };
+                if let Some(j) = (0..k).find(|&j| {
+                    let (e, m) = key_hex(j);
+                    matches(e, m)
+                }) {
+                    ok = true;
+                    r.rotations_followed = k - j;
+                    r.notes.push(format!(
+                        "followed {} key rotation(s) from the pinned key to the key that signed",
+                        k - j
+                    ));
+                }
+            }
+        }
+        if !ok {
+            if !want(&tk.ed25519, &ed_hex) {
                 r.notes
                     .push("ed25519 public key does not match pinned key".into());
             }
-        }
-        if let Some(exp) = &tk.mldsa {
-            let got = ml.map(|m| m.public_key.to_lowercase());
-            if got.as_deref() != Some(exp.to_lowercase().as_str()) {
-                ok = false;
+            if !want(&tk.mldsa, &ml_hex) {
                 r.notes
                     .push("ML-DSA public key does not match pinned key".into());
             }
@@ -408,6 +626,9 @@ pub fn verify_bundle(b: &Bundle) -> VerifyReport {
     // ---- witness countersignatures ----
     check_witnesses(b, &cp, &mut r);
 
+    // ---- external timestamp anchors ----
+    check_anchors(b, &cp, &mut r);
+
     // ---- overall ----
     // Every check that ran must have passed, the signatures present must be
     // exactly the ones the signed alg requires, and Ed25519 (required by every
@@ -423,6 +644,8 @@ pub fn verify_bundle(b: &Bundle) -> VerifyReport {
         r.alg_ok,
         r.key_id_ok,
         r.witness_ok,
+        r.rotations_ok,
+        r.anchor_ok,
     ]
     .into_iter()
     .any(none_is_false);
@@ -432,6 +655,75 @@ pub fn verify_bundle(b: &Bundle) -> VerifyReport {
         && r.ed25519_ok == Some(true)
         && no_failures;
     r
+}
+
+/// Whether a checkpoint's claimed time is consistent with a TSA stamp over
+/// it: it may not be more than [`ANCHOR_MAX_SKEW_SECS`] after the stamp
+/// (any time before is fine: checkpoints are stamped after they are made).
+pub fn clock_agrees(claimed: u64, stamped: u64) -> bool {
+    claimed <= stamped.saturating_add(ANCHOR_MAX_SKEW_SECS)
+}
+
+fn check_anchors(b: &Bundle, cp: &Checkpoint, r: &mut VerifyReport) {
+    let Some(pinned) = &b.trusted_tsa else {
+        if !b.anchors.is_empty() {
+            r.notes.push(format!(
+                "{} timestamp anchor(s) present but no TSA root pinned; not checked",
+                b.anchors.len()
+            ));
+        }
+        return;
+    };
+    #[cfg(not(feature = "anchor"))]
+    {
+        let _ = (pinned, cp);
+        r.notes
+            .push("this build cannot check timestamp anchors (feature `anchor`)".into());
+        r.anchor_ok = Some(false);
+    }
+    #[cfg(feature = "anchor")]
+    {
+        let roots: Result<Vec<Vec<u8>>, String> =
+            pinned.roots.iter().map(|h| from_hex(h)).collect();
+        let roots = match roots {
+            Ok(v) if !v.is_empty() => v,
+            _ => {
+                r.notes
+                    .push("trusted_tsa must list at least one root (hex DER)".into());
+                r.anchor_ok = Some(false);
+                return;
+            }
+        };
+        let mut earliest: Option<u64> = None;
+        for a in &b.anchors {
+            match from_hex(&a.token).and_then(|t| crate::anchor::verify_token(&t, cp, &roots)) {
+                Ok(s) => {
+                    r.notes
+                        .push(format!("anchored by {} at {}", s.tsa, s.gen_time));
+                    earliest = Some(earliest.map_or(s.gen_time, |e| e.min(s.gen_time)));
+                }
+                Err(e) => r.notes.push(format!("timestamp anchor refused: {e}")),
+            }
+        }
+        r.anchor_ok = Some(match earliest {
+            None => {
+                r.notes
+                    .push("no timestamp anchor from a pinned TSA verifies".into());
+                false
+            }
+            Some(t) if !clock_agrees(cp.timestamp, t) => {
+                r.notes.push(format!(
+                    "the checkpoint claims time {}, later than the TSA's stamp over it ({t}): the log's clock is wrong",
+                    cp.timestamp
+                ));
+                false
+            }
+            Some(t) => {
+                r.anchored_at = Some(t);
+                true
+            }
+        });
+    }
 }
 
 fn check_witnesses(b: &Bundle, cp: &Checkpoint, r: &mut VerifyReport) {
@@ -635,12 +927,57 @@ pub fn sample_bundle(tamper: bool) -> Bundle {
         }),
         witness_cosignatures: Vec::new(),
         trusted_witnesses: None,
+        key_rotations: Vec::new(),
+        anchors: Vec::new(),
+        trusted_tsa: None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_clock_skew_boundary() {
+        let t = 1_000_000;
+        assert!(clock_agrees(t - 5000, t));
+        assert!(clock_agrees(t, t));
+        assert!(clock_agrees(t + ANCHOR_MAX_SKEW_SECS, t));
+        assert!(!clock_agrees(t + ANCHOR_MAX_SKEW_SECS + 1, t));
+        assert!(clock_agrees(u64::MAX, u64::MAX - 1));
+    }
+
+    #[test]
+    fn a_pinned_tsa_requires_a_valid_anchor_in_every_build() {
+        // with or without the `anchor` feature: a pin with no valid anchor
+        // (or a pin naming no root) fails closed
+        for roots in [vec!["00".to_string()], vec![]] {
+            let mut b = sample_bundle(false);
+            b.trusted_tsa = Some(WireTrustedTsa { roots });
+            b.anchors = vec![WireAnchor {
+                token: "3000".into(),
+            }];
+            let r = verify_bundle(&b);
+            assert!(!r.overall_ok && r.anchor_ok == Some(false), "{r:?}");
+            assert!(r.anchored_at.is_none());
+            // an empty pin is reported as such, not as a bad token
+            #[cfg(feature = "anchor")]
+            assert_eq!(
+                b.trusted_tsa.as_ref().unwrap().roots.is_empty(),
+                r.notes.iter().any(|n| n.contains("at least one root")),
+                "{r:?}"
+            );
+        }
+        // anchors without a pinned TSA are only noted
+        let mut b = sample_bundle(false);
+        b.anchors = vec![WireAnchor { token: "00".into() }];
+        let r = verify_bundle(&b);
+        assert!(r.overall_ok && r.anchor_ok.is_none(), "{r:?}");
+        assert!(r.notes.iter().any(|n| n.contains("no TSA root pinned")));
+        // and they survive a JSON round trip
+        let back = Bundle::from_json(&b.to_json()).unwrap();
+        assert_eq!(back.anchors, b.anchors);
+    }
 
     #[test]
     fn sample_bundle_verifies() {
@@ -834,6 +1171,9 @@ mod tests {
             trusted_keys: None,
             witness_cosignatures: Vec::new(),
             trusted_witnesses: None,
+            key_rotations: Vec::new(),
+            anchors: Vec::new(),
+            trusted_tsa: None,
         };
         assert!(verify_bundle(&b).overall_ok);
         // an extra ML-DSA half on an Ed25519-only checkpoint is a mismatch
@@ -899,6 +1239,9 @@ mod tests {
             trusted_keys: None,
             witness_cosignatures: Vec::new(),
             trusted_witnesses: None,
+            key_rotations: Vec::new(),
+            anchors: Vec::new(),
+            trusted_tsa: None,
         };
         let r = verify_bundle(&b);
         assert_eq!((r.ed25519_ok, r.mldsa_ok), (Some(true), Some(true)));

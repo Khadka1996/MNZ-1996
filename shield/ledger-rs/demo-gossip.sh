@@ -8,7 +8,9 @@
 #    cannot tell (the fork grows validly from what C saw), but as soon as C
 #    gossips with A the two signed checkpoints convict the log, with evidence
 #    anyone can check offline;
-#  * an auditor who requires 2 of the 3 witnesses rejects the forked history.
+#  * an auditor who requires 2 of the 3 witnesses rejects the forked history;
+#  * the log rotates its key: witnesses and auditors pinned to the first key
+#    follow, and a copy of the OLD key used after its handover is convicted.
 #
 # Usage: ./demo-gossip.sh            (builds release binaries first)
 set -euo pipefail
@@ -130,4 +132,31 @@ EOF
 if "$B/mnz-verify" verify "$D/forged.json"; then fail "forked history accepted"; fi
 echo "forked history refused: only 1 of the 3 trusted witnesses signed it"
 
-say "demo complete: honest progress spread by gossip, the split view was convicted"
+say "8. the log rotates its key; witnesses and auditors pinned to the first key follow"
+cp -r "$D/log" "$D/log-old"       # an attacker steals the store, old key included
+"$B/mnz-ledger" rotate-key --store "$D/log" > "$D/log-keys2.json"
+echo "new key $(json "$D/log-keys2.json" key_id | cut -c1-16)... (first key $(json "$D/log-keys2.json" first_key_id | cut -c1-16)...)"
+printf 'sshd: Accepted publickey for bob\n' >> "$D/auth.log"
+events "$D/log"
+observe A "$D/log"                # A follows the rotation in the bundle
+catch_up B A                      # B follows it through gossip
+"$B/mnz-ledger" verify-store --store "$D/log"
+"$B/mnz-ledger" prove --store "$D/log" --index 5 > "$D/audit2.json"
+trust "$D/audit2.json"            # still the FIRST key's pins
+"$B/mnz-verify" verify "$D/audit2.json"
+
+say "9. ATTACK: the stolen OLD key signs after its handover: convicted"
+for i in 1 2; do
+  printf '%s\n' "{\"version\":1,\"tenant_id\":\"acme\",\"host_id\":\"db-1\",\"seq_no\":$i,\"agent_time\":$i,\"type\":\"log.line\",\"severity\":\"info\",\"payload\":\"forged $i\"}" \
+    | "$B/mnz-ledger" append --store "$D/log-old"
+  "$B/mnz-ledger" checkpoint --store "$D/log-old" > /dev/null
+done
+"$B/mnz-ledger" prove --store "$D/log-old" > "$D/stolen.json"
+set +e
+"$B/mnz-witness" observe --dir "$D/wA" "$D/stolen.json" > "$D/evidence3.json"
+rc=$?
+set -e
+[ "$rc" -eq 3 ] || fail "the retired key was not convicted (exit $rc)"
+"$B/mnz-witness" check-evidence "$D/evidence3.json"
+
+say "demo complete: honest progress spread by gossip, the split view was convicted, the key rotated safely"

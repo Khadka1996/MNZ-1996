@@ -101,7 +101,7 @@ pub fn atomic_write(path: &Path, data: &[u8], secret: bool) -> Result<(), String
     Ok(())
 }
 
-fn sync_parent(path: &Path) {
+pub(crate) fn sync_parent(path: &Path) {
     #[cfg(unix)]
     if let Some(dir) = path.parent() {
         let dir = if dir.as_os_str().is_empty() {

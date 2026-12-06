@@ -92,6 +92,11 @@ fn print_report(r: &VerifyReport) {
     eprintln!("  [{}] key-ID names the embedded keys", mark(r.key_id_ok));
     eprintln!("  [{}] Ed25519 signature", mark(r.ed25519_ok));
     eprintln!("  [{}] ML-DSA signature", mark(r.mldsa_ok));
+    eprintln!(
+        "  [{}] log key rotations ({} followed from the pinned key)",
+        mark(r.rotations_ok),
+        r.rotations_followed
+    );
     eprintln!("  [{}] pinned key match", mark(r.key_pin_ok));
     eprintln!("  [{}] inclusion proof", mark(r.inclusion_ok));
     eprintln!("  [{}] size matches checkpoint", mark(r.size_matches));
@@ -103,6 +108,13 @@ fn print_report(r: &VerifyReport) {
         "  [{}] witness cosignatures ({} trusted, valid)",
         mark(r.witness_ok),
         r.witnesses_valid
+    );
+    eprintln!(
+        "  [{}] timestamp anchor{}",
+        mark(r.anchor_ok),
+        r.anchored_at
+            .map(|t| format!(" (TSA time {t})"))
+            .unwrap_or_default()
     );
     for n in &r.notes {
         eprintln!("      note: {n}");

@@ -34,6 +34,19 @@ webpki = { package = "rustls-webpki", version = "0.103", default-features = fals
 # crate only marshals calls. The token's library is loaded at run time from
 # the path in the key file, so nothing vendor-specific is linked in.
 cryptoki = { version = "0.12", optional = true }
+# Only for external timestamp anchors (feature `anchor`): RFC 3161 tokens
+# from a Time-Stamping Authority. Parsing uses the RustCrypto `formats`
+# crates (Tier C, latest stable releases); certificate chains and signatures
+# are checked by rustls-webpki with aws-lc-rs (Tier A, already used for TLS);
+# SHA-2 is RustCrypto's `sha2` (already in the tree via ed25519-dalek).
+cms = { version = "0.2.3", optional = true }
+x509-tsp = { version = "0.1.0", optional = true }
+x509-cert = { version = "0.2.5", default-features = false, optional = true }
+der = { version = "0.7", features = ["alloc", "oid", "derive"], optional = true }
+spki = { version = "0.7", optional = true }
+cmpv2 = { version = "0.2", optional = true }
+pki-types = { package = "rustls-pki-types", version = "1", features = ["std"], optional = true }
+sha2 = { version = "0.10", optional = true }
 
 [dev-dependencies]
 # Test-only: parses the pinned Wycheproof vectors (tests/wycheproof.rs). Same
@@ -45,7 +58,7 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem
 time = { version = "0.3", default-features = false }
 
 [features]
-default = ["bundle", "tools", "net", "hsm"]
+default = ["bundle", "tools", "net", "hsm", "anchor"]
 # The JSON verification-bundle format + the `mnz-verify` CLI. Core crypto works
 # without it (build with --no-default-features for a serde-free core).
 bundle = ["dep:serde", "dep:serde_json"]
@@ -55,6 +68,9 @@ tools = ["bundle", "dep:getrandom", "dep:zeroize"]
 net = ["tools", "dep:rustls", "dep:webpki"]
 # Log and witness Ed25519 keys inside a PKCS#11 token (HSM).
 hsm = ["tools", "dep:cryptoki"]
+# RFC 3161 timestamp anchors: requested and stored by mnz-anchor, checked
+# offline by mnz-verify against pinned TSA roots.
+anchor = ["bundle", "dep:cms", "dep:x509-tsp", "dep:x509-cert", "dep:der", "dep:spki", "dep:cmpv2", "dep:pki-types", "dep:sha2", "dep:webpki", "webpki/aws-lc-rs"]
 
 [[bin]]
 name = "mnz-verify"
@@ -80,6 +96,14 @@ required-features = ["net"]
 name = "mnz-send"
 required-features = ["net"]
 
+[[bin]]
+name = "mnz-gossip"
+required-features = ["net"]
+
+[[bin]]
+name = "mnz-anchor"
+required-features = ["tools", "anchor"]
+
 [profile.release]
 opt-level = 3
 lto = true
@@ -87,3 +111,7 @@ lto = true
 [[test]]
 name = "hsm"
 required-features = ["hsm"]
+
+[lints.rust]
+# `cargo kani` sets cfg(kani) for the formal proofs in src/proofs.rs.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

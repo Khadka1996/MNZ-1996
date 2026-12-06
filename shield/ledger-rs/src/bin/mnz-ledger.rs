@@ -4,6 +4,7 @@
 //!   mnz-ledger pubkey        --store DIR
 //!   mnz-ledger register-host --store DIR --tenant T --host H --key HEX
 //!   mnz-ledger revoke-host   --store DIR --tenant T --host H --reason TEXT
+//!   mnz-ledger rotate-key    --store DIR [--pkcs11-module LIB --pkcs11-token LABEL --pkcs11-key NEW-LABEL]
 //!   mnz-ledger append        --store DIR [--require-auth] [--checkpoint-every N]   (stdin: JSON lines)
 //!   mnz-ledger checkpoint    --store DIR
 //!   mnz-ledger prove         --store DIR [--counter C] [--index I] [--from-size M]
@@ -14,7 +15,16 @@
 //! With the `--pkcs11-*` options the log's Ed25519 key is generated inside a
 //! PKCS#11 token (HSM) and never leaves it; the PIN is read from
 //! `MNZ_PKCS11_PIN_FILE` (a mode-0600 file) or `MNZ_PKCS11_PIN`, and is only
-//! needed by commands that sign (init, checkpoint, append).
+//! needed by commands that sign (init, checkpoint, append, rotate-key).
+//!
+//! rotate-key: the old and the new key both sign a handover statement, it
+//! is logged, the old key signs one last checkpoint covering it, and the new
+//! key takes over. Witnesses and auditors that pinned the old key follow the
+//! rotation (bundles carry it).
+//!
+//! register-host, revoke-host, rotate-key and checkpoint also work while
+//! `mnz-ingest` runs on the store: they are sent over its local admin socket
+//! (STORE/admin/admin.sock) and applied by the server between events.
 //!
 //! Exit code: 0 = ok, 1 = check failed / refused, 2 = usage or I/O error.
 
@@ -22,7 +32,7 @@ use std::io::{BufRead, Read};
 use std::path::Path;
 use std::process::exit;
 
-use mnz1996_ledger::bundle::to_hex;
+use mnz1996_ledger::admin::{self, AdminPkcs11, AdminReply, AdminRequest};
 use mnz1996_ledger::cli::Args;
 use mnz1996_ledger::store::{Outcome, Store, StoredCosig, MAX_LINE};
 
@@ -33,6 +43,7 @@ USAGE:
   mnz-ledger pubkey        --store DIR
   mnz-ledger register-host --store DIR --tenant T --host H --key HEX
   mnz-ledger revoke-host   --store DIR --tenant T --host H --reason TEXT
+  mnz-ledger rotate-key    --store DIR [--pkcs11-module LIB --pkcs11-token LABEL --pkcs11-key NEW-LABEL]
   mnz-ledger append        --store DIR [--require-auth] [--checkpoint-every N]  (JSON lines on stdin)
   mnz-ledger checkpoint    --store DIR
   mnz-ledger prove         --store DIR [--counter C] [--index I] [--from-size M]
@@ -103,42 +114,47 @@ fn main() {
             );
         }
         "pubkey" => print_pubkey(&Store::open(dir, false).unwrap_or_else(|e| die(2, e))),
-        "revoke-host" => {
-            let mut s = Store::open(dir, true).unwrap_or_else(|e| die(2, e));
-            let (t, h, r) = (
-                a.req("tenant").unwrap_or_else(|e| die(2, e)),
-                a.req("host").unwrap_or_else(|e| die(2, e)),
-                a.req("reason").unwrap_or_else(|e| die(2, e)),
-            );
-            s.revoke_host(t, h, r).unwrap_or_else(|e| die(1, e));
-            match s.checkpoint() {
-                Ok(c) => eprintln!(
-                    "revoked {t}/{h}; checkpoint {} records it",
-                    c.checkpoint.counter
+        "revoke-host" => run_admin(
+            dir,
+            AdminRequest::RevokeHost {
+                tenant: a.req("tenant").unwrap_or_else(|e| die(2, e)).into(),
+                host: a.req("host").unwrap_or_else(|e| die(2, e)).into(),
+                reason: a.req("reason").unwrap_or_else(|e| die(2, e)).into(),
+            },
+        ),
+        "rotate-key" => {
+            let pkcs11 = match (
+                a.get("pkcs11-module"),
+                a.get("pkcs11-token"),
+                a.get("pkcs11-key"),
+            ) {
+                (None, None, None) => None,
+                (Some(m), Some(t), Some(k)) => Some(AdminPkcs11 {
+                    module: m.into(),
+                    token: t.into(),
+                    key: k.into(),
+                }),
+                _ => die(
+                    2,
+                    "--pkcs11-module, --pkcs11-token and --pkcs11-key go together",
                 ),
-                Err(e) => die(2, format!("revoked {t}/{h}, but checkpoint failed: {e}")),
-            }
+            };
+            run_admin(dir, AdminRequest::RotateKey { pkcs11 })
         }
-        "register-host" => {
-            let mut s = Store::open(dir, true).unwrap_or_else(|e| die(2, e));
-            let (t, h, k) = (
-                a.req("tenant").unwrap_or_else(|e| die(2, e)),
-                a.req("host").unwrap_or_else(|e| die(2, e)),
-                a.req("key").unwrap_or_else(|e| die(2, e)),
-            );
-            s.register_host(t, h, k).unwrap_or_else(|e| die(1, e));
-            eprintln!("registered {t}/{h}");
-        }
+        "register-host" => run_admin(
+            dir,
+            AdminRequest::RegisterHost {
+                tenant: a.req("tenant").unwrap_or_else(|e| die(2, e)).into(),
+                host: a.req("host").unwrap_or_else(|e| die(2, e)).into(),
+                key: a.req("key").unwrap_or_else(|e| die(2, e)).into(),
+            },
+        ),
         "append" => append(
             dir,
             a.flag("require-auth"),
             num("checkpoint-every").unwrap_or(0),
         ),
-        "checkpoint" => {
-            let mut s = Store::open(dir, true).unwrap_or_else(|e| die(2, e));
-            let sc = s.checkpoint().unwrap_or_else(|e| die(1, e));
-            println!("{}", serde_json::to_string_pretty(&sc).unwrap_or_default());
-        }
+        "checkpoint" => run_admin(dir, AdminRequest::Checkpoint {}),
         "prove" => {
             let s = Store::open(dir, false).unwrap_or_else(|e| die(2, e));
             let b = s
@@ -209,9 +225,34 @@ fn now_secs() -> u64 {
 }
 
 fn print_pubkey(s: &Store) {
-    let (kid, keys) = s.public_keys();
-    let v = serde_json::json!({ "key_id": to_hex(&kid), "trusted_keys": keys });
+    let v = admin::pubkey_json(s);
     println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+}
+
+/// A write command: through the running mnz-ingest's admin socket if there
+/// is one, else on the store directly.
+fn run_admin(dir: &Path, req: AdminRequest) {
+    #[cfg(unix)]
+    match admin::send(dir, &req, std::time::Duration::from_secs(600)) {
+        Ok(Some(r)) => {
+            eprintln!("(applied by the running mnz-ingest)");
+            return finish(r);
+        }
+        Ok(None) => {}
+        Err(e) => die(2, e),
+    }
+    let mut s = Store::open(dir, true).unwrap_or_else(|e| die(2, e));
+    finish(admin::apply(&mut s, &req));
+}
+
+fn finish(r: AdminReply) {
+    if !r.ok {
+        die(1, r.message);
+    }
+    if let Some(out) = &r.output {
+        println!("{}", serde_json::to_string_pretty(out).unwrap_or_default());
+    }
+    eprintln!("{}", r.message);
 }
 
 fn read_all(src: &str) -> String {

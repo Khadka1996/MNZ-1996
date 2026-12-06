@@ -83,6 +83,36 @@ The first run found that `verify_strict` accepts **mixed-order** Ed25519 public
 keys (tcId 160–180), on which different verifiers can disagree; we now also
 require a torsion-free key. Details: [`../testvectors/wycheproof`](../testvectors/wycheproof).
 
+## Formal proofs (Kani)
+
+`src/proofs.rs` holds proofs checked by the [Kani](https://github.com/model-checking/kani)
+model checker. Unlike a test, a proof covers **every** value of its symbolic
+inputs:
+
+| Proof | Covers |
+|---|---|
+| The split point of the tree is a power of two, below *n* and at least *n*/2 | every tree size *n* > 1 (all of `usize`) |
+| `verify_inclusion` never panics, overflows or loops; an index outside the tree is always refused | every index, every tree size, every proof of up to 3 hashes |
+| `verify_consistency` never panics, overflows or loops; truncation (*m* > *n*), a non-empty proof for the empty tree and two roots for one size are always refused | every *m*, every *n*, every proof of up to 3 hashes |
+
+The path these functions take depends only on indices, sizes and proof
+lengths, never on hash values, so the proofs replace SHA3-256 with a cheap
+stand-in. That the proofs the log produces verify (completeness) is
+covered by exhaustive tests with the real hash instead: inclusion for every
+tree up to 40 entries, consistency up to 48.
+
+**Not proved here:** that SHA3-256 resists collisions (a
+cryptographic assumption) and the signature schemes (tested against
+Wycheproof instead).
+
+```sh
+cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup
+cargo kani --no-default-features --lib -Z stubbing -Z unstable-options \
+  --cbmc-args --unwindset memcmp.0:33
+```
+
+The proofs run in CI on every push. They need about 2 GB of memory.
+
 ## Dependency policy
 
 SHA-3 (`sha3`), Ed25519 (`ed25519-dalek`), and ML-DSA (`fips204`) come from
@@ -151,6 +181,7 @@ mnz-ledger prove --store log/ --from-size "$(mnz-witness size --dir w/)" \
 mnz-ledger verify-store --store log/                 # full self-audit
 mnz-ledger silence --store log/ --max-silence 300    # hosts that went quiet
 mnz-ledger revoke-host --store log/ --tenant acme --host web-1 --reason "stolen"
+mnz-ledger rotate-key  --store log/                  # hand the log over to a new key
 ```
 
 ### `mnz-ledger` — persistent store
@@ -248,6 +279,38 @@ forks the log and shows the fork to one witness only. Gossip with A convicts
 the log at once, and an auditor requiring 2 of 3 witnesses rejects the
 forked history.
 
+#### Gossip over the network: `mnz-gossip`
+
+The same exchange, automated over **mutual TLS 1.3** (certificates from
+your CA, as for `mnz-ingest`):
+
+```bash
+# each witness serves its latest signed head (DIR/head.json, rewritten by
+# mnz-witness after every accepted checkpoint; the server never opens the
+# witness's key or state)
+mnz-gossip serve-head   --dir wA/ --listen 0.0.0.0:7401 --ca ca.pem --cert witness-a.pem --key witness-a-key.pem
+# the log serves consistency proofs (store opened read-only; runs next to
+# mnz-ingest; never serves events)
+mnz-gossip serve-proofs --store log/ --listen 0.0.0.0:7400 --ca ca.pem --cert log.pem --key log-key.pem
+# witness B: fetch A's head, fetch the log's proof if one is needed, compare
+mnz-gossip sync --dir wB/ --peer a.example:7401 --peer-name witness-a \
+  --log log.example:7400 --log-name log --ca ca.pem --cert witness-b.pem --key witness-b-key.pem \
+  [--every 60]
+```
+
+`sync` exits like `mnz-witness gossip` (0 consistent or advanced, with the
+new cosignature on stdout for `mnz-ledger add-cosig`; 3 misbehaviour with
+evidence on stdout; 5 suspected split view; 1 refused or invalid; 2 network
+or usage error). With `--every SECS` it repeats and stops only on 3 or 5.
+
+| Property | How |
+|---|---|
+| Who may connect | only clients with a certificate from your CA (expired, revoked with `--crl`, or longer-lived than `--max-cert-days`, default 7: refused) |
+| Who is answering | the client checks the server's certificate name (`--peer-name`, `--log-name`), so nobody in the middle can feed a witness another view |
+| What is trusted | nothing from the network on its own: heads and proofs are checked against the log's and the witness's signatures as before |
+| What is exposed | signed heads and consistency proofs (hashes and checkpoints); events are never served (a request for anything else is refused) |
+| Limits | one request per connection, 4 KiB requests, 16 MiB answers, timeouts, a cap on concurrent connections (`--max-conns`, 16 for heads, 4 for proofs); TLS files reloaded when they change |
+
 ### `mnz-ingest` / `mnz-send` — network ingest over mutual TLS
 
 `mnz-ingest` is the network front of the store; `mnz-send` forwards an
@@ -271,12 +334,14 @@ mnz-agent run --state agent.json --file /var/log/auth.log --follow \
 |---|---|
 | Encryption | TLS 1.3 only (rustls; TLS 1.2 compiled out), post-quantum hybrid key exchange X25519MLKEM768 preferred |
 | Who may connect | only clients with a certificate from your CA; wrong CA, expired, or no certificate: handshake fails |
+| Certificate lifetime | a client chain still valid `--max-cert-days` from now (default 7; 0 = off) is refused before anything is read, so a stolen certificate dies on its own |
 | Who may send for a host | a certificate for `HOST.TENANT.mnz` may send only that host's events; anything else is rejected **and logged** |
 | What "accepted" means | the event passed every admission rule and is fsynced, before the reply is sent |
 | Retries | `mnz-send` reconnects with backoff and re-sends; an exact re-send of any logged event is a no-op |
 | Abuse limits | connection cap (`--max-conns`), per-connection rate (`--rate`, the sender is slowed, not dropped), hang-up after `--max-rejects` rejected lines, handshake and idle timeouts, 1 MiB line limit |
 | Checkpoints | signed every `--checkpoint-every` events or `--checkpoint-interval` seconds |
-| While running | `prove`, `verify-store` and `add-cosig` keep working (read-only / separate lock); other writers are locked out |
+| While running | `prove`, `verify-store` and `add-cosig` keep working (read-only / separate lock); `register-host`, `revoke-host`, `rotate-key` and `checkpoint` are sent to the server over its admin socket; other writers (`append`) are locked out |
+| Admin socket | `STORE/admin/admin.sock`, a Unix socket in a directory that must be mode 0700 and owned by the store's owner (anything else is refused, by the server and the client); one JSON request of at most 64 KiB per connection, applied between events by the single writer, so the store's own checks apply unchanged |
 
 mTLS protects the transport and who may connect. It does not replace the
 agent's event signatures, which are still checked on every event.
@@ -294,7 +359,8 @@ Two independent switches, both exercised in `demo-network.sh`:
 # 2. the enrolment in the ledger (the agent key may be stolen too):
 mnz-ledger revoke-host --store log/ --tenant acme --host web-1 --reason "host compromised"
 #    a logged, checkpointed event; from then on the host's events are refused,
-#    signed or not. Re-enrol a rebuilt host with a NEW agent key (old keys
+#    signed or not. No restart either: with mnz-ingest running, the command
+#    goes to it over the admin socket. Re-enrol a rebuilt host with a NEW agent key (old keys
 #    are refused for good) and a new certificate.
 ```
 
@@ -335,15 +401,90 @@ mnz-witness init --dir w/ --log-key-id KEYID \
   2.6) has no ML-DSA. Since a checkpoint needs both signatures, the key file
   alone no longer lets anyone forge checkpoints, but quantum-safe forgery
   resistance still rests on that file. Choose the key location at `init`;
-  moving an existing log to a new key needs log-key rotation (not built yet).
+  moving an existing log into a token later is a `rotate-key --pkcs11-*`.
+
+### Log-key rotation
+
+```bash
+mnz-ledger rotate-key --store log/                   # new key in files
+mnz-ledger rotate-key --store log/ --pkcs11-module LIB --pkcs11-token T --pkcs11-key log-2
+```
+
+The old and the new key both sign one statement, "after checkpoint H my
+successor is key N" (both halves of both keys: the new key proves it is
+held). It is logged as `ledger.key-rotated`, the old key signs checkpoint H
+(its last) covering it, then the new key replaces `keys.json` in one rename.
+A crash at any step is finished, or undone if nothing was logged, the next
+time the store is opened for writing.
+
+- Bundles carry the rotation chain (`key_rotations`). `mnz-verify` with the
+  **first** key's pins follows it ("1 followed from the pinned key"); a
+  witness pinned to the first key follows it too (`rotations.jsonl`), also
+  through gossip (heads carry the rotations the witness followed).
+- Every checkpoint must be signed by the key in force at its counter
+  (`verify-store`, witnesses, `mnz-verify`).
+- Proven misuse, checked offline with `mnz-witness check-evidence`:
+  **retired-key-use** (the old key signs after H, e.g. a stolen copy) and
+  **conflicting-rotation** (one key, two different handovers).
+  `demo-gossip.sh` steals the store before a rotation and shows the
+  conviction.
+- `mnz-ledger pubkey` shows the current key and `first_key_id`.
+
+### External timestamp anchors (RFC 3161): `mnz-anchor`
+
+The log's own clock is the log's word. An **anchor** is a time-stamp token
+from an outside Time-Stamping Authority (TSA) over a checkpoint: anyone who
+trusts that TSA knows the checkpoint, and every event under it, existed by
+the TSA's time. Only the checkpoint's hash (SHA-256 over a domain tag and
+its signed bytes) goes to the TSA, never events.
+
+```bash
+mnz-anchor request --store log/ --counter 7 --out q.tsq       # a standard time-stamp query
+curl -sS -H 'Content-Type: application/timestamp-query' \
+     --data-binary @q.tsq https://YOUR-TSA/ > r.tsr          # any RFC 3161 TSA
+mnz-anchor add --store log/ --tsa-root tsa-root.pem r.tsr     # checked, then stored
+mnz-ledger prove --store log/ --counter 7 > bundle.json      # the bundle carries the token
+mnz-anchor pin --tsa-root tsa-root.pem                       # {"roots": [...]} for the auditor
+# the auditor sets "trusted_tsa" in the bundle to that value; mnz-verify then
+# requires a valid anchor from that TSA:
+#   [ok  ] timestamp anchor (TSA time 1796570000)
+```
+
+`mnz-anchor` makes no network connections; the query and reply are files.
+`add` runs next to `mnz-ingest` (it takes only the cosignature lock).
+
+| Check (all of them, or the token is refused) | |
+|---|---|
+| Token | CMS SignedData over a TSTInfo (version 1); strict DER (the TSA's certificate set may be unsorted, as TSAs emit it) |
+| What it covers | the message imprint is SHA-256 of exactly this checkpoint; moving a token to another checkpoint fails |
+| Signature | exactly one signer; signed content type and message digest checked; RSA PKCS#1 v1.5, ECDSA or Ed25519 over the signed attributes, verified with the signer's certificate |
+| Certificate | ESS signing-certificate-v2 must name it when present; it must chain to a **pinned TSA root**, carry the timeStamping usage, and be valid at the time it stamped |
+| Time | a checkpoint may claim a time at most 300 s after the TSA's stamp over it; later means the log's clock is wrong |
+| Without the `anchor` feature | a bundle that pins a TSA fails (fail closed); anchors without a pin are only noted |
+
+Tested against a real TSA (`openssl ts -reply`, ECDSA and RSA, ESS v1 and
+v2; `openssl ts -verify` agrees): tampering with any signed byte, a token
+for another checkpoint, an unpinned TSA, a certificate without the
+timeStamping usage or for TLS only, an expired TSA certificate, and a
+non-TSTInfo content are all refused.
 
 ### Honest limits of these MVPs
 
-- Revocation is by CRL file (no OCSP), and the server does not itself refuse
-  long-lived certificates: issue short ones (1 day from `dev-certs.sh`).
-- `register-host` and `revoke-host` need the store's write lock, so they
-  mean briefly stopping `mnz-ingest` (the CRL side needs no restart).
-- No log-key rotation yet: a log's keys are fixed at `init`.
+- Revocation is by CRL file (no OCSP). Long-lived client certificates are
+  refused (`--max-cert-days`, default 7); a root CA's own expiry date is not
+  checked (as in webpki generally), only the client's and intermediates'.
+- The admin socket is local only, and anyone who can run as the store's
+  owner can use it (as they could edit the store's files anyway). There is
+  no separate admin authentication or audit trail beyond the logged events
+  themselves (`ledger.host-registered`, `ledger.host-revoked`,
+  `ledger.key-rotated`). Linux/Unix only; elsewhere stop `mnz-ingest` first.
+- Key rotation is manual (no 90-day schedule), and a thief who holds the
+  log key before a rotation can race it with their own: witnesses that see
+  both convict it (`conflicting-rotation`), one that sees only the thief's
+  follows it. Use several witnesses and gossip. An auditor who pins an old
+  key should also require witness cosignatures (or re-pin after a rotation):
+  a bundle checked alone cannot see a rival chain made with a stolen
+  retired key; the witnesses can.
 - One ingest process per store; no high availability yet.
 - Keys in files (the default, the ML-DSA half, and agent keys) are mode
   0600, not hardware-protected. The seed buffers this code holds are wiped
@@ -351,11 +492,20 @@ mnz-witness init --dir w/ --log-key-id KEYID \
   libraries) are not guaranteed to be. Copies of an overwritten seed can also
   survive on disk blocks or in backups; forward security assumes they do not.
   Agent keys in a TPM are not built yet.
-- **Gossip has no network transport yet:** heads are files you move over
-  your own channel (or a shared directory), and there is no peer discovery.
-  A split view is caught only once deceived and honest witnesses actually
-  compare heads, so run several witnesses, gossip often and use a threshold.
-  There is no external timestamp anchor yet.
+- **Gossip:** `mnz-gossip` moves heads and proofs over mutual TLS, but
+  peers are configured by hand (no discovery), `sync` talks to one peer per
+  run, and a new cosignature still has to be handed to the log
+  (`add-cosig`). A split view is caught only once deceived and honest
+  witnesses actually compare heads, so run several witnesses, gossip often
+  and use a threshold. The proof server reads the whole store per request
+  (fine for an MVP log, not for a large one).
+- **Anchors** are requested by hand (no schedule) and trust one TSA each:
+  a TSA that lies about time, or whose key is stolen, can backdate a token.
+  Pin more than one TSA you trust, or several anchors over time. A token
+  shows the checkpoint existed *by* a time, not that the log's events
+  happened at the times they claim. RSA-PSS signatures and signers named by
+  key identifier are not supported (refused). No OpenTimestamps/blockchain
+  anchor yet.
 - The agent sees only what reaches the file. A host that is already
   compromised can lie before signing (THREAT-MODEL.md, residual risks).
 - A flood of junk input grows the log (each rejection is logged).
@@ -371,4 +521,5 @@ checkpoints, hybrid Ed25519 + ML-DSA checkpoints, RFC 6962 inclusion and
 consistency proofs, Wycheproof-tested signature verification, the offline
 verifier CLI, and MVPs of the persistent store, mTLS network ingest with
 revocation, the host agent, witnesses with gossip, and PKCS#11 (HSM) keys for
-the log and witnesses. Key rotation is not built yet (KEY-MANAGEMENT.md).
+the log and witnesses, and log-key rotation that witnesses and verifiers
+follow (KEY-MANAGEMENT.md).

@@ -2,12 +2,12 @@
 
 **Scope:** MNZ-1996-SHIELD tamper-evident ledger: Python reference
 (`shield/ledger`), Rust core and `mnz-verify` offline verifier
-(`shield/ledger-rs`), as tagged **v0.1.1**; plus, on `main`, the MVPs of the
-persistent store (`mnz-ledger`), host agent (`mnz-agent`), witness
-(`mnz-witness`, with gossip between witnesses), mTLS network ingest
-(`mnz-ingest`, `mnz-send`), revocation, and log/witness keys in a PKCS#11
-HSM: §2b–§2e.
-**Not in scope:** components that are still design documents (external
+(`shield/ledger-rs`); plus the MVPs of the persistent store
+(`mnz-ledger`), host agent (`mnz-agent`), witness (`mnz-witness`, with
+gossip between witnesses), mTLS network ingest (`mnz-ingest`, `mnz-send`),
+revocation, log/witness keys in a PKCS#11 HSM, log-key rotation, and
+RFC 3161 timestamp anchors: §2b–§2g. All of it is `main`; nothing is published as a release yet.
+**Not in scope:** components that are still design documents (blockchain
 anchoring, policy engine, deception grid, MNZ-1996-HASH). They cannot be tested until
 they exist.
 
@@ -24,7 +24,7 @@ they exist.
 | Large-tree proofs (up to 100,000 entries) | **1,400 checks, 0 failures** |
 | Wycheproof adversarial signature vectors | **Ed25519 210/210, ML-DSA-65 210/210** |
 | Fuzzing the offline verifier | **10,000+ mutated bundles: 0 crashes, 0 hangs, 0 forgeries accepted** (after fixes) |
-| Mutation testing (`cargo-mutants`) | **every module, 0 unexplained survivors**: core 203 (186 caught, 17 do not compile); store/agent/witness/fsutil/cli 321 (280 caught, 2 timeouts, 35 do not compile); network 81 (69 caught, 11 do not compile); witness with gossip 68 (57 caught, 9 do not compile); HSM keys and revocation 148 (96 caught, 39 do not compile, 13 survivors all killed by new tests: re-run of those functions 54, 47 caught, 7 do not compile). Each survivor got a test or was reviewed as equivalent ([§3](#3-bugs-found-and-fixed) #17, #18, #19) |
+| Mutation testing (`cargo-mutants`) | **every module, 0 unexplained survivors**: core 203 (186 caught, 17 do not compile); store/agent/witness/fsutil/cli 321 (280 caught, 2 timeouts, 35 do not compile); network 81 (69 caught, 11 do not compile); witness with gossip 68 (57 caught, 9 do not compile); HSM keys and revocation 148 (96 caught, 39 do not compile, 13 survivors all killed by new tests: re-run of those functions 54, 47 caught, 7 do not compile); admin socket, rotations in bundles and ingest 215 (163 caught, 37 do not compile, 15 survivors); network gossip and timestamp anchors 168 (126 caught, 2 timeouts, 10 do not compile, 30 survivors); re-run of every survivor and the code changed to fix them 70 (**70 caught**). Each survivor got a test or was reviewed as equivalent and recorded with its reason in `.cargo/mutants.toml` ([§3](#3-bugs-found-and-fixed) #17, #18, #19, #21, #22) |
 | Python ↔ Rust parity | byte-identical on all published vectors |
 | Minimum Rust version | verified on exactly 1.89 (1.89 for `File::try_lock`; dependencies need 1.88) |
 | Dependency vulnerabilities (RustSec + OSV) | **0** across 112 crates (46 without the TLS and HSM stacks) |
@@ -112,6 +112,7 @@ Run by `shield/ledger-rs/tests/net.rs` and `demo-network.sh` (both in CI).
 |---|---|
 | Client certificate from a different CA | **Handshake refused**; nothing reaches the store |
 | Expired client certificate | **Handshake refused** |
+| Valid client certificate that lives too long (30 days; default limit 7) | **Refused** before any line is read; the limit is exact to the second (unit test) |
 | No client certificate | **Handshake refused** |
 | Plain TCP, no TLS | **Nothing logged** |
 | Valid certificate for host B sending host A's (validly signed) events | **Rejected and logged** (certificate names `HOST.TENANT.mnz`) |
@@ -122,6 +123,10 @@ Run by `shield/ledger-rs/tests/net.rs` and `demo-network.sh` (both in CI).
 | Over-long line (2 MiB) | **Connection closed**, nothing buffered |
 | More connections than `--max-conns` | **Refused** |
 | TLS key file readable by others | **Refused** at startup |
+| Admin socket directory open to other users or a symlink | **Refused** by the server and by `mnz-ledger` (the owner check is code-reviewed only: testing it needs root) |
+| Admin request with unknown fields, an unknown operation, or over 64 KiB | **Refused**, nothing applied |
+| Admin request the store refuses (e.g. a malformed host key) | **Refused** through the socket exactly as on the store (exit 1) |
+| Stale admin socket left by a killed server | **Ignored**: the command falls back to the store, which it can then lock |
 
 ### 2d. Split views and witness gossip
 
@@ -138,6 +143,20 @@ hostile-head section of `fuzz/fuzz_tools.py` (in CI).
 | Mutated heads (300 per CI run) | **0 crashes; the witness never moved without a log proof**; every conviction proven |
 | Forked history with only the deceived witness's cosignature | **Not verified** by an auditor requiring 2 of 3 witnesses |
 | Edited witness history file | **Detected** when the witness starts |
+
+Over the network (`mnz-gossip`, `tests/gossip_net.rs` with the real binaries):
+
+| Attack | Outcome |
+|---|---|
+| Witness falls behind; catches up only through a peer's head and the log's proof server | **Advanced** only with the log's consistency proof; the new cosignature is accepted by the log |
+| Forked log shown to one witness; another syncs with it over the network | **Convicted** (exit 3), evidence checkable offline; `--every` stops at once |
+| Server that is not the named peer (wrong certificate name) | **Client refuses** the connection |
+| Client certificate from another CA | **Handshake refused** |
+| Asking a proof server for a head, or a head server for a proof; unknown requests, extra fields (e.g. an event index) | **Refused** with a reason; nothing else served |
+| Witness that has accepted nothing | **Refused**: no head to serve |
+| More connections than `--max-conns` (one held open idle) | **Refused**; served again once it closes |
+| Client certificate valid longer than `--max-cert-days` (30 days against the default 7) | **Refused**; accepted when the limit is raised to 60 |
+| Server CA file replaced while running | Old clients **refused** after the next reload (`--reload-interval`; checked at 1 s, and not yet reloaded after 7 s at 3600 s) |
 
 ### 2e. Stolen keys, HSM tokens and revocation
 
@@ -158,6 +177,51 @@ tests and `demo-network.sh` (in CI).
 | CRL past its `nextUpdate` | **Every client refused** (fail closed) |
 | Stolen agent key after `revoke-host` | **Rejected**, signed or unsigned; the revocation is a checkpointed log event |
 | Re-enrol a revoked host with its old (stolen) key | **Refused**: an agent key can be enrolled only once |
+
+### 2f. Log-key rotation
+
+Run by store, witness and core unit tests, `tests/tools.rs`, `tests/hsm.rs`
+(rotation into a new token key), `demo-gossip.sh` and the tools fuzzer (the
+fuzzed store has rotated, so every mutated bundle and head carries a rotation
+chain), all in CI.
+
+| Attack | Outcome |
+|---|---|
+| Switch the log to a new key without a rotation | **Refused** by witnesses, `mnz-verify` (pinned key) and `verify-store` |
+| Tamper with any field or signature of a rotation, or omit the new key's signature | **Refused** (12 tamperings, each detected) |
+| Rotation back to a key used before | **Refused** |
+| A stolen copy of the OLD key signs a checkpoint after the handover | **Convicted**: `retired-key-use` evidence, checked offline (`demo-gossip.sh` step 9) |
+| A rotation claims the old key retired before checkpoints it already signed | **Convicted** from the witness's own history |
+| The old key hands over to two different keys, or at two different points | **Convicted**: `conflicting-rotation`, also when only a peer's head shows the other one |
+| The same rotation re-signed (ML-DSA signatures differ) | Accepted as the same statement: not a false conviction |
+| Drop the rotations from a bundle, keeping the first key's pin | **Not verified** |
+| Rotation logged but not covered by the old key's last checkpoint | **Reported** by `verify-store` |
+| `keys.json` swapped for another key after a rotation | **Reported** by `verify-store` |
+| Crash at each step of a rotation | **Finished** on the next open for writing (or undone if nothing was logged); never two keys signing one counter |
+| Rotation into a token with a reused label or a wrong PIN | **Nothing logged**, no key file left behind |
+| A stolen retired key signs a rival rotation, shown to an auditor who pinned the old key and requires no witnesses | **Not caught by the bundle alone** (limit): witnesses refuse it, so require `trusted_witnesses` or re-pin after rotating |
+
+### 2g. External timestamp anchors (RFC 3161)
+
+Run by `shield/ledger-rs/tests/anchor.rs` (in CI) against a real TSA
+(`openssl ts -reply`, ECDSA P-256 and RSA-2048 keys, ESS signing-certificate
+v1 and v2), plus unit tests in `src/anchor.rs` and `src/bundle.rs`.
+
+| Attack | Outcome |
+|---|---|
+| Flip any single bit of a valid token | **Refused**, except inside the copy of the root certificate the TSA includes (never used: the root is pinned); those still prove exactly the same time |
+| Truncated or junk token / reply | **Refused** |
+| Token moved to another checkpoint (or any checkpoint field changed) | **Refused**: the imprint covers the whole signed checkpoint |
+| Token from a TSA the auditor did not pin | **Refused** |
+| TSA certificate without the timeStamping usage, or for TLS only | **Refused** |
+| TSA certificate that had expired when it stamped | **Refused** |
+| A TSTInfo signed as plain data (wrong content type) | **Refused** |
+| Non-canonical DER in the signed path, wrong SignedData/SignerInfo version, digest algorithm not listed, odd digest parameters | **Refused** (found by the bit-flip test: these unsigned envelope fields were first accepted; fixed) |
+| Anchors stripped from a bundle whose auditor pins a TSA | **Not verified** |
+| Log clock ahead of the TSA (checkpoint claims a time an hour after its stamp) | **Not verified** |
+| Verifier built without anchor support, bundle pins a TSA | **Not verified** (fail closed) |
+| Reply checked by `mnz-anchor add` against the wrong root | **Refused**, nothing stored |
+| Reply larger than 1 MiB | **Refused** unread (exactly 1 MiB is still parsed) |
 
 ## 3. Bugs found and fixed
 
@@ -184,6 +248,9 @@ Every fix ships with a regression test, so it cannot silently come back.
 | 17 | Test gap | 59 of 293 injected bugs in the new store/witness/agent code survived, incl. a removed "sequence went backwards" check | cargo-mutants; 15 tests added, 4 survivors reviewed as equivalent |
 | 18 | Test gap | Network and gossip code: line-length and checkpoint-schedule boundaries, the rate limiter (disabling it went unnoticed on a loaded machine), and a gossip proof with the right size but wrong root | cargo-mutants; logic extracted into unit-tested functions (token bucket, schedule), tests added, 1 survivor reviewed as equivalent |
 | 19 | Test gap | HSM and revocation code: token/key lookup with no match, malformed EC_POINT lengths, key-label limits, keys-file version mismatch, the 300-character revocation reason limit, and the certificate re-check interval | cargo-mutants; EC_POINT parsing and label checks extracted into unit-tested functions, SoftHSM and expiry tests added, 0 survivors on re-run |
+| 20 | Medium | **Timestamp tokens accepted with altered envelopes:** 14 single-bit changes outside the signed data (SignedData version, digest-algorithm set, content tag, signer-identifier tag, digest parameters) still verified, because the DER parser was lenient and the signature does not cover those fields | bit-flip test of every byte of a real `openssl ts` token → strict version/tag/digest-list checks and a canonical re-encoding check; only flips inside the TSA's own certificate copy (which give the same result) remain accepted |
+| 21 | Test gap | Admin socket, key rotation in bundles, ingest certificate lifetime: the request size limit, the rotation index arithmetic in bundle verification, the `--max-cert-days` setting and the connect-error path survived injection | cargo-mutants; tests added (rotation followed from an older pin, 4 KiB module path, unreachable socket, 30-day certificate under a 60-day limit), 6 survivors reviewed as equivalent |
+| 22 | Test gap | Gossip and timestamp anchors: 26 injected bugs survived, incl. `mnz-gossip` and `mnz-ingest` options that silently fell back to defaults (`--max-conns`, `--max-cert-days`, `--reload-interval`, `--allow-unregistered`, rate and timeouts), `sync --every` exiting after one good round, the size limits on TSA replies, tokens, head files and requests, SHA-384/512 and combined-OID signature paths, the canonical-DER check (an out-of-order digest set and a token carrying CRLs), duplicate signed attributes, a TSA under an intermediate CA, and anchors for missing checkpoints | cargo-mutants; option parsing and the clock-skew, attribute and request-size rules extracted into unit-tested functions, real-binary and real-TSA tests added; 4 survivors reviewed as equivalent; re-run of all 70: all caught |
 
 ## 4. OWASP-style API checklist (shieldfy/API-Security-Checklist)
 
@@ -200,7 +267,7 @@ today. It is adopted as the acceptance checklist for the ingest API
 | CI & CD (tests, static analysis, dependency checks) | **Yes** | Unit/integration/fuzz/Wycheproof tests, clippy, semgrep, bandit, cargo-audit, cargo-deny, gitleaks |
 | CI & CD: code review, no self-approval | Not yet | Single maintainer; needs branch protection + second reviewer |
 | Monitoring, IDS, alerting | Partly | Rejected events logged as evidence; silent-host and log-truncation detection; no alerting service yet |
-| Secrets management (rotation, HSM) | Partly | No secrets in repo (gitleaks); log/witness Ed25519 keys can live in a PKCS#11 HSM; PIN never on the command line; log-key rotation not built |
+| Secrets management (rotation, HSM) | Partly | No secrets in repo (gitleaks); log/witness Ed25519 keys can live in a PKCS#11 HSM; PIN never on the command line; log-key rotation built (manual, no schedule) |
 | Zero trust (mTLS, request signing) | **Yes** (ingest) | mTLS with per-host certificates and CRL revocation; every event signed by the agent; checkpoints signed (hybrid PQ) |
 
 ## 5. What is NOT covered (honest limits)
@@ -210,10 +277,10 @@ today. It is adopted as the acceptance checklist for the ingest API
   vetted libraries' own guarantees.
 - **Coverage-guided fuzzing** (cargo-fuzz/libFuzzer) not set up; our fuzzer is
   black-box and mutation-based.
-- **Unbuilt components** (external anchoring, policy engine) have no tests
+- **Unbuilt components** (blockchain anchoring, policy engine) have no tests
   because they have no code. The agent, store, ingest and witness are MVPs
   with the limits listed in `shield/ledger-rs/README.md` (ML-DSA half and agent
-  keys in files, gossip over files rather than a network protocol, no
+  keys in files, gossip peers configured by hand, manual
   log-key rotation, CRL only (no OCSP), one ingest process). A compromised host *before* events reach the log, colluding
   insiders, and kernel-level attackers are outside what the ledger alone can
   stop (THREAT-MODEL.md, "Residual loopholes").
@@ -227,10 +294,10 @@ least:
 
 1. An independent security audit of the ledger and verifier.
 2. Constant-time testing (dudect) and coverage-guided fuzzing.
-3. Independently operated witnesses in practice, with a network gossip
-   transport and an external anchor (the mechanism exists; nobody runs it yet).
-4. Log-key rotation, and the ML-DSA half in an HSM (Ed25519 in PKCS#11
-   tokens is built; rotation is designed, not built).
+3. Independently operated witnesses in practice, and an external anchor
+   (the mechanism and a network gossip transport exist; nobody runs them yet).
+4. The ML-DSA half in an HSM (Ed25519 in PKCS#11 tokens and log-key
+   rotation are built).
 5. Code review by a second maintainer, branch protection, signed releases.
 6. Real-world use by early adopters, with issues fixed in public.
 

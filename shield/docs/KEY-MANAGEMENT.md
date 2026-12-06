@@ -24,7 +24,46 @@
 | Agent forward-secure key | built as designed (ratchet, old seeds overwritten); not in a TPM yet |
 | Agent identity cert | issued by your CA; `dev-certs.sh` makes 1-day client certs; **CRL revocation** live in `mnz-ingest --crl` |
 | Agent enrolment | **revocable** in the ledger (`mnz-ledger revoke-host`); re-enrolment needs a new key |
-| Log key rotation, root key, threshold signing | not built yet |
+| Checkpoint key rotation | **built**: `mnz-ledger rotate-key` (see below); witnesses and `mnz-verify` follow it |
+| Root key, threshold signing, scheduled (90-day) rotation | not built yet |
+
+## How log-key rotation works (built)
+
+1. `mnz-ledger rotate-key` makes the new key (seed files, or a new key in the
+   PKCS#11 token) and writes it to `keys.next.json`.
+2. The **old and the new key both sign** one statement: "after checkpoint H,
+   my successor is key N" (both halves of both keys, so the new key proves
+   it is held). It is logged as a `ledger.key-rotated` event.
+3. The old key signs checkpoint H, its **last**, which covers that event.
+4. `keys.next.json` replaces `keys.json` in one rename; the old seeds are gone
+   with it (a token key must be deleted from the token by the operator).
+
+A crash at any step is finished, or undone if nothing was logged yet, the
+next time the store is opened for writing. Bundles carry the rotation chain:
+a witness or auditor that pinned the **first** key follows it to the key that
+signed. `verify-store` checks that every checkpoint was signed by the key in
+force at its counter and that each rotation is covered by its handover
+checkpoint.
+
+The old key declared where its own lifetime ends, so two things are
+**provable** offline (`mnz-witness check-evidence`):
+
+* `retired-key-use`: the old key signs a checkpoint after H (for example a
+  stolen copy of it);
+* `conflicting-rotation`: the old key hands over to two different keys, or at
+  two different points.
+
+Limits: a thief who holds the key **before** a rotation can sign their own
+rotation first. Witnesses that saw the genuine one convict the conflict, and
+gossip spreads it, but a witness that only ever sees the thief's chain follows
+it. Rotate promptly, and use several independent witnesses. A bundle that
+omits the rotations only verifies under the pin of the key that signed it.
+
+An auditor who pins an **old** key and requires **no** witnesses checks a
+bundle on its own: someone holding a stolen retired key could show them a
+chain of their own making. Witnesses that follow the real chain refuse it
+(`conflicting-rotation`), so require witness cosignatures
+(`trusted_witnesses`), or re-pin to the current key after a rotation.
 
 ## Rules for every key
 
@@ -37,7 +76,9 @@
 4. **Old public keys kept forever** in a key-transparency log → 2027 records
    still verifiable in 2035.
 5. **Every rotation is a ledger event**, countersigned by witnesses. A secret
-   key change is itself an alarm.
+   key change is itself an alarm. (Built for the checkpoint key: a key change
+   without a logged, doubly-signed rotation is refused by witnesses,
+   verifiers and `verify-store`.)
 6. **Revocation:** a signed revocation list, checked by every verifier.
 7. **Threshold signing for the root:** FROST 3-of-5 for Ed25519. Threshold
    ML-DSA is not mature → use 3-of-5 independent ML-DSA signatures instead.
