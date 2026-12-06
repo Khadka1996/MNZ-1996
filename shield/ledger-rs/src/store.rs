@@ -10,6 +10,8 @@
 //! | `checkpoints.jsonl` | one signed hybrid checkpoint per line |
 //! | `cosigs.jsonl` | witness countersignatures |
 //! | `anchors.jsonl` | RFC 3161 time-stamp tokens over checkpoints (external anchors, added by `mnz-anchor`) |
+//! | `c2sp.json` | optional: the log's C2SP origin and keys (Ed25519 seed or PKCS#11 reference, ML-DSA-44 seed; mode 0600) |
+//! | `c2sp-checkpoints.jsonl` | with `c2sp.json`: the same checkpoints as standard C2SP signed notes over the RFC 6962 tree |
 //!
 //! Every line is written with one `write` and `fsync`ed before the call
 //! returns. Nothing is ever rewritten in place. Anyone with write access to
@@ -37,6 +39,7 @@ use crate::bundle::{
     WireEd25519, WireEvent, WireInclusion, WireKeyRotation, WireMlDsa, WireSignatures,
     WireTrustedKeys,
 };
+use crate::c2sp::{self, LogSigner, Vkey};
 use crate::fsutil::{
     append_line, create_secret, now_secs, read_lines, read_secret, truncate_to, Lock,
 };
@@ -53,8 +56,10 @@ use crate::{
 pub const LEDGER_ID: &str = "@ledger";
 /// Longest accepted input line.
 pub const MAX_LINE: usize = 1 << 20;
-/// Longest accepted event payload.
-pub const MAX_PAYLOAD: usize = 64 * 1024;
+/// Longest accepted event payload: 63 KiB, so that even the largest event
+/// fits in one C2SP tlog-tiles entry (at most 65 535 bytes, see
+/// `largest_event_fits_one_c2sp_entry`).
+pub const MAX_PAYLOAD: usize = 63 * 1024;
 const MAX_ID: usize = 128;
 const MAX_TYPE: usize = 64;
 
@@ -325,6 +330,89 @@ impl KeysFile {
             }
         })
     }
+}
+
+// ------------------------------- C2SP identity -------------------------------
+
+/// `c2sp.json`: the log's C2SP origin and the keys of its C2SP checkpoints.
+/// Separate from `keys.json`, so a rotation of the MNZ-1996 key does not
+/// change the vkeys C2SP clients have configured, and no key signs in both
+/// formats. Version 1: Ed25519 seed. Version 2: Ed25519 key in a PKCS#11
+/// token. The ML-DSA-44 key is always a seed.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct C2spKeysFile {
+    version: u64,
+    origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ed25519_seed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ed25519_pkcs11: Option<Pkcs11Ref>,
+    mldsa44_seed: String,
+}
+
+impl C2spKeysFile {
+    fn generate(origin: &str, hsm: Option<(&str, &str, &str)>) -> Result<Self, String> {
+        if !c2sp::valid_name(origin) {
+            return Err(format!(
+                "invalid origin {origin:?}: 1 to 255 bytes, no spaces, '+' or control characters \
+                 (a schema-less URL such as example.com/log is recommended)"
+            ));
+        }
+        let (version, ed25519_seed, ed25519_pkcs11) = match hsm {
+            None => (1, Some(new_seed_hex()?.to_string()), None),
+            Some((m, t, k)) => (2, None, Some(generate_pkcs11(m, t, k)?)),
+        };
+        Ok(C2spKeysFile {
+            version,
+            origin: origin.to_string(),
+            ed25519_seed,
+            ed25519_pkcs11,
+            mldsa44_seed: new_seed_hex()?.to_string(),
+        })
+    }
+
+    fn write_new(self, path: &Path) -> Result<(), String> {
+        let text = serde_json::to_string(&self).map_err(|e| e.to_string());
+        self.erase();
+        let text = zeroize::Zeroizing::new(text?);
+        create_secret(path, text.as_bytes())
+    }
+
+    fn erase(self) {
+        if let Some(seed) = self.ed25519_seed {
+            drop(zeroize::Zeroizing::new(seed));
+        }
+        drop(zeroize::Zeroizing::new(self.mldsa44_seed));
+    }
+
+    fn load(path: &Path) -> Result<LogSigner, String> {
+        let text = read_secret(path)?;
+        let keys: C2spKeysFile =
+            serde_json::from_str(&text).map_err(|e| format!("c2sp.json: {e}"))?;
+        let loaded = (|| {
+            let ed = match (keys.version, &keys.ed25519_seed, &keys.ed25519_pkcs11) {
+                (1, Some(seed), None) => KeySource::Seed(parse_seed(seed)?),
+                (2, None, Some(r)) => KeySource::Pkcs11(r.clone()),
+                (1 | 2, _, _) => return Err("version and key fields do not match".to_string()),
+                _ => return Err("unsupported version".to_string()),
+            };
+            let ml = parse_seed(&keys.mldsa44_seed)?;
+            LogSigner::new(&keys.origin, Box::new(LazyKey::new(ed)?), &ml)
+        })();
+        keys.erase();
+        loaded.map_err(|e| format!("c2sp.json: {e}"))
+    }
+}
+
+/// A checkpoint as a C2SP signed note (one line of `c2sp-checkpoints.jsonl`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredC2sp {
+    /// the MNZ-1996 checkpoint it was signed with (same size, same time)
+    pub counter: u64,
+    /// the signed note, exactly as served to C2SP clients
+    pub note: String,
 }
 
 // ----------------------------- admission rules -----------------------------
@@ -626,6 +714,8 @@ pub struct Store {
     checkpoints: Vec<StoredCheckpoint>,
     cosigs: Vec<StoredCosig>,
     anchors: Vec<StoredAnchor>,
+    c2sp: Option<LogSigner>,
+    c2sp_checkpoints: Vec<StoredC2sp>,
     tracker: Tracker,
     replay_problems: Vec<String>,
     torn: Vec<String>,
@@ -639,6 +729,8 @@ impl Store {
     const CHECKPOINTS: &'static str = "checkpoints.jsonl";
     const COSIGS: &'static str = "cosigs.jsonl";
     const ANCHORS: &'static str = "anchors.jsonl";
+    const C2SP_KEYS: &'static str = "c2sp.json";
+    const C2SP_CHECKPOINTS: &'static str = "c2sp-checkpoints.jsonl";
 
     /// Create a new store with fresh random keys. Refuses to touch an
     /// existing store.
@@ -703,6 +795,7 @@ impl Store {
         // Checkpoints first, then events: a writer appends events before the
         // checkpoint that covers them, so a concurrent reader never sees a
         // checkpoint for events it has not read.
+        let c2_lines = read(Self::C2SP_CHECKPOINTS)?;
         let an_lines = read(Self::ANCHORS)?;
         let cs_lines = read(Self::COSIGS)?;
         let cp_lines = read(Self::CHECKPOINTS)?;
@@ -719,6 +812,11 @@ impl Store {
             checkpoints: Vec::new(),
             cosigs: Vec::new(),
             anchors: Vec::new(),
+            c2sp: match dir.join(Self::C2SP_KEYS) {
+                p if p.exists() => Some(C2spKeysFile::load(&p)?),
+                _ => None,
+            },
+            c2sp_checkpoints: Vec::new(),
             tracker: Tracker::default(),
             replay_problems: Vec::new(),
             torn,
@@ -735,6 +833,10 @@ impl Store {
         for (i, l) in cs_lines.iter().enumerate() {
             s.cosigs
                 .push(serde_json::from_str(l).map_err(|e| parse(Self::COSIGS, i, e))?);
+        }
+        for (i, l) in c2_lines.iter().enumerate() {
+            s.c2sp_checkpoints
+                .push(serde_json::from_str(l).map_err(|e| parse(Self::C2SP_CHECKPOINTS, i, e))?);
         }
         for (i, l) in an_lines.iter().enumerate() {
             s.anchors
@@ -1067,7 +1169,7 @@ impl Store {
         self.signer.key_id()
     }
 
-    /// The log's public keys, in the form auditors pin (`trusted_keys`).
+    /// The log's public keys, in the form auditors pin (`log_keys` in a trust policy).
     pub fn public_keys(&self) -> (Hash, WireTrustedKeys) {
         (
             self.key_id(),
@@ -1123,11 +1225,151 @@ impl Store {
             )
             .map_err(|e| format!("refusing to sign: {e:?} against the previous checkpoint"))?;
         }
+        // the C2SP copy is signed before anything is written, so a signing
+        // failure (e.g. an unreachable token) leaves no half-done checkpoint
+        let c2 = match &self.c2sp {
+            Some(log) => {
+                let n = usize::try_from(signed.checkpoint.size).map_err(|_| "size overflow")?;
+                let root = c2sp::merkle_root(&self.ledger.rfc6962_leaves()[..n]);
+                let note = log
+                    .sign(signed.checkpoint.size, root, ts)
+                    .map_err(|e| format!("signing the C2SP checkpoint failed: {e}"))?;
+                Some(StoredC2sp { counter, note })
+            }
+            None => None,
+        };
         let sc = StoredCheckpoint::from_hybrid(&signed);
         let line = serde_json::to_string(&sc).map_err(|e| e.to_string())?;
         append_line(&self.dir.join(Self::CHECKPOINTS), &line)?;
         self.checkpoints.push(sc.clone());
+        if let Some(c2) = c2 {
+            let line = serde_json::to_string(&c2).map_err(|e| e.to_string())?;
+            append_line(&self.dir.join(Self::C2SP_CHECKPOINTS), &line)?;
+            self.c2sp_checkpoints.push(c2);
+        }
         Ok(sc)
+    }
+
+    /// Give the log a C2SP identity: `origin` (its name in C2SP checkpoints,
+    /// e.g. `example.com/log`) and fresh keys in `c2sp.json`. From the next
+    /// checkpoint on, every checkpoint is also signed as a C2SP note. With
+    /// `hsm`, the Ed25519 key is generated inside that PKCS#11 token.
+    /// Refuses if the log already has one. Returns the two vkeys.
+    pub fn c2sp_init(
+        dir: &Path,
+        origin: &str,
+        hsm: Option<(&str, &str, &str)>,
+    ) -> Result<[Vkey; 2], String> {
+        if !dir.join(Self::KEYS).exists() {
+            return Err(format!("{} is not a store (run init first)", dir.display()));
+        }
+        // the writer lock: a running mnz-ingest would not pick the new keys up
+        let _lock = Lock::acquire(dir).map_err(|e| format!("{e} (stop mnz-ingest first)"))?;
+        let path = dir.join(Self::C2SP_KEYS);
+        if path.exists() {
+            return Err(format!("{} already has a C2SP identity", dir.display()));
+        }
+        C2spKeysFile::generate(origin, hsm)?.write_new(&path)?;
+        Ok(C2spKeysFile::load(&path)?.vkeys())
+    }
+
+    /// The log's C2SP verifier keys (Ed25519 log key, ML-DSA-44 cosigner
+    /// key), if it has a C2SP identity.
+    pub fn c2sp_vkeys(&self) -> Option<[Vkey; 2]> {
+        self.c2sp.as_ref().map(LogSigner::vkeys)
+    }
+
+    /// Every C2SP checkpoint, oldest first.
+    pub fn c2sp_checkpoints(&self) -> &[StoredC2sp] {
+        &self.c2sp_checkpoints
+    }
+
+    /// Publish the log as C2SP tlog-tiles under `out`: `checkpoint` (the
+    /// latest C2SP checkpoint), every tile and entry bundle, and the partial
+    /// tiles of every C2SP checkpoint size. Serve `out` with any static web
+    /// server. Refuses, changing nothing, if the store does not verify, if a
+    /// tile already in `out` has different contents (tiles are immutable),
+    /// or if `out/checkpoint` is from another log or a tree this one does
+    /// not extend. Returns (files written, files already up to date).
+    pub fn c2sp_export(&self, out: &Path) -> Result<(usize, usize), String> {
+        let latest = self
+            .c2sp_checkpoints
+            .last()
+            .ok_or("no C2SP checkpoints yet (c2sp-init, then checkpoint)")?;
+        let vkeys = self.c2sp_vkeys().ok_or("c2sp.json is missing")?;
+        let problems = self.verify().problems;
+        if !problems.is_empty() {
+            return Err(format!(
+                "refusing to publish a log that does not verify: {}",
+                problems.join("; ")
+            ));
+        }
+        let canon: Vec<Vec<u8>> = self.ledger.events().iter().map(Event::canonical).collect();
+        let entries: Vec<&[u8]> = canon.iter().map(Vec::as_slice).collect();
+        let leaves = self.ledger.rfc6962_leaves();
+        // an existing checkpoint must be this log's, at a size it extends
+        let cp_path = out.join("checkpoint");
+        if cp_path.exists() {
+            let old = std::fs::read(&cp_path).map_err(|e| format!("{}: {e}", cp_path.display()))?;
+            let (cp, _) = c2sp::open_checkpoint(&old, &vkeys).map_err(|e| {
+                format!("{} is not a checkpoint of this log: {e}", cp_path.display())
+            })?;
+            let n = usize::try_from(cp.size).unwrap_or(usize::MAX);
+            if n > leaves.len() || c2sp::merkle_root(&leaves[..n]) != cp.root {
+                return Err(format!(
+                    "{} holds a tree of size {} that this log does not contain: refusing to overwrite it",
+                    cp_path.display(),
+                    cp.size
+                ));
+            }
+        }
+        let mut files: std::collections::BTreeMap<String, Vec<u8>> = Default::default();
+        for c2 in &self.c2sp_checkpoints {
+            let (cp, _) = c2sp::open_checkpoint(c2.note.as_bytes(), &vkeys)?;
+            let size = usize::try_from(cp.size).map_err(|_| "size overflow")?;
+            for (path, bytes) in c2sp::tlog_tiles(&entries, size)? {
+                if files.get(&path).is_some_and(|b| *b != bytes) {
+                    return Err(format!("internal error: two versions of {path}"));
+                }
+                files.insert(path, bytes);
+            }
+        }
+        // check everything before writing anything
+        for (path, bytes) in &files {
+            let f = out.join(path);
+            if f.exists()
+                && std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))? != *bytes
+            {
+                return Err(format!(
+                    "{} already exists with different contents: tiles never change, so another log was \
+                     published here or the file was edited",
+                    f.display()
+                ));
+            }
+        }
+        let (mut written, mut unchanged) = (0, 0);
+        for (path, bytes) in &files {
+            let f = out.join(path);
+            if f.exists() {
+                unchanged += 1;
+                continue;
+            }
+            if let Some(parent) = f.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("{}: {e}", parent.display()))?;
+            }
+            crate::fsutil::atomic_write(&f, bytes, false)?;
+            written += 1;
+        }
+        // the mutable checkpoint goes last: it never names tiles not yet there
+        if std::fs::read(&cp_path).ok().as_deref() == Some(latest.note.as_bytes()) {
+            unchanged += 1;
+        } else {
+            std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+            crate::fsutil::atomic_write(&cp_path, latest.note.as_bytes(), false)?;
+            written += 1;
+        }
+        Ok((written, unchanged))
     }
 
     /// Build a verification bundle for checkpoint `counter` (default: the
@@ -1202,14 +1444,12 @@ impl Store {
             signatures: sc.signatures.clone(),
             inclusion,
             consistency,
-            trusted_keys: None,
             witness_cosignatures: self
                 .cosigs
                 .iter()
                 .filter(|c| c.counter == sc.checkpoint.counter)
                 .map(|c| c.cosignature.clone())
                 .collect(),
-            trusted_witnesses: None,
             key_rotations: self.key_rotations(),
             anchors: self
                 .anchors
@@ -1219,7 +1459,6 @@ impl Store {
                     token: a.token.clone(),
                 })
                 .collect(),
-            trusted_tsa: None,
         })
     }
 
@@ -1404,6 +1643,7 @@ impl Store {
             prev = Some(cp);
         }
         self.verify_rotations(&schedule, &mut r);
+        self.verify_c2sp(&mut r);
         for a in &self.anchors {
             if !self
                 .checkpoints
@@ -1457,6 +1697,86 @@ impl Store {
             ));
         }
         r
+    }
+}
+
+impl Store {
+    /// Every C2SP checkpoint must be signed by both of the log's C2SP keys,
+    /// name the log's origin, match the MNZ-1996 checkpoint it was signed
+    /// with (same size), and have the RFC 6962 root of exactly the stored
+    /// events it covers; sizes never decrease.
+    fn verify_c2sp(&self, r: &mut StoreReport) {
+        if self.c2sp_checkpoints.is_empty() {
+            return;
+        }
+        let Some(log) = &self.c2sp else {
+            r.problems
+                .push("c2sp-checkpoints.jsonl exists but c2sp.json does not".into());
+            return;
+        };
+        let vkeys = log.vkeys();
+        let leaves = self.ledger.rfc6962_leaves();
+        let mut prev: Option<(u64, u64)> = None; // (counter, size)
+        for c2 in &self.c2sp_checkpoints {
+            let c = c2.counter;
+            let (cp, verified) = match c2sp::open_checkpoint(c2.note.as_bytes(), &vkeys) {
+                Ok(x) => x,
+                Err(e) => {
+                    r.problems.push(format!("C2SP checkpoint {c}: {e}"));
+                    continue;
+                }
+            };
+            if verified.len() != 2 {
+                r.problems
+                    .push(format!("C2SP checkpoint {c}: not signed by both C2SP keys"));
+            }
+            if cp.origin != log.origin() {
+                r.problems.push(format!(
+                    "C2SP checkpoint {c}: origin {:?} is not the log's origin {:?}",
+                    cp.origin,
+                    log.origin()
+                ));
+            }
+            match self.checkpoints.iter().find(|s| s.checkpoint.counter == c) {
+                Some(s) if s.checkpoint.size == cp.size => {}
+                Some(_) => r.problems.push(format!(
+                    "C2SP checkpoint {c}: its size {} differs from checkpoint {c}",
+                    cp.size
+                )),
+                None => r
+                    .problems
+                    .push(format!("C2SP checkpoint {c}: there is no checkpoint {c}")),
+            }
+            match usize::try_from(cp.size) {
+                Ok(n) if n <= leaves.len() => {
+                    if c2sp::merkle_root(&leaves[..n]) != cp.root {
+                        r.problems.push(format!(
+                            "C2SP checkpoint {c}: the first {n} stored events do not match its RFC 6962 root"
+                        ));
+                    }
+                }
+                _ => r.problems.push(format!(
+                    "C2SP checkpoint {c} covers {} events but only {} are stored (truncated)",
+                    cp.size,
+                    leaves.len()
+                )),
+            }
+            if let Some((pc, ps)) = prev {
+                if c <= pc || cp.size < ps {
+                    r.problems.push(format!(
+                        "C2SP checkpoint {c} does not follow C2SP checkpoint {pc} (counter or size went back)"
+                    ));
+                }
+            }
+            prev = Some((c, cp.size));
+        }
+        let latest = self.checkpoints.last().map(|s| s.checkpoint.counter);
+        if latest.is_some_and(|l| prev.is_some_and(|(pc, _)| pc < l)) {
+            r.warnings.push(
+                "the latest checkpoint has no C2SP copy (interrupted? the next checkpoint will have one)"
+                    .into(),
+            );
+        }
     }
 }
 
@@ -1903,6 +2223,202 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A store with a C2SP identity, two events and two checkpoints.
+    fn c2sp_store(name: &str) -> (PathBuf, [Vkey; 2]) {
+        let d = tmpdir(name);
+        Store::init(&d).unwrap();
+        let vkeys = Store::c2sp_init(&d, "mnz.example/test-log", None).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        s.register_host("acme", "web-1", &to_hex(&agent_public_key(&[5; 32])))
+            .unwrap();
+        s.submit(&signed_line(&[5; 32], 0, 0, "log.line", "one"), true)
+            .unwrap();
+        s.checkpoint().unwrap();
+        s.submit(&signed_line(&[5; 32], 0, 1, "log.line", "two"), true)
+            .unwrap();
+        s.checkpoint().unwrap();
+        (d, vkeys)
+    }
+
+    #[test]
+    fn every_checkpoint_is_also_a_c2sp_checkpoint() {
+        let (d, vkeys) = c2sp_store("c2sp-basic");
+        let s = Store::open(&d, false).unwrap();
+        assert_eq!(s.c2sp_vkeys(), Some(vkeys.clone()));
+        assert_eq!(s.c2sp_checkpoints().len(), 2);
+        let leaves = s.ledger.rfc6962_leaves();
+        for (c2, sc) in s.c2sp_checkpoints().iter().zip(s.checkpoints()) {
+            assert_eq!(c2.counter, sc.checkpoint.counter);
+            // any C2SP client with the two vkeys accepts it
+            let (cp, v) = c2sp::open_checkpoint(c2.note.as_bytes(), &vkeys).unwrap();
+            assert_eq!(v.len(), 2);
+            assert_eq!(cp.origin, "mnz.example/test-log");
+            assert_eq!(cp.size, sc.checkpoint.size);
+            let n = cp.size as usize;
+            assert_eq!(cp.root, c2sp::merkle_root(&leaves[..n]));
+        }
+        let r = s.verify();
+        assert!(r.problems.is_empty() && r.warnings.is_empty(), "{r:?}");
+        // the vkeys survive a reopen and do not change
+        drop(s);
+        assert_eq!(Store::open(&d, false).unwrap().c2sp_vkeys(), Some(vkeys));
+    }
+
+    #[test]
+    fn c2sp_identity_is_created_once_and_checked() {
+        let d = tmpdir("c2sp-init");
+        let e = Store::c2sp_init(&d, "a.example/log", None).unwrap_err();
+        assert!(e.contains("not a store"), "{e}");
+        Store::init(&d).unwrap();
+        for bad in ["", "has space", "a+b", "tab\there", &"x".repeat(256)] {
+            assert!(Store::c2sp_init(&d, bad, None).is_err(), "accepted {bad:?}");
+        }
+        assert!(!d.join(Store::C2SP_KEYS).exists());
+        Store::c2sp_init(&d, "a.example/log", None).unwrap();
+        let e = Store::c2sp_init(&d, "a.example/log", None).unwrap_err();
+        assert!(e.contains("already has"), "{e}");
+        // a store without C2SP signs no C2SP checkpoints
+        let d2 = tmpdir("c2sp-none");
+        Store::init(&d2).unwrap();
+        let mut s = Store::open(&d2, true).unwrap();
+        s.checkpoint().unwrap();
+        assert!(s.c2sp_vkeys().is_none() && s.c2sp_checkpoints().is_empty());
+        assert!(!d2.join(Store::C2SP_CHECKPOINTS).exists());
+    }
+
+    #[test]
+    fn c2sp_checkpoints_catch_tampering() {
+        // an edited event: both trees' roots stop matching
+        let (d, _) = c2sp_store("c2sp-tamper-event");
+        let ev = d.join(Store::EVENTS);
+        let text = std::fs::read_to_string(&ev).unwrap();
+        std::fs::write(&ev, text.replacen("\"one\"", "\"0ne\"", 1)).unwrap();
+        let p = Store::open(&d, false).unwrap().verify().problems;
+        assert!(p.iter().any(|x| x.contains("RFC 6962 root")), "{p:?}");
+
+        // a note whose size line is edited: its signatures fail
+        let (d, _) = c2sp_store("c2sp-tamper-note");
+        let f = d.join(Store::C2SP_CHECKPOINTS);
+        let text = std::fs::read_to_string(&f).unwrap();
+        // (the first checkpoint covers 2 events: the host registration and "one")
+        let edited = text.replacen("\\n2\\n", "\\n3\\n", 1);
+        assert_ne!(edited, text);
+        std::fs::write(&f, edited).unwrap();
+        let p = Store::open(&d, false).unwrap().verify().problems;
+        assert!(p.iter().any(|x| x.contains("invalid signature")), "{p:?}");
+
+        // C2SP checkpoints swapped in order
+        let (d, _) = c2sp_store("c2sp-tamper-order");
+        let f = d.join(Store::C2SP_CHECKPOINTS);
+        let text = std::fs::read_to_string(&f).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        std::fs::write(&f, format!("{}\n{}\n", lines[1], lines[0])).unwrap();
+        let p = Store::open(&d, false).unwrap().verify().problems;
+        assert!(p.iter().any(|x| x.contains("does not follow")), "{p:?}");
+
+        // a C2SP checkpoint attached to the wrong MNZ checkpoint
+        let (d, _) = c2sp_store("c2sp-tamper-counter");
+        let f = d.join(Store::C2SP_CHECKPOINTS);
+        let text = std::fs::read_to_string(&f).unwrap();
+        std::fs::write(&f, text.replacen("{\"counter\":1,", "{\"counter\":2,", 1)).unwrap();
+        let p = Store::open(&d, false).unwrap().verify().problems;
+        assert!(
+            p.iter().any(|x| x.contains("differs from checkpoint 2")),
+            "{p:?}"
+        );
+
+        // the C2SP keys replaced by other keys: every note fails
+        let (d, _) = c2sp_store("c2sp-tamper-keys");
+        std::fs::remove_file(d.join(Store::C2SP_KEYS)).unwrap();
+        let p = Store::open(&d, false).unwrap().verify().problems;
+        assert!(p.iter().any(|x| x.contains("c2sp.json does not")), "{p:?}");
+        Store::c2sp_init(&d, "mnz.example/test-log", None).unwrap();
+        let p = Store::open(&d, false).unwrap().verify().problems;
+        assert!(
+            p.iter().any(|x| x.contains("no verifiable signatures")),
+            "{p:?}"
+        );
+
+        // the last C2SP line lost (crash between the two writes): a warning
+        let (d, _) = c2sp_store("c2sp-lost-line");
+        let f = d.join(Store::C2SP_CHECKPOINTS);
+        let text = std::fs::read_to_string(&f).unwrap();
+        std::fs::write(&f, format!("{}\n", text.lines().next().unwrap())).unwrap();
+        let r = Store::open(&d, false).unwrap().verify();
+        assert!(r.problems.is_empty(), "{r:?}");
+        assert!(
+            r.warnings.iter().any(|w| w.contains("no C2SP copy")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn the_log_is_published_as_c2sp_tiles() {
+        let (d, vkeys) = c2sp_store("c2sp-export");
+        let out = d.parent().unwrap().join("www");
+        let s = Store::open(&d, false).unwrap();
+        let (w, u) = s.c2sp_export(&out).unwrap();
+        assert!(w > 0 && u == 0);
+        let note = std::fs::read(out.join("checkpoint")).unwrap();
+        let (cp, _) = c2sp::open_checkpoint(&note, &vkeys).unwrap();
+        assert_eq!(cp.size, 3);
+        // both checkpoint sizes (2 and 3) have their partial tiles
+        for p in [
+            "tile/0/000.p/2",
+            "tile/0/000.p/3",
+            "tile/entries/000.p/2",
+            "tile/entries/000.p/3",
+        ] {
+            assert!(out.join(p).is_file(), "{p}");
+        }
+        let tile = std::fs::read(out.join("tile/0/000.p/3")).unwrap();
+        let leaves = s.ledger.rfc6962_leaves();
+        assert_eq!(tile, leaves.concat());
+        // again: nothing to write
+        assert_eq!(s.c2sp_export(&out).unwrap(), (0, w));
+        drop(s);
+
+        // the log grows: new partial tiles, a new checkpoint, old files kept
+        let mut s = Store::open(&d, true).unwrap();
+        s.submit(&signed_line(&[5; 32], 0, 2, "log.line", "three"), true)
+            .unwrap();
+        s.checkpoint().unwrap();
+        let (w2, u2) = s.c2sp_export(&out).unwrap();
+        assert_eq!(
+            u2,
+            w - 1,
+            "every old tile kept; only the checkpoint replaced"
+        );
+        assert!(w2 >= 3);
+        assert!(out.join("tile/0/000.p/4").is_file());
+
+        // an edited tile in the output is refused, nothing written
+        std::fs::write(out.join("tile/0/000.p/2"), b"forged").unwrap();
+        let e = s.c2sp_export(&out).unwrap_err();
+        assert!(e.contains("different contents"), "{e}");
+
+        // another log's directory is never overwritten
+        let (d2, _) = c2sp_store("c2sp-export-other");
+        let e = Store::open(&d2, false)
+            .unwrap()
+            .c2sp_export(&out)
+            .unwrap_err();
+        assert!(e.contains("not a checkpoint of this log"), "{e}");
+
+        // a store that fails verification is never published
+        let (d3, _) = c2sp_store("c2sp-export-bad");
+        let ev = d3.join(Store::EVENTS);
+        let text = std::fs::read_to_string(&ev).unwrap();
+        std::fs::write(&ev, text.replacen("\"one\"", "\"0ne\"", 1)).unwrap();
+        let out3 = d3.parent().unwrap().join("www");
+        let e = Store::open(&d3, false)
+            .unwrap()
+            .c2sp_export(&out3)
+            .unwrap_err();
+        assert!(e.contains("does not verify"), "{e}");
+        assert!(!out3.exists());
+    }
+
     #[test]
     fn anchors_attach_only_to_existing_checkpoints() {
         let d = tmpdir("anchors");
@@ -2029,8 +2545,30 @@ mod tests {
     }
 
     #[test]
+    fn largest_event_fits_one_c2sp_entry() {
+        // every field at its limit: the encoding must fit tlog-tiles' uint16
+        let e = Event {
+            version: 1,
+            tenant_id: "t".repeat(MAX_ID),
+            host_id: "h".repeat(MAX_ID),
+            seq_no: u64::MAX,
+            agent_time: u64::MAX,
+            ingest_time: u64::MAX,
+            event_type: "x".repeat(MAX_TYPE),
+            severity: "s".repeat(MAX_TYPE),
+            payload: "p".repeat(MAX_PAYLOAD),
+        };
+        assert!(check_fields(&e).is_ok());
+        assert!(
+            e.canonical().len() <= crate::c2sp::MAX_ENTRY,
+            "{}",
+            e.canonical().len()
+        );
+    }
+
+    #[test]
     fn published_limits_are_what_the_docs_say() {
-        assert_eq!(MAX_PAYLOAD, 65_536);
+        assert_eq!(MAX_PAYLOAD, 64_512);
         assert_eq!(MAX_LINE, 1_048_576);
         assert_eq!((MAX_ID, MAX_TYPE), (128, 64));
     }
@@ -2167,12 +2705,23 @@ mod tests {
         );
     }
 
+    /// An auditor's policy that trusts exactly these log keys.
+    fn pinned(keys: WireTrustedKeys) -> crate::bundle::TrustPolicy {
+        crate::bundle::TrustPolicy {
+            log_keys: keys,
+            ..Default::default()
+        }
+    }
+
     fn rotation_payload(r: &KeyRotation) -> String {
         serde_json::to_string(&WireKeyRotation::from_rotation(r)).unwrap()
     }
 
     #[test]
     fn log_key_rotation_end_to_end() {
+        use crate::bundle::TrustPolicy;
+        #[allow(unused_assignments)]
+        let mut tp = TrustPolicy::default();
         use crate::bundle::verify_bundle;
         let d = tmpdir("rotate");
         Store::init(&d).unwrap();
@@ -2205,42 +2754,45 @@ mod tests {
         );
 
         // an auditor that pinned the first key follows the rotation
-        let mut b = s.prove(None, Some(1), Some(c1.checkpoint.size)).unwrap();
+        let b = s.prove(None, Some(1), Some(c1.checkpoint.size)).unwrap();
         assert_eq!(b.key_rotations.len(), 1);
-        b.trusted_keys = Some(pin1.clone());
-        let v = verify_bundle(&b);
+        tp = pinned(pin1.clone());
+        let v = verify_bundle(&b, &tp);
         assert!(v.overall_ok, "{v:?}");
         assert_eq!(
             (v.rotations_ok, v.key_pin_ok, v.rotations_followed),
             (Some(true), Some(true), 1)
         );
-        // either pinned half alone is enough to follow
+        // a hybrid log's identity needs both halves pinned: either alone
+        // follows the chain but does not authenticate the signer
         for (e, m) in [(true, false), (false, true)] {
-            let mut x = b.clone();
-            x.trusted_keys = Some(WireTrustedKeys {
+            let half = pinned(WireTrustedKeys {
                 ed25519: pin1.ed25519.clone().filter(|_| e),
                 mldsa: pin1.mldsa.clone().filter(|_| m),
             });
-            assert!(verify_bundle(&x).overall_ok);
+            let v = verify_bundle(&b, &half);
+            assert!(v.signature_valid && !v.identity_authenticated && !v.overall_ok);
         }
         // without the rotations, the old pin does not match
         let mut x = b.clone();
         x.key_rotations.clear();
-        let v = verify_bundle(&x);
+        let v = verify_bundle(&x, &tp);
         assert!(!v.overall_ok && v.key_pin_ok == Some(false) && v.rotations_ok.is_none());
         // a tampered rotation fails the bundle, pinned or not
         let mut x = b.clone();
         x.key_rotations[0].handover_counter = 3;
-        x.trusted_keys = None;
-        let v = verify_bundle(&x);
+        let v = verify_bundle(&x, &tp);
+        assert!(!v.overall_ok && v.rotations_ok == Some(false), "{v:?}");
+        tp = TrustPolicy::default();
+        let v = verify_bundle(&x, &tp);
         assert!(!v.overall_ok && v.rotations_ok == Some(false), "{v:?}");
         // a pin outside the chain fails, and says which half
-        let mut x = b.clone();
-        x.trusted_keys = Some(WireTrustedKeys {
+        let x = b.clone();
+        tp = pinned(WireTrustedKeys {
             ed25519: Some(to_hex(&[9u8; 32])),
             mldsa: None,
         });
-        let v = verify_bundle(&x);
+        let v = verify_bundle(&x, &tp);
         assert!(!v.overall_ok && v.key_pin_ok == Some(false));
         assert!(v
             .notes
@@ -2251,13 +2803,13 @@ mod tests {
             .iter()
             .any(|n| n.contains("ML-DSA public key does not match")));
         // the old key's own checkpoints verify under the old pin
-        let mut x = s.prove(Some(2), None, None).unwrap();
-        x.trusted_keys = Some(pin1.clone());
-        let v = verify_bundle(&x);
+        let x = s.prove(Some(2), None, None).unwrap();
+        tp = pinned(pin1.clone());
+        let v = verify_bundle(&x, &tp);
         assert!(v.overall_ok && v.rotations_followed == 0, "{v:?}");
         // the new key's pin does not vouch for them
-        x.trusted_keys = Some(s.public_keys().1);
-        assert!(!verify_bundle(&x).overall_ok);
+        tp = pinned(s.public_keys().1);
+        assert!(!verify_bundle(&x, &tp).overall_ok);
 
         // the retired key signs after its handover: bundles and verify fail
         let late = old
@@ -2268,7 +2820,7 @@ mod tests {
         x.checkpoint = late.checkpoint.clone();
         x.signatures = late.signatures.clone();
         (x.inclusion, x.consistency) = (None, None);
-        let v = verify_bundle(&x);
+        let v = verify_bundle(&x, &tp);
         assert!(!v.overall_ok && v.rotations_ok == Some(false), "{v:?}");
         append_line(
             &d.join("checkpoints.jsonl"),
@@ -2287,6 +2839,9 @@ mod tests {
 
     #[test]
     fn rotations_chain_and_survive_reopening() {
+        use crate::bundle::TrustPolicy;
+        #[allow(unused_assignments)]
+        let mut tp = TrustPolicy::default();
         let d = tmpdir("rotate2");
         Store::init(&d).unwrap();
         let mut s = Store::open(&d, true).unwrap();
@@ -2306,20 +2861,20 @@ mod tests {
         );
         assert_eq!(s.key_rotations().len(), 2);
         assert!(s.verify().problems.is_empty());
-        let mut b = s.prove(None, None, None).unwrap();
-        b.trusted_keys = Some(pin1.clone());
-        let v = crate::bundle::verify_bundle(&b);
+        let b = s.prove(None, None, None).unwrap();
+        tp = pinned(pin1.clone());
+        let v = crate::bundle::verify_bundle(&b, &tp);
         assert!(v.overall_ok && v.rotations_followed == 2, "{v:?}");
         // checkpoint 3 is the second key's last (its handover): from the
         // first key that is exactly one rotation, not two
-        let mut b = s.prove(Some(3), None, None).unwrap();
-        b.trusted_keys = Some(pin1);
-        let v = crate::bundle::verify_bundle(&b);
+        let b = s.prove(Some(3), None, None).unwrap();
+        tp = pinned(pin1);
+        let v = crate::bundle::verify_bundle(&b, &tp);
         assert!(v.overall_ok && v.rotations_followed == 1, "{v:?}");
         // pinned to the middle key, the latest checkpoint is one rotation on
-        let mut b = s.prove(None, None, None).unwrap();
-        b.trusted_keys = Some(pin2);
-        let v = crate::bundle::verify_bundle(&b);
+        let b = s.prove(None, None, None).unwrap();
+        tp = pinned(pin2);
+        let v = crate::bundle::verify_bundle(&b, &tp);
         assert!(v.overall_ok && v.rotations_followed == 1, "{v:?}");
         // read-only stores cannot rotate
         assert!(s.rotate_key(None).unwrap_err().contains("for writing"));

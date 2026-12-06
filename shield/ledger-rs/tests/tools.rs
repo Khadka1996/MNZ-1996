@@ -55,6 +55,17 @@ fn code(o: &Output) -> i32 {
     o.status.code().unwrap_or(-1)
 }
 
+/// `mnz-verify verify - --trust POLICY` with the policy written to `dir`.
+fn verify_with(dir: &Path, bundle: &serde_json::Value, policy: &serde_json::Value) -> Output {
+    let f = dir.join("trust-policy.json");
+    fs::write(&f, policy.to_string()).unwrap();
+    run(
+        VERIFY,
+        &["verify", "-", "--trust", p(&f)],
+        Some(&bundle.to_string()),
+    )
+}
+
 fn p(x: &Path) -> &str {
     x.to_str().unwrap()
 }
@@ -223,16 +234,21 @@ fn full_pipeline_verifies_offline_with_witness_threshold() {
         None,
     ))
     .unwrap();
-    b["trusted_keys"] = keys["trusted_keys"].clone();
-    b["trusted_witnesses"] = serde_json::json!({ "keys": [w.witness_key], "threshold": 1 });
-    let o = run(VERIFY, &["verify", "-"], Some(&b.to_string()));
-    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    let mut policy = serde_json::json!({
+        "log_keys": keys["log_keys"],
+        "witnesses": { "keys": [w.witness_key], "threshold": 1 },
+    });
+    let o = verify_with(&w.base, &b, &policy);
+    let out = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(code(&o), 0, "{out}");
+    assert!(out.contains("WITNESS_QUORUM_VERIFIED      yes"), "{out}");
     // a policy needing two witnesses fails with only one
-    b["trusted_witnesses"]["threshold"] = 2.into();
-    assert_eq!(
-        code(&run(VERIFY, &["verify", "-"], Some(&b.to_string()))),
-        1
-    );
+    policy["witnesses"]["threshold"] = 2.into();
+    assert_eq!(code(&verify_with(&w.base, &b, &policy)), 1);
+    // the bundle cannot carry its own trust anchors
+    b["trusted_keys"] = keys["log_keys"].clone();
+    let o = run(VERIFY, &["verify", "-"], Some(&b.to_string()));
+    assert_eq!(code(&o), 2, "no trusted key given: usage error");
 
     // the log contains the agent's key rotations
     let ev = fs::read_to_string(w.events_file()).unwrap();
@@ -655,9 +671,11 @@ fn log_key_rotation_is_followed_by_witnesses_and_auditors() {
         None,
     ))
     .unwrap();
-    b["trusted_keys"] = keys1["trusted_keys"].clone();
-    b["trusted_witnesses"] = serde_json::json!({ "keys": [w.witness_key], "threshold": 1 });
-    let o = run(VERIFY, &["verify", "-"], Some(&b.to_string()));
+    let policy = serde_json::json!({
+        "log_keys": keys1["log_keys"],
+        "witnesses": { "keys": [w.witness_key], "threshold": 1 },
+    });
+    let o = verify_with(&w.base, &b, &policy);
     let report = String::from_utf8_lossy(&o.stderr);
     assert_eq!(code(&o), 0, "{report}");
     assert!(
@@ -666,10 +684,7 @@ fn log_key_rotation_is_followed_by_witnesses_and_auditors() {
     );
     // dropping the rotation from the bundle breaks the pin
     b.as_object_mut().unwrap().remove("key_rotations");
-    assert_eq!(
-        code(&run(VERIFY, &["verify", "-"], Some(&b.to_string()))),
-        1
-    );
+    assert_eq!(code(&verify_with(&w.base, &b, &policy)), 1);
 
     // usage errors
     let o = run(

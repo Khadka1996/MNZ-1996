@@ -63,6 +63,8 @@ Each row is an attack we actually ran, with the outcome we observed.
 | Forge, shorten, lengthen or transfer a consistency proof | **Rejected** | exhaustive tests + independent RFC 9162 oracle |
 | Tamper with a signed checkpoint's root/size/tip/counter | **Rejected** | Ed25519 and ML-DSA both fail |
 | Sign with a different key | **Rejected** | key pinning |
+| Sign with your own keys and name them as trusted inside the bundle (identity substitution) | **Rejected** (was VERIFIED; fixed) | trust comes only from the auditor's policy; `trusted_*` bundle fields refused; `mnz-verify verify` without a trusted key exits 2 |
+| Rewrite history, with a consistency proof from the rewritten tree's own old head | **Rejected** (was VERIFIED; fixed) | continuity only from the auditor's recorded head (`previous`) |
 | Strip the ML-DSA half of a hybrid signature (downgrade) | **Rejected** | signed `alg` decides required signatures (fixed) |
 | Add an unexpected signature to an Ed25519-only checkpoint | **Rejected** | alg policy |
 | Wycheproof: malleable, non-canonical, truncated, small-order-key signatures | **Rejected** | `verify_strict` + torsion-free key check |
@@ -199,7 +201,7 @@ chain), all in CI.
 | `keys.json` swapped for another key after a rotation | **Reported** by `verify-store` |
 | Crash at each step of a rotation | **Finished** on the next open for writing (or undone if nothing was logged); never two keys signing one counter |
 | Rotation into a token with a reused label or a wrong PIN | **Nothing logged**, no key file left behind |
-| A stolen retired key signs a rival rotation, shown to an auditor who pinned the old key and requires no witnesses | **Not caught by the bundle alone** (limit): witnesses refuse it, so require `trusted_witnesses` or re-pin after rotating |
+| A stolen retired key signs a rival rotation, shown to an auditor who pinned the old key and requires no witnesses | **Not caught by the bundle alone** (limit): witnesses refuse it, so require witnesses in the trust policy or re-pin after rotating |
 
 ### 2g. External timestamp anchors (RFC 3161)
 
@@ -251,6 +253,7 @@ Every fix ships with a regression test, so it cannot silently come back.
 | 20 | Medium | **Timestamp tokens accepted with altered envelopes:** 14 single-bit changes outside the signed data (SignedData version, digest-algorithm set, content tag, signer-identifier tag, digest parameters) still verified, because the DER parser was lenient and the signature does not cover those fields | bit-flip test of every byte of a real `openssl ts` token → strict version/tag/digest-list checks and a canonical re-encoding check; only flips inside the TSA's own certificate copy (which give the same result) remain accepted |
 | 21 | Test gap | Admin socket, key rotation in bundles, ingest certificate lifetime: the request size limit, the rotation index arithmetic in bundle verification, the `--max-cert-days` setting and the connect-error path survived injection | cargo-mutants; tests added (rotation followed from an older pin, 4 KiB module path, unreachable socket, 30-day certificate under a 60-day limit), 6 survivors reviewed as equivalent |
 | 22 | Test gap | Gossip and timestamp anchors: 26 injected bugs survived, incl. `mnz-gossip` and `mnz-ingest` options that silently fell back to defaults (`--max-conns`, `--max-cert-days`, `--reload-interval`, `--allow-unregistered`, rate and timeouts), `sync --every` exiting after one good round, the size limits on TSA replies, tokens, head files and requests, SHA-384/512 and combined-OID signature paths, the canonical-DER check (an out-of-order digest set and a token carrying CRLs), duplicate signed attributes, a TSA under an intermediate CA, and anchors for missing checkpoints | cargo-mutants; option parsing and the clock-skew, attribute and request-size rules extracted into unit-tested functions, real-binary and real-TSA tests added; 4 survivors reviewed as equivalent; re-run of all 70: all caught |
+| 23 | High | **Verifier trusted the bundle's own trust anchors:** `mnz-verify verify` read the trusted log keys, witnesses and TSA roots from the bundle it was checking, so a log signed with an attacker's own keys, naming those keys, verified; a bundle with no pins verified on any valid signature; and a consistency proof counted from whatever old head the bundle named. Reproduced at runtime with the binary built from commit 8c1abd7: an attacker-signed, self-pinned bundle printed VERIFIED, exit 0 | external review → trust moved to an auditor-side policy (`--trust`, `--trusted-*`), no trusted key = exit 2, named outcomes, history continuity only from the auditor's recorded head; regression tests run the exploit through the library and the real binary |
 
 ## 4. OWASP-style API checklist (shieldfy/API-Security-Checklist)
 

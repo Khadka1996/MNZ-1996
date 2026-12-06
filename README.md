@@ -140,8 +140,9 @@ python3 test_consistency.py  # consistency proofs, every (m, n) up to 64
 ```bash
 cd shield/ledger-rs
 cargo test                                    # parity vectors, proofs, signing, verifier, Wycheproof
+cargo run --bin mnz-verify -- sample-trust > trust.json   # the auditor's own trust policy
 cargo run --bin mnz-verify -- sample | \
-  cargo run --bin mnz-verify -- verify -      # offline verification => VERIFIED
+  cargo run --bin mnz-verify -- verify - --trust trust.json  # offline verification => VERIFIED
 ./demo-pipeline.sh                            # agent -> ledger -> witness -> verifier, then attacks
 ./demo-network.sh                             # the same over mTLS, with impostors refused
 ./demo-gossip.sh                              # 3 witnesses gossip; a split view is convicted

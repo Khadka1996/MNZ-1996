@@ -90,7 +90,7 @@ pub fn pubkey_json(s: &Store) -> serde_json::Value {
     let sched = s.schedule();
     serde_json::json!({
         "key_id": to_hex(&kid),
-        "trusted_keys": keys,
+        "log_keys": keys,
         "first_key_id": to_hex(&sched.first()),
         "rotations": sched.rotations(),
     })

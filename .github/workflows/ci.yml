@@ -57,6 +57,14 @@ jobs:
         working-directory: shield/testvectors/wycheproof
         run: sha256sum -c SHA256SUMS
 
+      - name: Pinned transparency-dev Merkle vectors are unmodified
+        working-directory: shield/testvectors/transparency-dev-merkle
+        run: sha256sum -c --quiet SHA256SUMS
+
+      - name: Pinned torchwood ML-DSA-44 data is unmodified
+        working-directory: shield/testvectors/torchwood
+        run: sha256sum -c SHA256SUMS
+
       - name: Formatting (rustfmt)
         working-directory: shield/ledger-rs
         run: cargo fmt --check
@@ -73,9 +81,17 @@ jobs:
         working-directory: shield/ledger-rs
         run: cargo test --locked --test cli
 
-      - name: Wycheproof — Ed25519 + ML-DSA-65 (420 adversarial cases)
+      - name: Wycheproof — Ed25519, ML-DSA-65 and ML-DSA-44 (adversarial cases)
         working-directory: shield/ledger-rs
         run: cargo test --locked --test wycheproof -- --nocapture
+
+      - name: C2SP — transparency-dev proof vectors and torchwood ML-DSA-44 data
+        working-directory: shield/ledger-rs
+        run: cargo test --locked --test c2sp_vectors --test c2sp_cli -- --nocapture
+
+      - name: Verifier trust anchoring (identity substitution and forged history refused)
+        working-directory: shield/ledger-rs
+        run: cargo test --locked --test trust_cli -- --nocapture
 
       - name: Agent -> ledger -> witness -> verifier, and attacks on each
         working-directory: shield/ledger-rs
@@ -131,9 +147,21 @@ jobs:
         working-directory: shield/ledger-rs
         run: ./demo-gossip.sh
 
-      - name: Offline verifier — clean bundle must VERIFY
+      - name: Offline verifier — clean bundle must VERIFY against the auditor's trust policy
         working-directory: shield/ledger-rs
-        run: cargo run --quiet --locked --bin mnz-verify -- sample | cargo run --quiet --locked --bin mnz-verify -- verify -
+        run: |
+          cargo run --quiet --locked --bin mnz-verify -- sample-trust > "$RUNNER_TEMP/trust.json"
+          cargo run --quiet --locked --bin mnz-verify -- sample | cargo run --quiet --locked --bin mnz-verify -- verify - --trust "$RUNNER_TEMP/trust.json"
+
+      - name: Offline verifier — no trust anchor given must be a usage error (exit 2)
+        working-directory: shield/ledger-rs
+        run: |
+          set +e
+          cargo run --quiet --locked --bin mnz-verify -- sample | cargo run --quiet --locked --bin mnz-verify -- verify -
+          rc=$?
+          set -e
+          if [ "$rc" -ne 2 ]; then echo "ERROR: verified without a trusted log key (exit $rc)"; exit 1; fi
+          echo "OK: a bundle cannot vouch for its own signer"
 
       - name: Fuzz the offline verifier (no crash, no hang, no forgery)
         working-directory: shield/ledger-rs
@@ -146,11 +174,39 @@ jobs:
       - name: Offline verifier — tampered bundle must FAIL (exit 1)
         working-directory: shield/ledger-rs
         run: |
-          if cargo run --quiet --locked --bin mnz-verify -- sample --tamper | cargo run --quiet --locked --bin mnz-verify -- verify -; then
+          cargo run --quiet --locked --bin mnz-verify -- sample-trust > "$RUNNER_TEMP/trust.json"
+          if cargo run --quiet --locked --bin mnz-verify -- sample --tamper | cargo run --quiet --locked --bin mnz-verify -- verify - --trust "$RUNNER_TEMP/trust.json"; then
             echo "ERROR: tampered bundle verified — that must never happen"; exit 1
           else
             echo "OK: tampered bundle correctly rejected"
           fi
+
+  c2sp-interop:
+    name: C2SP interop with the Go reference code (both directions)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+
+      - name: Install Go (version from go.mod)
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: shield/interop/c2sp-go/go.mod
+          cache: false
+
+      # Module versions are fixed in go.mod; their content is checked against
+      # the Go checksum database (GOSUMDB, on by default) as they download.
+      - name: Resolve Go modules (checked against sum.golang.org)
+        working-directory: shield/interop/c2sp-go
+        run: go mod tidy && go mod verify && cat go.sum
+
+      - name: Go reads, verifies and proves MNZ's tiles; MNZ verifies Go's cosignatures
+        run: ./shield/interop/c2sp-interop.sh
 
   formal-proofs:
     name: Formal proofs of the Merkle code (Kani model checker)

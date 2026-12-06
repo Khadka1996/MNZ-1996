@@ -25,6 +25,7 @@ pub mod admin;
 pub mod agent;
 #[cfg(feature = "anchor")]
 pub mod anchor;
+pub mod c2sp;
 #[cfg(feature = "tools")]
 pub mod cli;
 #[cfg(feature = "tools")]
@@ -120,20 +121,45 @@ fn largest_pow2_below(n: usize) -> usize {
     1usize << (usize::BITS - 1 - (n - 1).leading_zeros())
 }
 
+/// How a Merkle tree hashes: the node function and the root of the empty
+/// tree. The proof algorithms below are written once over this, and used
+/// with MNZ's own SHA3-256 tree ([`Sha3Tree`], the public functions) and
+/// with the standard RFC 6962 SHA-256 tree kept alongside it for C2SP
+/// interoperability (`c2sp::Rfc6962`).
+pub(crate) trait TreeHash {
+    fn empty() -> Hash;
+    fn node(left: &Hash, right: &Hash) -> Hash;
+}
+
+/// MNZ-1996's tree: SHA3-256 with SHIELD domain tags.
+pub(crate) struct Sha3Tree;
+
+impl TreeHash for Sha3Tree {
+    fn empty() -> Hash {
+        sha3(&[DOMAIN_EMPTY])
+    }
+    fn node(left: &Hash, right: &Hash) -> Hash {
+        node_hash(left, right)
+    }
+}
+
 /// Merkle Tree Hash over the given leaves.
-pub fn merkle_root(leaves: &[Hash]) -> Hash {
+pub(crate) fn merkle_root_t<T: TreeHash>(leaves: &[Hash]) -> Hash {
     match leaves.len() {
-        0 => sha3(&[DOMAIN_EMPTY]),
+        0 => T::empty(),
         1 => leaves[0],
         n => {
             let k = largest_pow2_below(n);
-            node_hash(&merkle_root(&leaves[..k]), &merkle_root(&leaves[k..]))
+            T::node(
+                &merkle_root_t::<T>(&leaves[..k]),
+                &merkle_root_t::<T>(&leaves[k..]),
+            )
         }
     }
 }
 
 /// Audit path for leaf `i`; a verifier never needs the whole tree.
-pub fn inclusion_proof(leaves: &[Hash], i: usize) -> Vec<Hash> {
+pub(crate) fn inclusion_proof_t<T: TreeHash>(leaves: &[Hash], i: usize) -> Vec<Hash> {
     assert!(i < leaves.len(), "leaf index out of range");
     let n = leaves.len();
     if n == 1 {
@@ -141,19 +167,24 @@ pub fn inclusion_proof(leaves: &[Hash], i: usize) -> Vec<Hash> {
     }
     let k = largest_pow2_below(n);
     if i < k {
-        let mut p = inclusion_proof(&leaves[..k], i);
-        p.push(merkle_root(&leaves[k..]));
+        let mut p = inclusion_proof_t::<T>(&leaves[..k], i);
+        p.push(merkle_root_t::<T>(&leaves[k..]));
         p
     } else {
-        let mut p = inclusion_proof(&leaves[k..], i - k);
-        p.push(merkle_root(&leaves[..k]));
+        let mut p = inclusion_proof_t::<T>(&leaves[k..], i - k);
+        p.push(merkle_root_t::<T>(&leaves[..k]));
         p
     }
 }
 
 /// Recompute the root from a single leaf + its audit path (mirror of
 /// `inclusion_proof`). Returns `None` if the proof is malformed.
-pub fn root_from_proof(leaf: &Hash, i: usize, n: usize, proof: &[Hash]) -> Option<Hash> {
+pub(crate) fn root_from_proof_t<T: TreeHash>(
+    leaf: &Hash,
+    i: usize,
+    n: usize,
+    proof: &[Hash],
+) -> Option<Hash> {
     // Reject out-of-range indices (incl. the empty tree). Without this, a proof
     // valid for one index could "verify" for an index outside the tree, and
     // n == 0 would underflow below.
@@ -166,16 +197,22 @@ pub fn root_from_proof(leaf: &Hash, i: usize, n: usize, proof: &[Hash]) -> Optio
     let k = largest_pow2_below(n);
     let (&sibling, rest) = proof.split_last()?;
     if i < k {
-        let left = root_from_proof(leaf, i, k, rest)?;
-        Some(node_hash(&left, &sibling))
+        let left = root_from_proof_t::<T>(leaf, i, k, rest)?;
+        Some(T::node(&left, &sibling))
     } else {
-        let right = root_from_proof(leaf, i - k, n - k, rest)?;
-        Some(node_hash(&sibling, &right))
+        let right = root_from_proof_t::<T>(leaf, i - k, n - k, rest)?;
+        Some(T::node(&sibling, &right))
     }
 }
 
-pub fn verify_inclusion(leaf: &Hash, i: usize, n: usize, proof: &[Hash], root: &Hash) -> bool {
-    matches!(root_from_proof(leaf, i, n, proof), Some(r) if &r == root)
+pub(crate) fn verify_inclusion_t<T: TreeHash>(
+    leaf: &Hash,
+    i: usize,
+    n: usize,
+    proof: &[Hash],
+    root: &Hash,
+) -> bool {
+    matches!(root_from_proof_t::<T>(leaf, i, n, proof), Some(r) if &r == root)
 }
 
 // ------------ consistency proofs (RFC 6962 §2.1.2 / RFC 9162 §2.1.4) ------------
@@ -183,39 +220,39 @@ pub fn verify_inclusion(leaf: &Hash, i: usize, n: usize, proof: &[Hash], root: &
 // n: nothing in the first m entries was changed, removed or reordered. The
 // verifier needs only the two roots plus O(log n) hashes, never the log.
 
-fn subproof(m: usize, leaves: &[Hash], b: bool, out: &mut Vec<Hash>) {
+fn subproof<T: TreeHash>(m: usize, leaves: &[Hash], b: bool, out: &mut Vec<Hash>) {
     let n = leaves.len();
     if m == n {
         if !b {
-            out.push(merkle_root(leaves));
+            out.push(merkle_root_t::<T>(leaves));
         }
         return;
     }
     let k = largest_pow2_below(n);
     if m <= k {
-        subproof(m, &leaves[..k], b, out);
-        out.push(merkle_root(&leaves[k..]));
+        subproof::<T>(m, &leaves[..k], b, out);
+        out.push(merkle_root_t::<T>(&leaves[k..]));
     } else {
-        subproof(m - k, &leaves[k..], false, out);
-        out.push(merkle_root(&leaves[..k]));
+        subproof::<T>(m - k, &leaves[k..], false, out);
+        out.push(merkle_root_t::<T>(&leaves[..k]));
     }
 }
 
 /// `PROOF(m, D[n])` for the tree over `leaves` (size n). Empty when `m == 0`
 /// or `m == n` (the verifier then checks both roots directly).
 /// Panics if `m > leaves.len()`, like `inclusion_proof` on a bad index.
-pub fn consistency_proof(leaves: &[Hash], m: usize) -> Vec<Hash> {
+pub(crate) fn consistency_proof_t<T: TreeHash>(leaves: &[Hash], m: usize) -> Vec<Hash> {
     assert!(m <= leaves.len(), "old size out of range");
     let mut out = Vec::new();
     if m != 0 && m != leaves.len() {
-        subproof(m, leaves, true, &mut out);
+        subproof::<T>(m, leaves, true, &mut out);
     }
     out
 }
 
 /// Mirror of `subproof`: consume `proof` from the end and return the
 /// `(old_root, new_root)` it implies, or `None` if it is malformed.
-fn roots_from_subproof(
+fn roots_from_subproof<T: TreeHash>(
     m: usize,
     n: usize,
     proof: &[Hash],
@@ -232,12 +269,66 @@ fn roots_from_subproof(
     let (last, rest) = proof.split_last()?;
     let k = largest_pow2_below(n);
     if m <= k {
-        let (o, nw) = roots_from_subproof(m, k, rest, b, old_root)?;
-        Some((o, node_hash(&nw, last)))
+        let (o, nw) = roots_from_subproof::<T>(m, k, rest, b, old_root)?;
+        Some((o, T::node(&nw, last)))
     } else {
-        let (o, nw) = roots_from_subproof(m - k, n - k, rest, false, old_root)?;
-        Some((node_hash(last, &o), node_hash(last, &nw)))
+        let (o, nw) = roots_from_subproof::<T>(m - k, n - k, rest, false, old_root)?;
+        Some((T::node(last, &o), T::node(last, &nw)))
     }
+}
+
+/// True iff `proof` shows the size-`m` tree with `old_root` is a prefix of the
+/// size-`n` tree with `new_root`. Truncation (`m > n`) is rejected outright.
+pub(crate) fn verify_consistency_t<T: TreeHash>(
+    m: usize,
+    n: usize,
+    old_root: &Hash,
+    new_root: &Hash,
+    proof: &[Hash],
+) -> bool {
+    if m > n {
+        return false;
+    }
+    if m == 0 {
+        // The empty tree is a prefix of every tree; it still has a fixed
+        // root, and so does the new tree if it is empty too. (0 -> 0 used to
+        // ignore `new_root`; found by the transparency-dev/merkle vectors.)
+        return proof.is_empty() && *old_root == T::empty() && (n != 0 || new_root == old_root);
+    }
+    if m == n {
+        return proof.is_empty() && old_root == new_root;
+    }
+    matches!(
+        roots_from_subproof::<T>(m, n, proof, true, old_root),
+        Some((o, nw)) if &o == old_root && &nw == new_root
+    )
+}
+
+/// Merkle Tree Hash over the given leaves.
+pub fn merkle_root(leaves: &[Hash]) -> Hash {
+    merkle_root_t::<Sha3Tree>(leaves)
+}
+
+/// Audit path for leaf `i`; a verifier never needs the whole tree.
+/// Panics if `i` is out of range.
+pub fn inclusion_proof(leaves: &[Hash], i: usize) -> Vec<Hash> {
+    inclusion_proof_t::<Sha3Tree>(leaves, i)
+}
+
+/// Recompute the root from a single leaf + its audit path. Returns `None`
+/// if the proof is malformed.
+pub fn root_from_proof(leaf: &Hash, i: usize, n: usize, proof: &[Hash]) -> Option<Hash> {
+    root_from_proof_t::<Sha3Tree>(leaf, i, n, proof)
+}
+
+pub fn verify_inclusion(leaf: &Hash, i: usize, n: usize, proof: &[Hash], root: &Hash) -> bool {
+    verify_inclusion_t::<Sha3Tree>(leaf, i, n, proof, root)
+}
+
+/// `PROOF(m, D[n])`: empty when `m == 0` or `m == n`.
+/// Panics if `m > leaves.len()`.
+pub fn consistency_proof(leaves: &[Hash], m: usize) -> Vec<Hash> {
+    consistency_proof_t::<Sha3Tree>(leaves, m)
 }
 
 /// True iff `proof` shows the size-`m` tree with `old_root` is a prefix of the
@@ -249,20 +340,7 @@ pub fn verify_consistency(
     new_root: &Hash,
     proof: &[Hash],
 ) -> bool {
-    if m > n {
-        return false;
-    }
-    if m == 0 {
-        // The empty tree is a prefix of every tree; it still has a fixed root.
-        return proof.is_empty() && *old_root == merkle_root(&[]);
-    }
-    if m == n {
-        return proof.is_empty() && old_root == new_root;
-    }
-    matches!(
-        roots_from_subproof(m, n, proof, true, old_root),
-        Some((o, nw)) if &o == old_root && &nw == new_root
-    )
+    verify_consistency_t::<Sha3Tree>(m, n, old_root, new_root, proof)
 }
 
 /// What went wrong with a host's sequence numbers.
@@ -312,6 +390,16 @@ impl Ledger {
 
     pub fn leaves(&self) -> Vec<Hash> {
         self.events.iter().map(Event::leaf_hash).collect()
+    }
+
+    /// Leaves of the standard RFC 6962 SHA-256 tree kept alongside the
+    /// SHA3-256 tree for C2SP interoperability: each entry is the event's
+    /// canonical encoding, the same bytes the SHA3 leaf hashes.
+    pub fn rfc6962_leaves(&self) -> Vec<Hash> {
+        self.events
+            .iter()
+            .map(|e| c2sp::leaf_hash(&e.canonical()))
+            .collect()
     }
 
     pub fn root(&self) -> Hash {
@@ -1859,6 +1947,15 @@ mod tests {
             ));
         }
         assert!(verify_consistency(0, 5, &merkle_root(&[]), &roots[5], &[]));
+        // both empty: the new root must be the empty root as well
+        assert!(verify_consistency(
+            0,
+            0,
+            &merkle_root(&[]),
+            &merkle_root(&[]),
+            &[]
+        ));
+        assert!(!verify_consistency(0, 0, &merkle_root(&[]), &roots[1], &[]));
         assert!(!verify_consistency(0, 5, &roots[1], &roots[5], &[]));
         assert!(!verify_consistency(
             0,

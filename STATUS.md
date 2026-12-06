@@ -38,7 +38,7 @@ does not exist as code yet.
 | Stable ML-DSA key across restarts | ✅ | keys derived from stored 32-byte seeds; Wycheproof seeded-keygen vectors pass |
 | Monotonic checkpoint counter enforced | ✅ | `check_progression`: rejects rollback, equivocation, shrink, time reversal, and any key change not backed by a logged, doubly-signed rotation (`check_progression_with` + `KeySchedule`) |
 | **Persistent storage** (PostgreSQL append-only role) | 🟡 | `mnz-ledger`: append-only JSON-lines files, fsync per event, OS lock, crash repair, full self-audit (`verify-store`). Not PostgreSQL; whole log held in memory |
-| Offline verifier CLI `mnz-verify` | ✅ | strict, fuzzed, hostile-input tested |
+| Offline verifier CLI `mnz-verify` | ✅ | strict, fuzzed, hostile-input tested; trust (log keys, witnesses, TSA roots, recorded tree head) comes only from the auditor's policy, never from the bundle; reports each outcome (signature, identity, inclusion, history continuity, witness quorum, time anchor) separately |
 | Agent event signatures, forward-secure epoch keys | ✅ | `mnz-agent`: SHA3 seed ratchet, next key announced under the previous key; ledger enforces the key chain; enrolment revocable (`revoke-host`). Agent keys are files, not TPM |
 | Witnesses, gossip, split-view detection | 🟡 | `mnz-witness`: append-only countersigning, rollback refusal, offline-checkable equivocation/fork/truncation/time-reversal evidence checked against every checkpoint it ever accepted; signed witness heads exchanged by `gossip` (catch up with a log proof, convict split views); `mnz-verify` enforces a k-of-n witness threshold (`demo-gossip.sh`). Gossip over mutual TLS with `mnz-gossip` (witnesses serve signed heads, the log serves consistency proofs, `sync` catches up or convicts); peers configured by hand, no discovery; no external timestamp anchor |
 | External timestamping / Ethereum anchor | 🟡 | RFC 3161 TSA anchors (`mnz-anchor`): tokens over checkpoints stored in the log, carried in bundles, checked offline by `mnz-verify` against pinned TSA roots; tested against a real TSA (`openssl ts`). No blockchain anchor; anchoring is manual |
@@ -166,9 +166,12 @@ Trillian, immudb) where they are ahead today, while keeping what they lack
 (post-quantum signatures, offline-checkable split-view evidence, the full
 host-to-auditor pipeline, external time anchors).
 
-1. Interoperability with the open transparency-log specifications (C2SP):
-   signed-note checkpoints, the tlog-witness protocol (so existing public
-   witnesses can cosign our logs) and tlog-tiles static storage.
+1. Interoperability with the open transparency-log specifications (C2SP),
+   started: signed-note checkpoints (Ed25519 + ML-DSA-44) over a parallel
+   RFC 6962 SHA-256 tree, cosignature formats, tlog-tiles export and
+   `mnz-verify c2sp`, checked against transparency-dev, Go sumdb and
+   torchwood data, with a Go round trip in CI. Next: the tlog-witness
+   protocol, so existing public witnesses can cosign our logs.
 2. Formal verification, started: the Merkle checks are proved crash-free
    for every size (Kani, in CI). Next: longer proofs, the encoding and
    the checkpoint progression rules.

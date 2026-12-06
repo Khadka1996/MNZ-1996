@@ -77,7 +77,9 @@ byte-for-byte (published vectors).
 ## Wycheproof
 
 `tests/wycheproof.rs` runs the pinned C2SP Wycheproof vectors (Ed25519: 210,
-ML-DSA-65 verify: 210, ML-DSA-65 seeded keygen: 39 keys / 84 signatures) against `verify_ed25519_sig` / `verify_mldsa65_sig`.
+ML-DSA-65 verify: 210, ML-DSA-65 seeded keygen: 39 keys / 84 signatures,
+ML-DSA-44 verify: 180, ML-DSA-44 seeded keygen) against `verify_ed25519_sig` /
+`verify_mldsa65_sig` / `c2sp::verify_mldsa44_sig`.
 Policy: `valid` must verify, `invalid` and `acceptable` must be rejected.
 The first run found that `verify_strict` accepts **mixed-order** Ed25519 public
 keys (tcId 160–180), on which different verifiers can disagree; we now also
@@ -126,24 +128,59 @@ for pinned, reproducible builds. See
 
 ## Offline verifier (`mnz-verify`)
 
-The **trust anchor**: a standalone CLI that checks a signed checkpoint and an
-inclusion proof with **no server and no network**. It reads a self-contained
-JSON *bundle* (checkpoint + signatures + optional inclusion proof + optional
-pinned keys) and reports pass/fail per check.
+A standalone CLI that checks a signed checkpoint and its proofs with **no
+server and no network**. It reads two things that come from different places:
+
+- the **bundle** (`mnz-ledger prove`): evidence only. Checkpoint, signatures,
+  inclusion and consistency proofs, cosignatures, rotations, anchors.
+- the auditor's **trust policy**: which log keys, witnesses and TSA roots
+  the auditor trusts, and the last tree head it recorded. Obtained out of
+  band (`mnz-ledger pubkey`, `mnz-witness pubkey`, `mnz-anchor pin`), never
+  from the bundle.
+
+A bundle cannot vouch for its own signer. Without a trusted log key,
+`mnz-verify verify` refuses to run (exit 2).
 
 ```bash
-cargo run --bin mnz-verify -- sample            # print a sample bundle (JSON)
-cargo run --bin mnz-verify -- sample | \
-  cargo run --bin mnz-verify -- verify -        # => VERIFIED (exit 0)
-cargo run --bin mnz-verify -- sample --tamper | \
-  cargo run --bin mnz-verify -- verify -        # => NOT VERIFIED (exit 1)
+mnz-verify sample > bundle.json                 # a sample bundle (JSON)
+mnz-verify sample-trust > trust.json            # the sample log's trust policy
+mnz-verify verify bundle.json --trust trust.json            # => VERIFIED (exit 0)
+mnz-verify sample --tamper | mnz-verify verify - --trust trust.json  # => NOT VERIFIED (exit 1)
+# or give the trust as flags:
+mnz-verify verify bundle.json --trusted-ed25519 HEX --trusted-mldsa @mldsa.hex \
+  [--trusted-witnesses witnesses.json] [--trusted-tsa-roots roots.json] \
+  [--trusted-previous SIZE:ROOT] [--require-inclusion]
 ```
 
-It verifies: the Ed25519 signature, the ML-DSA signature (hybrid requires
-**both**), optional key pinning (the keys must be the *expected* ones, not just
-*some* valid key), that the event is included under the signed root, and —
-optionally — a consistency proof that the signed tree extends the
-`(old_size, old_root)` the auditor recorded earlier (append-only).
+A trust policy (`deny_unknown_fields`, like the bundle):
+
+```json
+{
+  "log_keys": { "ed25519": "HEX", "mldsa": "HEX" },
+  "witnesses": { "keys": ["HEX", "HEX", "HEX"], "threshold": 2 },
+  "tsa": { "roots": ["DER HEX"] },
+  "previous": { "size": 1200, "root": "HEX" },
+  "require_inclusion": true
+}
+```
+
+Only `log_keys` is required (for a hybrid log, both halves). The report names
+what was established, each one separately:
+
+| Outcome | Means |
+|---|---|
+| `SIGNATURE_VALID` | the signatures the signed `alg` requires are present and valid |
+| `IDENTITY_AUTHENTICATED` | ...and were made by the trusted log keys (directly or through a valid rotation chain from them) |
+| `INCLUSION_VERIFIED` | the bundle's event is in the signed tree |
+| `HISTORY_CONTINUITY_VERIFIED` | the signed tree provably extends the auditor's own recorded tree head (`previous`) |
+| `WITNESS_QUORUM_VERIFIED` | the policy's witness threshold is met |
+| `TIME_ANCHORED` | an anchor from a trusted TSA verifies |
+
+**VERIFIED** (exit 0) means: signature valid, identity authenticated, every
+check whose evidence is present passes, and everything the policy requires
+(`previous`, `witnesses`, `tsa`, `require_inclusion`) was established. A
+consistency proof from an old head the *bundle* names is checked but never
+counts as history continuity: only the auditor's own recorded head does.
 
 Strictness rules (each one backed by a regression test):
 
@@ -151,8 +188,10 @@ Strictness rules (each one backed by a regression test):
   checkpoint (`ed25519+ml-dsa-65`) with either half missing fails; it is a
   downgrade, not a warning. An `ed25519` checkpoint must not carry an ML-DSA
   half, and an unknown `alg` fails.
-- **Unknown JSON fields are rejected**, so a typo such as `trusted_key` cannot
-  silently switch off key pinning.
+- **Unknown JSON fields are rejected**, in the bundle and in the policy, so a
+  typo cannot silently switch off a check, and a bundle carrying the old
+  self-pinning fields (`trusted_keys`, `trusted_witnesses`, `trusted_tsa`) is
+  refused rather than read.
 - **Attacker-chosen sizes up to 2^64 - 1 fail fast**, never hang or panic.
 
 `fuzz/fuzz_verify.py` throws thousands of mutated bundles at the real binary
@@ -241,9 +280,10 @@ content, same size with different root, a later counter over a smaller tree,
 or time going backwards) are written out as **evidence**; anyone can check
 it with `mnz-witness check-evidence`, with no trust in the witness.
 
-`mnz-verify` accepts the cosignatures in a bundle and, if the auditor sets
-`trusted_witnesses: {keys, threshold}`, requires that many distinct trusted
-witnesses to have countersigned the checkpoint.
+`mnz-verify` accepts the cosignatures in a bundle and, if the auditor's trust
+policy sets `witnesses: {keys, threshold}` (or `--trusted-witnesses FILE`),
+requires that many distinct trusted witnesses to have countersigned the
+checkpoint.
 
 The witness keeps **every** checkpoint it accepted (`history.jsonl`, checked
 on start), so the log cannot later re-sign an old counter with different
@@ -445,8 +485,9 @@ curl -sS -H 'Content-Type: application/timestamp-query' \
 mnz-anchor add --store log/ --tsa-root tsa-root.pem r.tsr     # checked, then stored
 mnz-ledger prove --store log/ --counter 7 > bundle.json      # the bundle carries the token
 mnz-anchor pin --tsa-root tsa-root.pem                       # {"roots": [...]} for the auditor
-# the auditor sets "trusted_tsa" in the bundle to that value; mnz-verify then
-# requires a valid anchor from that TSA:
+# the auditor saves that as roots.json (or "tsa" in its trust policy);
+# mnz-verify verify ... --trusted-tsa-roots roots.json then requires a valid
+# anchor from that TSA:
 #   [ok  ] timestamp anchor (TSA time 1796570000)
 ```
 
@@ -467,6 +508,49 @@ v2; `openssl ts -verify` agrees): tampering with any signed byte, a token
 for another checkpoint, an unpinned TSA, a certificate without the
 timeStamping usage or for TLS only, an expired TSA certificate, and a
 non-TSTInfo content are all refused.
+
+### C2SP interop: signed notes, cosignatures, tiles
+
+Besides its own format, a log can publish in the open transparency-log
+formats from [c2sp.org](https://c2sp.org), so that tools built for them
+(Go's `sumdb/note` and `tlog`, torchwood, witnesses) can read and check it.
+
+```bash
+mnz-ledger c2sp-init --store log/ --origin example.org/mnz   # once; prints the two vkeys
+mnz-ledger c2sp-vkeys --store log/                           # the verifier keys again
+mnz-ledger c2sp-checkpoint --store log/                      # latest C2SP checkpoint (signed note)
+mnz-ledger c2sp-export --store log/ --out www/               # tlog-tiles: checkpoint, tile/..., tile/entries/...
+mnz-verify c2sp www/checkpoint --vkey VKEY [--vkey VKEY ...] [--quorum N]
+```
+
+- A **second tree** over the same events, SHA-256 per RFC 6962 (leaf
+  `0x00 || canonical event bytes`), next to the SHA3-256 tree. Every native
+  checkpoint also gets a C2SP checkpoint (`c2sp-checkpoints.jsonl`) for the
+  same size; `verify-store` recomputes both trees and checks both.
+- Signed with **Ed25519** (C2SP type 0x01) and **ML-DSA-44** (cosignature
+  type 0x06, over `subtree/v1`), keys in `c2sp.json` (mode 0600; the
+  Ed25519 key can be in a PKCS#11 token). The native checkpoints keep
+  Ed25519 + ML-DSA-65.
+- Strict parsing: canonical base64 only, at most 100 signatures and 512 KiB
+  per note, duplicate key names/IDs refused, ML-DSA-44 cosignatures refused
+  on checkpoints with extension lines, timestamps above 2^63 - 1 refused
+  (both as the Go reference code does).
+- Events are at most 64,512 bytes (`MAX_PAYLOAD`), so each fits one C2SP
+  entry (uint16 length prefix).
+- `c2sp-export` refuses a store that fails verification, never changes a
+  published full tile, and writes the checkpoint last.
+
+Checked against other implementations:
+
+| What | Against |
+|---|---|
+| RFC 6962 inclusion and consistency proofs | 196 transparency-dev/merkle vectors ([`../testvectors/transparency-dev-merkle`](../testvectors/transparency-dev-merkle)) |
+| Signed-note signing and verifying, key IDs, vkeys | Go `golang.org/x/mod/sumdb/note` test vectors (byte-identical signatures) |
+| ML-DSA-44 keys from seeds, ML-DSA-44 cosignatures | torchwood v0.11.0 litewitness data ([`../testvectors/torchwood`](../testvectors/torchwood)) and Wycheproof |
+| Tiles, both directions | `shield/interop/c2sp-interop.sh` (CI job `c2sp-interop`): Go reads MNZ's tiles, checks every entry, proves inclusion of every entry and consistency from an older checkpoint, and cosigns; `mnz-verify c2sp` checks Go's Ed25519 and ML-DSA-44 cosignatures; tampered tiles, entries and checkpoints are refused |
+
+Not done yet: the tlog-witness HTTP protocol (submitting checkpoints to public
+witnesses) and tlog-witness cosignature collection by `mnz-witness`.
 
 ### Honest limits of these MVPs
 

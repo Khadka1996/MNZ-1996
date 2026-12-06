@@ -190,8 +190,11 @@ def verify_consistency(m: int, n: int, old_root: bytes, new_root: bytes,
     if not (0 <= m <= n):
         return False
     if m == 0:
-        # The empty tree is a prefix of every tree; it still has a fixed root.
-        return not proof and old_root == merkle_root([])
+        # The empty tree is a prefix of every tree; it still has a fixed root,
+        # and so does the new tree if it is empty too (found by the
+        # transparency-dev/merkle vectors: 0 -> 0 ignored new_root).
+        return (not proof and old_root == merkle_root([])
+                and (n != 0 or new_root == old_root))
     if m == n:
         return not proof and old_root == new_root
     try:

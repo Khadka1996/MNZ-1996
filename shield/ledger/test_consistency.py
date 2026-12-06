@@ -151,6 +151,11 @@ def main() -> int:
         fail("size-0 with non-empty root accepted")
     if verify_consistency(0, 5, merkle_root([]), roots[5], [roots[1]]):
         fail("size-0 with non-empty proof accepted")
+    # both empty: the new root must be the empty root as well
+    if not verify_consistency(0, 0, merkle_root([]), merkle_root([]), []):
+        fail("0 -> 0 with the empty roots rejected")
+    if verify_consistency(0, 0, merkle_root([]), roots[1], []):
+        fail("0 -> 0 with a non-empty new root accepted")
     # negative sizes
     if verify_consistency(-1, 5, roots[0], roots[5], []):
         fail("negative old size accepted")

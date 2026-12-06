@@ -34,10 +34,25 @@ fn sample(tamper: bool) -> Vec<u8> {
     c.output().unwrap().stdout
 }
 
+/// `verify - --trust FILE` with the sample log's trust policy.
+fn verify_args() -> Vec<std::ffi::OsString> {
+    let f = std::env::temp_dir().join(format!("mnz-cli-trust-{}.json", std::process::id()));
+    let policy = Command::new(BIN)
+        .arg("sample-trust")
+        .output()
+        .unwrap()
+        .stdout;
+    std::fs::write(&f, policy).unwrap();
+    vec![os("verify"), os("-"), os("--trust"), f.into_os_string()]
+}
+
 #[test]
 fn genuine_verifies_and_tampered_fails() {
-    assert_eq!(run(&[os("verify"), os("-")], &sample(false)), 0);
-    assert_eq!(run(&[os("verify"), os("-")], &sample(true)), 1);
+    let v = verify_args();
+    assert_eq!(run(&v, &sample(false)), 0);
+    assert_eq!(run(&v, &sample(true)), 1);
+    // without a trust policy the verifier refuses to judge (usage error)
+    assert_eq!(run(&[os("verify"), os("-")], &sample(false)), 2);
 }
 
 #[test]
@@ -50,7 +65,7 @@ fn hostile_inputs_exit_cleanly_never_panic() {
         ("oversized (17 MB)", vec![b' '; 17 * 1024 * 1024], 2),
     ];
     for (name, input, want) in cases {
-        assert_eq!(run(&[os("verify"), os("-")], &input), want, "{name}");
+        assert_eq!(run(&verify_args(), &input), want, "{name}");
     }
 }
 

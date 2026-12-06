@@ -174,8 +174,10 @@ pub struct WireInclusion {
     pub proof: Vec<String>,
 }
 
-/// Proof that the checkpoint's tree extends an earlier tree the auditor
-/// recorded. `old_size`/`old_root` are the auditor's own stored values.
+/// Proof that the checkpoint's tree extends an earlier tree. `old_size` /
+/// `old_root` say which tree; they count for history continuity only when
+/// they are the auditor's OWN recorded tree head ([`TrustPolicy::previous`]),
+/// never because the bundle says so.
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct WireConsistency {
@@ -184,7 +186,8 @@ pub struct WireConsistency {
     pub proof: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Default)]
+/// The log's public keys (hex), as an auditor pins them.
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WireTrustedKeys {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -324,7 +327,7 @@ pub struct WireCosignature {
 
 /// The auditor's witness policy: which witness keys count, and how many
 /// distinct ones must have countersigned the checkpoint.
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WireTrustedWitnesses {
     pub keys: Vec<String>,
@@ -340,16 +343,9 @@ pub struct Bundle {
     pub inclusion: Option<WireInclusion>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consistency: Option<WireConsistency>,
-    /// Optional key pinning: the bundle's keys must equal these (so a valid
-    /// signature by *some* key is not enough — it must be the expected key).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub trusted_keys: Option<WireTrustedKeys>,
     /// Witness countersignatures over the checkpoint.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub witness_cosignatures: Vec<WireCosignature>,
-    /// Optional witness policy; when present it must be met.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub trusted_witnesses: Option<WireTrustedWitnesses>,
     /// The log's key rotations, oldest first, so a verifier that pinned an
     /// earlier key can follow the chain to the key that signed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -357,10 +353,52 @@ pub struct Bundle {
     /// RFC 3161 time-stamp tokens over this checkpoint (external anchors).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub anchors: Vec<WireAnchor>,
-    /// Optional TSA pinning; when present, an anchor from one of these TSAs
-    /// must verify.
+}
+
+/// A tree head an auditor recorded earlier (size and SHA3-256 root, hex).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WireTreeHead {
+    pub size: u64,
+    pub root: String,
+}
+
+/// What the AUDITOR trusts, configured independently of any bundle.
+///
+/// A bundle is evidence: checkpoint, signatures, proofs, cosignatures,
+/// anchors. It never decides whom the verifier trusts, because whoever
+/// makes a bundle could then also make its trust anchors. (Earlier
+/// versions read `trusted_keys`, `trusted_witnesses` and `trusted_tsa` from
+/// the bundle itself: a checkpoint signed by an attacker's own keys, with
+/// pins naming those keys, verified. Those fields are no longer accepted.)
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TrustPolicy {
+    /// The log's keys, obtained out of band (`mnz-ledger pubkey`). The
+    /// Ed25519 key is required; for a hybrid checkpoint so is the ML-DSA key.
+    pub log_keys: WireTrustedKeys,
+    /// Witnesses whose cosignatures count, and how many must have signed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trusted_tsa: Option<WireTrustedTsa>,
+    pub witnesses: Option<WireTrustedWitnesses>,
+    /// TSA roots; when set, a timestamp anchor from one of them is required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tsa: Option<WireTrustedTsa>,
+    /// The last tree head this auditor recorded; when set, the checkpoint
+    /// must provably extend it (history continuity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<WireTreeHead>,
+    /// Require an inclusion proof for an event.
+    #[serde(default)]
+    pub require_inclusion: bool,
+}
+
+impl TrustPolicy {
+    pub fn from_json(s: &str) -> Result<TrustPolicy, String> {
+        serde_json::from_str(s).map_err(|e| e.to_string())
+    }
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("policy serialization")
+    }
 }
 
 /// An RFC 3161 time-stamp token (DER, hex) over the bundle's checkpoint.
@@ -371,7 +409,7 @@ pub struct WireAnchor {
 }
 
 /// TSA root certificates (DER, hex) an auditor trusts for anchors.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct WireTrustedTsa {
     pub roots: Vec<String>,
@@ -403,7 +441,7 @@ pub struct VerifyReport {
     pub alg_ok: Option<bool>,
     /// The signed key-ID names exactly the embedded public keys and alg.
     pub key_id_ok: Option<bool>,
-    /// The witness policy (`trusted_witnesses`) is met.
+    /// The trust policy's witness threshold is met.
     pub witness_ok: Option<bool>,
     /// The key rotations form a valid chain that puts the checkpoint's key
     /// in force at its counter.
@@ -412,23 +450,58 @@ pub struct VerifyReport {
     pub rotations_followed: usize,
     /// Distinct trusted witnesses with a valid cosignature.
     pub witnesses_valid: usize,
-    /// An anchor from a pinned TSA verifies (`trusted_tsa`), and the
+    /// An anchor from a TSA in the trust policy verifies, and the
     /// checkpoint does not claim a time after it.
     pub anchor_ok: Option<bool>,
     /// The earliest verified TSA time over the checkpoint (Unix seconds).
     pub anchored_at: Option<u64>,
+    // ---- outcomes: what this verification actually established ----
+    /// The signatures the signed `alg` requires are present and valid.
+    pub signature_valid: bool,
+    /// ...and were made by the log keys the auditor trusts (directly or
+    /// through a valid rotation chain from them).
+    pub identity_authenticated: bool,
+    /// The bundle's event is in the tree the trusted log signed.
+    pub inclusion_verified: bool,
+    /// The signed tree extends the auditor's own recorded tree head.
+    pub history_continuity_verified: bool,
+    /// The auditor's witness threshold is met.
+    pub witness_quorum_verified: bool,
+    /// An anchor from a trusted TSA verifies.
+    pub time_anchored: bool,
+    /// VERIFIED: signature valid, identity authenticated, nothing present
+    /// failed, and everything the trust policy requires was established.
     pub overall_ok: bool,
     pub notes: Vec<String>,
+}
+
+impl VerifyReport {
+    /// The outcomes established, by name, in a fixed order.
+    pub fn outcomes(&self) -> Vec<(&'static str, bool)> {
+        vec![
+            ("SIGNATURE_VALID", self.signature_valid),
+            ("IDENTITY_AUTHENTICATED", self.identity_authenticated),
+            ("INCLUSION_VERIFIED", self.inclusion_verified),
+            (
+                "HISTORY_CONTINUITY_VERIFIED",
+                self.history_continuity_verified,
+            ),
+            ("WITNESS_QUORUM_VERIFIED", self.witness_quorum_verified),
+            ("TIME_ANCHORED", self.time_anchored),
+        ]
+    }
 }
 
 fn none_is_false(x: Option<bool>) -> bool {
     matches!(x, Some(false))
 }
 
-/// Verify a bundle offline. Overall pass requires: the signatures the signed
-/// `alg` demands are present and valid, and every optional check that is
-/// present (pinning, inclusion, consistency) passes.
-pub fn verify_bundle(b: &Bundle) -> VerifyReport {
+/// Verify a bundle (evidence) offline against the auditor's own trust
+/// policy. VERIFIED requires: the signatures the signed `alg` demands are
+/// present and valid; they are by the trusted log keys; every check whose
+/// evidence is present passes; and everything the policy requires
+/// (witness quorum, TSA anchor, history continuity, inclusion) is shown.
+pub fn verify_bundle(b: &Bundle, t: &TrustPolicy) -> VerifyReport {
     let mut r = VerifyReport::default();
 
     let cp = match b.checkpoint.to_checkpoint() {
@@ -526,8 +599,26 @@ pub fn verify_bundle(b: &Bundle) -> VerifyReport {
         }
     }
 
-    // ---- key pinning ----
-    if let Some(tk) = &b.trusted_keys {
+    // ---- identity: the trusted keys come from the policy, never the bundle ----
+    let tk = &t.log_keys;
+    let pins_complete = match (&tk.ed25519, &tk.mldsa) {
+        (None, _) => {
+            r.notes.push(
+                "no trusted Ed25519 log key configured: the signer's identity is not established"
+                    .into(),
+            );
+            false
+        }
+        (Some(_), None) if cp.alg == ALG_HYBRID_ED25519_MLDSA65 => {
+            r.notes.push(
+                "no trusted ML-DSA log key configured: the post-quantum identity is not established"
+                    .into(),
+            );
+            false
+        }
+        _ => true,
+    };
+    {
         // a pin that is set must equal the key; one that is not set matches
         let want = |pin: &Option<String>, got: &Option<String>| {
             pin.as_ref()
@@ -578,7 +669,7 @@ pub fn verify_bundle(b: &Bundle) -> VerifyReport {
                     .push("ML-DSA public key does not match pinned key".into());
             }
         }
-        r.key_pin_ok = Some(ok);
+        r.key_pin_ok = Some(ok && pins_complete);
     }
 
     // ---- inclusion proof ----
@@ -596,8 +687,50 @@ pub fn verify_bundle(b: &Bundle) -> VerifyReport {
         }
     }
 
-    // ---- consistency proof (append-only since the auditor's last snapshot) ----
-    if let Some(c) = &b.consistency {
+    // ---- history continuity: from the auditor's own recorded tree head ----
+    if let Some(prev) = &t.previous {
+        let ok = match (hash32(&prev.root), &b.consistency) {
+            (Err(e), _) => {
+                r.notes
+                    .push(format!("trust policy: bad previous root: {e}"));
+                false
+            }
+            (Ok(_), Some(c))
+                if c.old_size != prev.size || !c.old_root.eq_ignore_ascii_case(&prev.root) =>
+            {
+                let short = |h: &str| h.get(..16).unwrap_or(h).to_ascii_lowercase();
+                r.notes.push(format!(
+                    "the consistency proof starts from size {} root {}..., which is not the recorded tree head (size {} root {}...): history was rewritten, or the proof is for another tree",
+                    c.old_size,
+                    short(&c.old_root),
+                    prev.size,
+                    short(&prev.root)
+                ));
+                false
+            }
+            (Ok(old_root), c) => {
+                let proof: Result<Vec<Hash>, String> = c
+                    .as_ref()
+                    .map_or(&[][..], |c| c.proof.as_slice())
+                    .iter()
+                    .map(|s| hash32(s))
+                    .collect();
+                let ok = match (proof, usize::try_from(prev.size), usize::try_from(cp.size)) {
+                    (Ok(p), Ok(m), Ok(n)) => verify_consistency(m, n, &old_root, &cp.root, &p),
+                    _ => false,
+                };
+                if !ok {
+                    r.notes.push(format!(
+                        "the signed tree (size {}) does not provably extend the recorded tree head (size {}): history was rewritten or truncated, or the proof is missing",
+                        cp.size, prev.size
+                    ));
+                }
+                ok
+            }
+        };
+        r.consistency_ok = Some(ok);
+        r.history_continuity_verified = ok;
+    } else if let Some(c) = &b.consistency {
         let parsed = hash32(&c.old_root).and_then(|old| {
             let proof: Result<Vec<Hash>, String> = c.proof.iter().map(|s| hash32(s)).collect();
             Ok((old, proof?))
@@ -613,6 +746,11 @@ pub fn verify_bundle(b: &Bundle) -> VerifyReport {
                         "consistency proof from size {} to {} does not verify",
                         c.old_size, cp.size
                     ));
+                } else {
+                    r.notes.push(
+                        "consistency proof checked against a tree head the bundle itself supplies; history continuity needs the auditor's own recorded tree head (previous)"
+                            .into(),
+                    );
                 }
                 r.consistency_ok = Some(ok);
             }
@@ -624,10 +762,10 @@ pub fn verify_bundle(b: &Bundle) -> VerifyReport {
     }
 
     // ---- witness countersignatures ----
-    check_witnesses(b, &cp, &mut r);
+    check_witnesses(b, t, &cp, &mut r);
 
     // ---- external timestamp anchors ----
-    check_anchors(b, &cp, &mut r);
+    check_anchors(b, t, &cp, &mut r);
 
     // ---- overall ----
     // Every check that ran must have passed, the signatures present must be
@@ -650,10 +788,27 @@ pub fn verify_bundle(b: &Bundle) -> VerifyReport {
     .into_iter()
     .any(none_is_false);
 
-    r.overall_ok = r.alg_ok == Some(true)
+    r.signature_valid = r.alg_ok == Some(true)
         && r.key_id_ok == Some(true)
         && r.ed25519_ok == Some(true)
-        && no_failures;
+        && r.mldsa_ok != Some(false);
+    r.identity_authenticated =
+        r.signature_valid && r.key_pin_ok == Some(true) && r.rotations_ok != Some(false);
+    // a proof into a tree signed by an unauthenticated key proves nothing
+    r.inclusion_verified =
+        r.identity_authenticated && r.inclusion_ok == Some(true) && r.size_matches == Some(true);
+    r.history_continuity_verified &= r.identity_authenticated;
+    r.witness_quorum_verified = r.identity_authenticated && r.witness_ok == Some(true);
+    r.time_anchored = r.identity_authenticated && r.anchor_ok == Some(true);
+    if t.require_inclusion && b.inclusion.is_none() {
+        r.notes
+            .push("the trust policy requires an inclusion proof; the bundle has none".into());
+    }
+    let required = (!t.require_inclusion || r.inclusion_verified)
+        && (t.previous.is_none() || r.history_continuity_verified)
+        && (t.witnesses.is_none() || r.witness_quorum_verified)
+        && (t.tsa.is_none() || r.time_anchored);
+    r.overall_ok = r.signature_valid && r.identity_authenticated && no_failures && required;
     r
 }
 
@@ -664,8 +819,8 @@ pub fn clock_agrees(claimed: u64, stamped: u64) -> bool {
     claimed <= stamped.saturating_add(ANCHOR_MAX_SKEW_SECS)
 }
 
-fn check_anchors(b: &Bundle, cp: &Checkpoint, r: &mut VerifyReport) {
-    let Some(pinned) = &b.trusted_tsa else {
+fn check_anchors(b: &Bundle, t: &TrustPolicy, cp: &Checkpoint, r: &mut VerifyReport) {
+    let Some(pinned) = &t.tsa else {
         if !b.anchors.is_empty() {
             r.notes.push(format!(
                 "{} timestamp anchor(s) present but no TSA root pinned; not checked",
@@ -689,7 +844,7 @@ fn check_anchors(b: &Bundle, cp: &Checkpoint, r: &mut VerifyReport) {
             Ok(v) if !v.is_empty() => v,
             _ => {
                 r.notes
-                    .push("trusted_tsa must list at least one root (hex DER)".into());
+                    .push("the trusted TSA list must name at least one root (hex DER)".into());
                 r.anchor_ok = Some(false);
                 return;
             }
@@ -726,8 +881,8 @@ fn check_anchors(b: &Bundle, cp: &Checkpoint, r: &mut VerifyReport) {
     }
 }
 
-fn check_witnesses(b: &Bundle, cp: &Checkpoint, r: &mut VerifyReport) {
-    let Some(policy) = &b.trusted_witnesses else {
+fn check_witnesses(b: &Bundle, t: &TrustPolicy, cp: &Checkpoint, r: &mut VerifyReport) {
+    let Some(policy) = &t.witnesses else {
         if !b.witness_cosignatures.is_empty() {
             r.notes.push(format!(
                 "{} witness cosignature(s) present but no trusted witnesses pinned; not counted",
@@ -835,12 +990,8 @@ fn verify_inclusion_part(
 }
 
 // --------------------------- sample bundle (for CLI/tests) ---------------------------
-/// Build a fully-populated, self-consistent hybrid bundle. With `tamper=true`,
-/// the committed root is corrupted so verification must fail.
-pub fn sample_bundle(tamper: bool) -> Bundle {
-    use crate::HybridCheckpointSigner;
-
-    let mut led = Ledger::new();
+/// The three demo events of the sample log.
+pub fn sample_events() -> Vec<Event> {
     let script = [
         (
             "auth.login",
@@ -858,8 +1009,10 @@ pub fn sample_bundle(tamper: bool) -> Bundle {
             "user=admin rows=48210 dst=203.0.113.9",
         ),
     ];
-    for (i, (t, s, p)) in script.iter().enumerate() {
-        led.append(Event {
+    script
+        .iter()
+        .enumerate()
+        .map(|(i, (t, s, p))| Event {
             version: 1,
             tenant_id: "acme".into(),
             host_id: "auth-01".into(),
@@ -869,7 +1022,18 @@ pub fn sample_bundle(tamper: bool) -> Bundle {
             event_type: (*t).into(),
             severity: (*s).into(),
             payload: (*p).into(),
-        });
+        })
+        .collect()
+}
+
+/// Build a fully-populated, self-consistent hybrid bundle. With `tamper=true`,
+/// the committed root is corrupted so verification must fail.
+pub fn sample_bundle(tamper: bool) -> Bundle {
+    use crate::HybridCheckpointSigner;
+
+    let mut led = Ledger::new();
+    for e in sample_events() {
+        led.append(e);
     }
 
     // what an auditor recorded earlier, when the log held only the first 2 events
@@ -921,21 +1085,252 @@ pub fn sample_bundle(tamper: bool) -> Bundle {
                 .map(|h| to_hex(h))
                 .collect(),
         }),
-        trusted_keys: Some(WireTrustedKeys {
-            ed25519: Some(to_hex(&signed.ed25519_pub)),
-            mldsa: Some(to_hex(&signed.mldsa_pub)),
-        }),
         witness_cosignatures: Vec::new(),
-        trusted_witnesses: None,
         key_rotations: Vec::new(),
         anchors: Vec::new(),
-        trusted_tsa: None,
+    }
+}
+
+/// The trust policy of an auditor of the sample log: its two public keys,
+/// and the tree head (size 2) the auditor recorded earlier.
+pub fn sample_trust_policy() -> TrustPolicy {
+    let signer = crate::HybridCheckpointSigner::from_seeds(&[42u8; 32], &[43u8; 32]);
+    let mut led = Ledger::new();
+    for e in sample_events().iter().take(2) {
+        led.append(e.clone());
+    }
+    TrustPolicy {
+        log_keys: WireTrustedKeys {
+            ed25519: Some(to_hex(&signer.ed25519_public_key())),
+            mldsa: Some(to_hex(&signer.mldsa_public_key())),
+        },
+        previous: Some(WireTreeHead {
+            size: 2,
+            root: to_hex(&led.root()),
+        }),
+        ..TrustPolicy::default()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sample auditor's policy: the sample log's keys and recorded head.
+    fn pol() -> TrustPolicy {
+        sample_trust_policy()
+    }
+    /// Verify against the sample auditor's policy.
+    fn v(b: &Bundle) -> VerifyReport {
+        verify_bundle(b, &pol())
+    }
+
+    // ---- trust anchoring: the bundle is evidence, never the trust root ----
+
+    /// A complete, internally consistent bundle made by an attacker with
+    /// their OWN keys, over a log they wrote (here: the sample events with
+    /// the data export removed from the record).
+    fn attacker_bundle() -> (Bundle, crate::HybridCheckpointSigner) {
+        let attacker = crate::HybridCheckpointSigner::from_seeds(&[66u8; 32], &[67u8; 32]);
+        let mut led = Ledger::new();
+        let mut evs = sample_events();
+        evs[2].payload = "user=admin rows=0 dst=10.0.0.5".into();
+        for e in evs {
+            led.append(e);
+        }
+        let signed = attacker.sign(led.checkpoint_hybrid(1, 1_700_000));
+        let leaves = led.leaves();
+        let b = Bundle {
+            checkpoint: WireCheckpoint::from_checkpoint(&signed.checkpoint),
+            signatures: WireSignatures {
+                ed25519: Some(WireEd25519 {
+                    public_key: to_hex(&signed.ed25519_pub),
+                    signature: to_hex(&signed.ed25519_sig),
+                }),
+                mldsa: Some(WireMlDsa {
+                    public_key: to_hex(&signed.mldsa_pub),
+                    signature: to_hex(&signed.mldsa_sig),
+                }),
+            },
+            inclusion: Some(WireInclusion {
+                index: 2,
+                tree_size: leaves.len(),
+                event: Some(WireEvent::from(&led.events()[2])),
+                leaf: None,
+                proof: crate::inclusion_proof(&leaves, 2)
+                    .iter()
+                    .map(|h| to_hex(h))
+                    .collect(),
+            }),
+            consistency: Some(WireConsistency {
+                old_size: 2,
+                old_root: to_hex(&crate::merkle_root(&leaves[..2])),
+                proof: led.consistency_proof(2).iter().map(|h| to_hex(h)).collect(),
+            }),
+            witness_cosignatures: Vec::new(),
+            key_rotations: Vec::new(),
+            anchors: Vec::new(),
+        };
+        (b, attacker)
+    }
+
+    #[test]
+    fn exploit_identity_substitution_is_not_verified() {
+        // The attack from the review: sign with your own keys and name those
+        // keys as the trusted ones. Every signature and proof is genuine.
+        let (b, attacker) = attacker_bundle();
+        let r = v(&b);
+        assert!(
+            r.signature_valid,
+            "the attacker's signatures are real: {r:?}"
+        );
+        assert_eq!(r.inclusion_ok, Some(true));
+        assert!(!r.identity_authenticated, "{r:?}");
+        assert!(
+            !r.inclusion_verified,
+            "inclusion under an untrusted signer: {r:?}"
+        );
+        assert!(!r.overall_ok, "a self-vouched bundle must not verify");
+        assert!(r
+            .notes
+            .iter()
+            .any(|n| n.contains("does not match pinned key")));
+        // the old self-pinning fields are refused outright, not ignored
+        let mut j: serde_json::Value = serde_json::from_str(&b.to_json()).unwrap();
+        j["trusted_keys"] = serde_json::json!({
+            "ed25519": to_hex(&attacker.ed25519_public_key()),
+            "mldsa": to_hex(&attacker.mldsa_public_key()),
+        });
+        let err = Bundle::from_json(&j.to_string())
+            .err()
+            .expect("must be refused");
+        assert!(err.contains("trusted_keys"), "{err}");
+        for f in ["trusted_witnesses", "trusted_tsa"] {
+            let mut j: serde_json::Value = serde_json::from_str(&b.to_json()).unwrap();
+            j[f] = serde_json::json!({});
+            assert!(Bundle::from_json(&j.to_string()).is_err(), "{f}");
+        }
+        // a verifier with no trusted key establishes no identity at all
+        let r = verify_bundle(&sample_bundle(false), &TrustPolicy::default());
+        assert!(r.signature_valid && !r.identity_authenticated && !r.overall_ok);
+        // only an auditor who chose to trust the attacker's keys accepts it
+        let theirs = TrustPolicy {
+            log_keys: WireTrustedKeys {
+                ed25519: Some(to_hex(&attacker.ed25519_public_key())),
+                mldsa: Some(to_hex(&attacker.mldsa_public_key())),
+            },
+            ..TrustPolicy::default()
+        };
+        assert!(verify_bundle(&b, &theirs).overall_ok);
+    }
+
+    #[test]
+    fn exploit_forged_history_is_not_verified() {
+        // The log key itself signs a rewritten log (a compromised or
+        // dishonest operator). The bundle's consistency proof is internally
+        // valid, from the rewritten tree's own old head.
+        let real = crate::HybridCheckpointSigner::from_seeds(&[42u8; 32], &[43u8; 32]);
+        let mut led = Ledger::new();
+        let mut evs = sample_events();
+        evs[1].payload = "user=admin result=success src=10.0.0.5".into(); // rewritten
+        for e in evs {
+            led.append(e);
+        }
+        let leaves = led.leaves();
+        let mut b = sample_bundle(false);
+        let signed = real.sign(led.checkpoint_hybrid(1, 1_700_000));
+        b.checkpoint = WireCheckpoint::from_checkpoint(&signed.checkpoint);
+        b.signatures = WireSignatures {
+            ed25519: Some(WireEd25519 {
+                public_key: to_hex(&signed.ed25519_pub),
+                signature: to_hex(&signed.ed25519_sig),
+            }),
+            mldsa: Some(WireMlDsa {
+                public_key: to_hex(&signed.mldsa_pub),
+                signature: to_hex(&signed.mldsa_sig),
+            }),
+        };
+        b.inclusion = None;
+        b.consistency = Some(WireConsistency {
+            old_size: 2,
+            old_root: to_hex(&crate::merkle_root(&leaves[..2])),
+            proof: led.consistency_proof(2).iter().map(|h| to_hex(h)).collect(),
+        });
+        // the auditor recorded the REAL head at size 2: refused
+        let r = v(&b);
+        assert!(r.identity_authenticated, "the real key signed: {r:?}");
+        assert!(!r.history_continuity_verified && !r.overall_ok, "{r:?}");
+        assert_eq!(r.consistency_ok, Some(false));
+        // the bundle's own old head is never taken as the auditor's: with
+        // no recorded head, continuity is simply not established
+        let mut p = pol();
+        p.previous = None;
+        let r = verify_bundle(&b, &p);
+        assert_eq!(r.consistency_ok, Some(true), "internally consistent");
+        assert!(!r.history_continuity_verified, "{r:?}");
+        assert!(r.notes.iter().any(|n| n.contains("bundle itself supplies")));
+        // a recorded head with no consistency proof at all is refused
+        let mut c = sample_bundle(false);
+        c.consistency = None;
+        let r = v(&c);
+        assert!(!r.history_continuity_verified && !r.overall_ok);
+        // the honest bundle establishes it
+        let r = v(&sample_bundle(false));
+        assert!(r.history_continuity_verified && r.overall_ok, "{r:?}");
+    }
+
+    #[test]
+    fn each_outcome_is_reported_and_policy_requirements_are_enforced() {
+        let b = sample_bundle(false);
+        let r = v(&b);
+        let names: Vec<_> = r.outcomes().iter().map(|(n, _)| *n).collect();
+        assert_eq!(
+            names,
+            [
+                "SIGNATURE_VALID",
+                "IDENTITY_AUTHENTICATED",
+                "INCLUSION_VERIFIED",
+                "HISTORY_CONTINUITY_VERIFIED",
+                "WITNESS_QUORUM_VERIFIED",
+                "TIME_ANCHORED"
+            ]
+        );
+        assert!(r.signature_valid && r.identity_authenticated && r.inclusion_verified);
+        assert!(r.history_continuity_verified && r.overall_ok);
+        assert!(!r.witness_quorum_verified && !r.time_anchored);
+        // a requirement that is not met makes the whole result fail
+        let mut p = pol();
+        p.require_inclusion = true;
+        let mut c = b.clone();
+        c.inclusion = None;
+        let r = verify_bundle(&c, &p);
+        assert!(!r.inclusion_verified && !r.overall_ok);
+        assert!(r
+            .notes
+            .iter()
+            .any(|n| n.contains("requires an inclusion proof")));
+        assert!(verify_bundle(&b, &p).overall_ok);
+        let mut p = pol();
+        p.witnesses = Some(WireTrustedWitnesses {
+            keys: vec![to_hex(&crate::agent_public_key(&[1u8; 32]))],
+            threshold: 1,
+        });
+        assert!(!verify_bundle(&b, &p).overall_ok, "no cosignature");
+        let mut p = pol();
+        p.tsa = Some(WireTrustedTsa {
+            roots: vec!["00".into()],
+        });
+        assert!(!verify_bundle(&b, &p).overall_ok, "no anchor");
+        // a malformed recorded head fails closed
+        let mut p = pol();
+        p.previous.as_mut().unwrap().root = "zz".into();
+        assert!(!verify_bundle(&b, &p).overall_ok);
+        // the policy file is strict, like the bundle
+        assert!(TrustPolicy::from_json(&pol().to_json()).unwrap() == pol());
+        let typo = pol().to_json().replace("\"witnesses\"", "\"witness\"");
+        let typo = typo.replacen("{", "{\"witness\": null,", 1);
+        assert!(TrustPolicy::from_json(&typo).is_err());
+    }
 
     #[test]
     fn the_clock_skew_boundary() {
@@ -953,17 +1348,18 @@ mod tests {
         // (or a pin naming no root) fails closed
         for roots in [vec!["00".to_string()], vec![]] {
             let mut b = sample_bundle(false);
-            b.trusted_tsa = Some(WireTrustedTsa { roots });
+            let mut p = pol();
+            p.tsa = Some(WireTrustedTsa { roots });
             b.anchors = vec![WireAnchor {
                 token: "3000".into(),
             }];
-            let r = verify_bundle(&b);
+            let r = verify_bundle(&b, &p);
             assert!(!r.overall_ok && r.anchor_ok == Some(false), "{r:?}");
-            assert!(r.anchored_at.is_none());
+            assert!(r.anchored_at.is_none() && !r.time_anchored);
             // an empty pin is reported as such, not as a bad token
             #[cfg(feature = "anchor")]
             assert_eq!(
-                b.trusted_tsa.as_ref().unwrap().roots.is_empty(),
+                p.tsa.as_ref().unwrap().roots.is_empty(),
                 r.notes.iter().any(|n| n.contains("at least one root")),
                 "{r:?}"
             );
@@ -971,7 +1367,7 @@ mod tests {
         // anchors without a pinned TSA are only noted
         let mut b = sample_bundle(false);
         b.anchors = vec![WireAnchor { token: "00".into() }];
-        let r = verify_bundle(&b);
+        let r = v(&b);
         assert!(r.overall_ok && r.anchor_ok.is_none(), "{r:?}");
         assert!(r.notes.iter().any(|n| n.contains("no TSA root pinned")));
         // and they survive a JSON round trip
@@ -982,7 +1378,7 @@ mod tests {
     #[test]
     fn sample_bundle_verifies() {
         let b = sample_bundle(false);
-        let r = verify_bundle(&b);
+        let r = v(&b);
         assert_eq!(r.ed25519_ok, Some(true));
         assert_eq!(r.mldsa_ok, Some(true));
         assert_eq!(r.key_pin_ok, Some(true));
@@ -995,7 +1391,7 @@ mod tests {
     #[test]
     fn tampered_bundle_fails() {
         let b = sample_bundle(true);
-        let r = verify_bundle(&b);
+        let r = v(&b);
         assert!(!r.overall_ok, "tampered root must fail");
         // both signatures sign over the (now-wrong) root, so both reject
         assert_eq!(r.ed25519_ok, Some(false));
@@ -1007,18 +1403,17 @@ mod tests {
         let b = sample_bundle(false);
         let json = b.to_json();
         let back = Bundle::from_json(&json).expect("parse");
-        assert!(verify_bundle(&back).overall_ok);
+        assert!(v(&back).overall_ok);
     }
 
     #[test]
     fn wrong_pinned_key_fails() {
-        let mut b = sample_bundle(false);
+        let b = sample_bundle(false);
         // keep valid signatures but pin a different expected key
-        b.trusted_keys = Some(WireTrustedKeys {
-            ed25519: Some("00".repeat(32)),
-            mldsa: None,
-        });
-        let r = verify_bundle(&b);
+        let mut p = pol();
+        p.log_keys.ed25519 = Some("00".repeat(32));
+        let r = verify_bundle(&b, &p);
+        assert!(r.signature_valid && !r.identity_authenticated);
         assert_eq!(r.key_pin_ok, Some(false));
         assert!(
             !r.overall_ok,
@@ -1047,7 +1442,7 @@ mod tests {
         if let Some(inc) = b.inclusion.as_mut() {
             inc.tree_size = 0;
         }
-        let r = verify_bundle(&b);
+        let r = v(&b);
         assert_eq!(r.inclusion_ok, Some(false));
         assert!(!r.overall_ok);
     }
@@ -1057,14 +1452,14 @@ mod tests {
         // The auditor's stored root for size 2 no longer matches: the signed
         // log rewrote one of the first two events. Signatures alone still
         // verify (the attacker re-signed), but consistency must fail.
-        let mut b = sample_bundle(false);
-        if let Some(c) = b.consistency.as_mut() {
-            c.old_root = "ab".repeat(32);
-        }
-        let r = verify_bundle(&b);
+        let b = sample_bundle(false);
+        let mut p = pol();
+        p.previous.as_mut().unwrap().root = "ab".repeat(32);
+        let r = verify_bundle(&b, &p);
         assert_eq!(r.ed25519_ok, Some(true));
+        assert!(r.identity_authenticated);
         assert_eq!(r.consistency_ok, Some(false));
-        assert!(!r.overall_ok);
+        assert!(!r.history_continuity_verified && !r.overall_ok);
     }
 
     #[test]
@@ -1074,7 +1469,7 @@ mod tests {
         if let Some(c) = b.consistency.as_mut() {
             c.old_size = 5;
         }
-        let r = verify_bundle(&b);
+        let r = v(&b);
         assert_eq!(r.consistency_ok, Some(false));
         assert!(!r.overall_ok);
     }
@@ -1085,7 +1480,7 @@ mod tests {
         if let Some(c) = b.consistency.as_mut() {
             c.old_size = u64::MAX;
         }
-        let r = verify_bundle(&b);
+        let r = v(&b);
         assert_eq!(r.consistency_ok, Some(false));
         assert!(!r.overall_ok);
     }
@@ -1096,27 +1491,28 @@ mod tests {
         if let Some(c) = b.consistency.as_mut() {
             c.proof = vec!["zz".into()];
         }
-        let r = verify_bundle(&b);
+        let r = v(&b);
         assert_eq!(r.consistency_ok, Some(false));
         assert!(!r.overall_ok);
     }
 
     // ---- regressions from fuzzing / review (v0.1.1 hardening) ----
-    fn strip(b: &mut Bundle, ml: bool) {
+    /// Strip one signature from the bundle and its key from the policy.
+    fn strip(b: &mut Bundle, p: &mut TrustPolicy, ml: bool) {
         if ml {
             b.signatures.mldsa = None;
-            b.trusted_keys.as_mut().unwrap().mldsa = None;
+            p.log_keys.mldsa = None;
         } else {
             b.signatures.ed25519 = None;
-            b.trusted_keys.as_mut().unwrap().ed25519 = None;
+            p.log_keys.ed25519 = None;
         }
     }
 
     #[test]
     fn hybrid_with_mldsa_stripped_is_a_downgrade_and_fails() {
-        let mut b = sample_bundle(false);
-        strip(&mut b, true); // and no ML-DSA pin to catch it
-        let r = verify_bundle(&b);
+        let (mut b, mut p) = (sample_bundle(false), pol());
+        strip(&mut b, &mut p, true); // and no ML-DSA pin to catch it
+        let r = verify_bundle(&b, &p);
         assert_eq!(r.ed25519_ok, Some(true), "remaining Ed25519 sig is genuine");
         assert_eq!(r.alg_ok, Some(false));
         assert!(
@@ -1127,16 +1523,22 @@ mod tests {
 
     #[test]
     fn hybrid_with_ed25519_stripped_fails() {
-        let mut b = sample_bundle(false);
-        strip(&mut b, false);
-        assert!(!verify_bundle(&b).overall_ok);
+        let (mut b, mut p) = (sample_bundle(false), pol());
+        strip(&mut b, &mut p, false);
+        assert!(!verify_bundle(&b, &p).overall_ok);
+        // and with the policy intact, both strips still fail
+        for ml in [true, false] {
+            let (mut b, mut p) = (sample_bundle(false), pol());
+            strip(&mut b, &mut p, ml);
+            assert!(!v(&b).overall_ok);
+        }
     }
 
     #[test]
     fn unknown_alg_fails() {
         let mut b = sample_bundle(false);
         b.checkpoint.alg = "ed25519+future-alg".into();
-        let r = verify_bundle(&b);
+        let r = v(&b);
         assert_eq!(r.alg_ok, Some(false));
         assert!(!r.overall_ok);
     }
@@ -1168,20 +1570,26 @@ mod tests {
             },
             inclusion: None,
             consistency: None,
-            trusted_keys: None,
             witness_cosignatures: Vec::new(),
-            trusted_witnesses: None,
             key_rotations: Vec::new(),
             anchors: Vec::new(),
-            trusted_tsa: None,
         };
-        assert!(verify_bundle(&b).overall_ok);
+        let p = TrustPolicy {
+            log_keys: WireTrustedKeys {
+                ed25519: Some(to_hex(&sc.public_key)),
+                mldsa: None,
+            },
+            ..TrustPolicy::default()
+        };
+        assert!(verify_bundle(&b, &p).overall_ok);
+        // the sample auditor (a hybrid log's keys) does not accept it
+        assert!(!v(&b).overall_ok);
         // an extra ML-DSA half on an Ed25519-only checkpoint is a mismatch
         b.signatures.mldsa = Some(WireMlDsa {
             public_key: "00".into(),
             signature: "00".into(),
         });
-        assert!(!verify_bundle(&b).overall_ok);
+        assert!(!verify_bundle(&b, &p).overall_ok);
     }
 
     #[test]
@@ -1189,7 +1597,7 @@ mod tests {
         // a typo in a security setting must not silently disable it
         let json = sample_bundle(false)
             .to_json()
-            .replace("\"trusted_keys\"", "\"trusted_key\"");
+            .replace("\"inclusion\"", "\"inclusions\"");
         assert!(Bundle::from_json(&json).is_err());
         let json2 =
             sample_bundle(false)
@@ -1205,7 +1613,7 @@ mod tests {
         if let Some(i) = b.inclusion.as_mut() {
             i.tree_size = usize::MAX;
         }
-        assert!(!verify_bundle(&b).overall_ok);
+        assert!(!v(&b).overall_ok);
     }
 
     // ---- gaps found by mutation testing (cargo-mutants) ----
@@ -1236,14 +1644,18 @@ mod tests {
             },
             inclusion: None,
             consistency: None,
-            trusted_keys: None,
             witness_cosignatures: Vec::new(),
-            trusted_witnesses: None,
             key_rotations: Vec::new(),
             anchors: Vec::new(),
-            trusted_tsa: None,
         };
-        let r = verify_bundle(&b);
+        let p = TrustPolicy {
+            log_keys: WireTrustedKeys {
+                ed25519: Some(to_hex(&signed.ed25519_pub)),
+                mldsa: Some(to_hex(&signed.mldsa_pub)),
+            },
+            ..TrustPolicy::default()
+        };
+        let r = verify_bundle(&b, &p);
         assert_eq!((r.ed25519_ok, r.mldsa_ok), (Some(true), Some(true)));
         assert_eq!(r.alg_ok, Some(false));
         assert!(r.notes.iter().any(|n| n.contains("do not match alg")));
@@ -1271,12 +1683,12 @@ mod tests {
         let ev: Event = inc.event.as_ref().unwrap().into();
         // matching leaf: fine
         inc.leaf = Some(to_hex(&ev.leaf_hash()));
-        let r = verify_bundle(&b);
+        let r = v(&b);
         assert_eq!((r.inclusion_ok, r.size_matches), (Some(true), Some(true)));
         assert!(r.overall_ok);
         // a leaf that does not match the event: rejected, reason given
         b.inclusion.as_mut().unwrap().leaf = Some("11".repeat(32));
-        let r = verify_bundle(&b);
+        let r = v(&b);
         assert_eq!(r.inclusion_ok, Some(false));
         assert_eq!(r.size_matches, Some(true), "size itself still matches");
         assert!(r
@@ -1289,16 +1701,17 @@ mod tests {
     #[test]
     fn failure_notes_name_the_reason() {
         let mut b = sample_bundle(false);
-        b.consistency.as_mut().unwrap().old_root = "ab".repeat(32);
         b.inclusion.as_mut().unwrap().tree_size = 2;
-        let r = verify_bundle(&b);
+        let mut p = pol();
+        p.previous.as_mut().unwrap().root = "ab".repeat(32);
+        let r = verify_bundle(&b, &p);
         assert!(r
             .notes
             .iter()
-            .any(|n| n.contains("consistency proof from size")));
+            .any(|n| n.contains("is not the recorded tree head")));
         assert!(r.notes.iter().any(|n| n.contains("inclusion tree_size 2")));
         // and a clean bundle carries no failure notes
-        let clean = verify_bundle(&sample_bundle(false));
+        let clean = v(&sample_bundle(false));
         assert!(clean.notes.is_empty(), "{:?}", clean.notes);
     }
 
@@ -1309,7 +1722,7 @@ mod tests {
         // names different keys (e.g. to impersonate another log)
         let mut b = sample_bundle(false);
         b.checkpoint.key_id = "00".repeat(32);
-        let r = verify_bundle(&b);
+        let r = v(&b);
         assert!(!r.overall_ok);
         // the key-ID is inside the signed bytes, so signatures break too
         assert_eq!((r.ed25519_ok, r.mldsa_ok), (Some(false), Some(false)));
@@ -1332,7 +1745,7 @@ mod tests {
             sa.ed25519.as_ref().unwrap().public_key,
             sb.ed25519.as_ref().unwrap().public_key
         );
-        assert!(verify_bundle(&a).overall_ok && verify_bundle(&b).overall_ok);
+        assert!(v(&a).overall_ok && v(&b).overall_ok);
     }
 
     fn cosign(b: &mut Bundle, seed: u8) -> String {
@@ -1353,8 +1766,8 @@ mod tests {
         let w2 = cosign(&mut b, 2);
         let w3 = to_hex(&crate::agent_public_key(&[3u8; 32])); // never signs
                                                                // no policy: cosignatures are reported but not counted, still verifies
-        let r = verify_bundle(&b);
-        assert!(r.overall_ok && r.witness_ok.is_none());
+        let r = v(&b);
+        assert!(r.overall_ok && r.witness_ok.is_none() && !r.witness_quorum_verified);
         assert!(r.notes.iter().any(|n| n.contains("no trusted witnesses")));
         for (keys, t, want) in [
             (vec![w1.clone(), w2.clone(), w3.clone()], 2, true),
@@ -1364,65 +1777,69 @@ mod tests {
             (vec![w1.clone(), w2.clone()], 0, false), // zero threshold is a misconfiguration
             (vec![], 1, false),
         ] {
-            b.trusted_witnesses = Some(WireTrustedWitnesses { keys, threshold: t });
-            let r = verify_bundle(&b);
+            let mut p = pol();
+            p.witnesses = Some(WireTrustedWitnesses { keys, threshold: t });
+            let r = verify_bundle(&b, &p);
             assert_eq!(r.witness_ok, Some(want), "threshold {t}");
+            assert_eq!(r.witness_quorum_verified, want);
             assert_eq!(r.overall_ok, want);
         }
     }
 
     #[test]
     fn witness_cosignature_cannot_be_reused_or_duplicated() {
+        let mut p = pol();
         let mut b = sample_bundle(false);
         let w1 = cosign(&mut b, 1);
         // the same witness listed twice counts once
         let dup = b.witness_cosignatures[0].clone();
         b.witness_cosignatures.push(dup);
-        b.trusted_witnesses = Some(WireTrustedWitnesses {
+        p.witnesses = Some(WireTrustedWitnesses {
             keys: vec![w1.clone(), w1.to_uppercase()],
             threshold: 2,
         });
-        assert_eq!(verify_bundle(&b).witnesses_valid, 1);
-        assert!(!verify_bundle(&b).overall_ok);
-        b.trusted_witnesses = Some(WireTrustedWitnesses {
+        assert_eq!(verify_bundle(&b, &p).witnesses_valid, 1);
+        assert!(!verify_bundle(&b, &p).overall_ok);
+        p.witnesses = Some(WireTrustedWitnesses {
             keys: vec![w1],
             threshold: 1,
         });
-        assert!(verify_bundle(&b).overall_ok);
+        assert!(verify_bundle(&b, &p).overall_ok);
         // a cosignature over another checkpoint does not transfer
         b.checkpoint.counter += 1;
-        assert_eq!(verify_bundle(&b).witness_ok, Some(false));
+        assert_eq!(verify_bundle(&b, &p).witness_ok, Some(false));
         // garbage hex in a cosignature fails cleanly
         let mut c = sample_bundle(false);
         let k = cosign(&mut c, 1);
         c.witness_cosignatures[0].signature = "zz".into();
-        c.trusted_witnesses = Some(WireTrustedWitnesses {
+        p.witnesses = Some(WireTrustedWitnesses {
             keys: vec![k],
             threshold: 1,
         });
-        assert!(!verify_bundle(&c).overall_ok);
+        assert!(!verify_bundle(&c, &p).overall_ok);
     }
 
     #[test]
     fn witness_policy_failures_say_why() {
+        let mut p = pol();
         let mut b = sample_bundle(false);
         let w1 = cosign(&mut b, 1);
-        b.trusted_witnesses = Some(WireTrustedWitnesses {
+        p.witnesses = Some(WireTrustedWitnesses {
             keys: vec![w1.clone()],
             threshold: 0,
         });
-        let r = verify_bundle(&b);
+        let r = verify_bundle(&b, &p);
         assert!(
             r.notes.iter().any(|n| n.contains("at least 1")),
             "{:?}",
             r.notes
         );
         assert!(!r.notes.iter().any(|n| n.contains("only")), "{:?}", r.notes);
-        b.trusted_witnesses = Some(WireTrustedWitnesses {
+        p.witnesses = Some(WireTrustedWitnesses {
             keys: vec![w1.clone()],
             threshold: 2,
         });
-        let r = verify_bundle(&b);
+        let r = verify_bundle(&b, &p);
         assert!(
             r.notes
                 .iter()
@@ -1431,11 +1848,11 @@ mod tests {
             r.notes
         );
         assert!(!r.notes.iter().any(|n| n.contains("at least 1")));
-        b.trusted_witnesses = Some(WireTrustedWitnesses {
+        p.witnesses = Some(WireTrustedWitnesses {
             keys: vec![w1],
             threshold: 1,
         });
-        let r = verify_bundle(&b);
+        let r = verify_bundle(&b, &p);
         assert!(r.overall_ok);
         assert!(
             !r.notes

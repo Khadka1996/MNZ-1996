@@ -79,18 +79,17 @@ done
 "$B/mnz-ledger" verify-store --store "$D/log"
 
 say "4. an auditor verifies an event offline, requiring 2 of the 3 witnesses"
-trust() {  # add the log keys and the 2-of-3 witness policy to bundle $1
-  python3 - "$1" "$D/log-keys.json" "${WK[A]}" "${WK[B]}" "${WK[C]}" <<'EOF'
+policy() {  # the auditor's own trust policy $1: the log keys, 2 of witnesses $2..$4
+  python3 - "$1" "$D/log-keys.json" "$2" "$3" "$4" <<'EOF'
 import json, sys
-b = json.load(open(sys.argv[1]))
-b["trusted_keys"] = json.load(open(sys.argv[2]))["trusted_keys"]
-b["trusted_witnesses"] = {"keys": sys.argv[3:6], "threshold": 2}
-json.dump(b, open(sys.argv[1], "w"))
+json.dump({"log_keys": json.load(open(sys.argv[2]))["log_keys"],
+           "witnesses": {"keys": sys.argv[3:6], "threshold": 2}},
+          open(sys.argv[1], "w"))
 EOF
 }
+policy "$D/trust.json" "${WK[A]}" "${WK[B]}" "${WK[C]}"
 "$B/mnz-ledger" prove --store "$D/log" --index 2 > "$D/audit.json"
-trust "$D/audit.json"
-"$B/mnz-verify" verify "$D/audit.json"
+"$B/mnz-verify" verify "$D/audit.json" --trust "$D/trust.json"
 
 say "5. ATTACK: the operator forks the log and shows the fork only to witness C"
 # a fresh witness for the fork demo: C2 starts where C was before step 3
@@ -122,14 +121,8 @@ set -e
 
 say "7. the auditor's 2-of-3 policy rejects the forked history"
 "$B/mnz-ledger" prove --store "$D/log-copy" --index 2 > "$D/forged.json"
-python3 - "$D/forged.json" "$D/log-keys.json" "${WK[A]}" "${WK[B]}" "${WK[C2]}" <<'EOF'
-import json, sys
-b = json.load(open(sys.argv[1]))
-b["trusted_keys"] = json.load(open(sys.argv[2]))["trusted_keys"]
-b["trusted_witnesses"] = {"keys": sys.argv[3:6], "threshold": 2}
-json.dump(b, open(sys.argv[1], "w"))
-EOF
-if "$B/mnz-verify" verify "$D/forged.json"; then fail "forked history accepted"; fi
+policy "$D/trust-c2.json" "${WK[A]}" "${WK[B]}" "${WK[C2]}"
+if "$B/mnz-verify" verify "$D/forged.json" --trust "$D/trust-c2.json"; then fail "forked history accepted"; fi
 echo "forked history refused: only 1 of the 3 trusted witnesses signed it"
 
 say "8. the log rotates its key; witnesses and auditors pinned to the first key follow"
@@ -142,8 +135,8 @@ observe A "$D/log"                # A follows the rotation in the bundle
 catch_up B A                      # B follows it through gossip
 "$B/mnz-ledger" verify-store --store "$D/log"
 "$B/mnz-ledger" prove --store "$D/log" --index 5 > "$D/audit2.json"
-trust "$D/audit2.json"            # still the FIRST key's pins
-"$B/mnz-verify" verify "$D/audit2.json"
+# still the FIRST key's pins
+"$B/mnz-verify" verify "$D/audit2.json" --trust "$D/trust.json"
 
 say "9. ATTACK: the stolen OLD key signs after its handover: convicted"
 for i in 1 2; do

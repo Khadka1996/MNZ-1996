@@ -1,6 +1,7 @@
-//! Wycheproof (C2SP) adversarial test vectors, run against the exact two
-//! functions that verify every checkpoint signature:
-//! `verify_ed25519_sig` and `verify_mldsa65_sig`.
+//! Wycheproof (C2SP) adversarial test vectors, run against the exact
+//! functions that verify every checkpoint signature (`verify_ed25519_sig`,
+//! `verify_mldsa65_sig`) and every C2SP ML-DSA-44 cosignature
+//! (`c2sp::verify_mldsa44_sig`, and seeded ML-DSA-44 key generation).
 //!
 //! Vectors are pinned copies; see ../../testvectors/wycheproof/README.md for
 //! the upstream commit and SHA-256 of each file (checked in CI).
@@ -180,4 +181,74 @@ fn wycheproof_mldsa65_seeded_keygen() {
     }
     eprintln!("ml-dsa-65 seeded keygen: {keys} keys matched, {sigs} reference signatures verified");
     assert!(keys >= 39 && sigs > 60);
+}
+
+// ---- ML-DSA-44: the post-quantum algorithm of C2SP cosignatures ----
+
+#[test]
+fn wycheproof_mldsa44_verify() {
+    let doc = load(
+        "ml-dsa-44",
+        include_str!("../../testvectors/wycheproof/mldsa_44_verify_test.json"),
+    );
+    assert_eq!(doc["algorithm"], "ML-DSA-44");
+    let t = run(
+        "ml-dsa-44",
+        &doc,
+        |g, c| {
+            let ctx = c.get("ctx").and_then(Value::as_str).map(hex);
+            mnz1996_ledger::c2sp::verify_mldsa44_sig(
+                &hex(g["publicKey"].as_str().unwrap()),
+                &hex(c["msg"].as_str().unwrap()),
+                &hex(c["sig"].as_str().unwrap()),
+                ctx.as_deref().unwrap_or(b""),
+            )
+        },
+        false,
+    );
+    assert!(t.valid > 30 && t.invalid > 100);
+}
+
+/// Seeded ML-DSA-44 key generation (the log and witnesses keep 32-byte
+/// seeds) must match FIPS 204: every seed yields the published key, and
+/// every valid reference signature verifies under it.
+#[test]
+fn wycheproof_mldsa44_seeded_keygen() {
+    let doc = load(
+        "ml-dsa-44 seed",
+        include_str!("../../testvectors/wycheproof/mldsa_44_sign_seed_test.json"),
+    );
+    let (mut keys, mut sigs) = (0usize, 0usize);
+    for g in doc["testGroups"].as_array().unwrap() {
+        let seed = hex(g["privateSeed"].as_str().unwrap());
+        let Ok(seed) = <[u8; 32]>::try_from(seed.as_slice()) else {
+            continue; // wrong-length seeds: rejected by the type, not callable
+        };
+        let pk = mnz1996_ledger::c2sp::MlDsa44Key::from_seed(&seed).public_key();
+        assert_eq!(
+            pk,
+            hex(g["publicKey"].as_str().unwrap()),
+            "seed -> public key"
+        );
+        keys += 1;
+        for c in g["tests"].as_array().unwrap() {
+            let (Some(msg), "valid") = (c["msg"].as_str(), c["result"].as_str().unwrap()) else {
+                continue;
+            };
+            let ctx = c.get("ctx").and_then(Value::as_str).map(hex);
+            assert!(
+                mnz1996_ledger::c2sp::verify_mldsa44_sig(
+                    &pk,
+                    &hex(msg),
+                    &hex(c["sig"].as_str().unwrap()),
+                    ctx.as_deref().unwrap_or(b""),
+                ),
+                "tcId {}",
+                c["tcId"]
+            );
+            sigs += 1;
+        }
+    }
+    eprintln!("ml-dsa-44 seeded keygen: {keys} keys matched, {sigs} reference signatures verified");
+    assert!(keys >= 20 && sigs > 30);
 }

@@ -800,12 +800,9 @@ mod tests {
                 old_root: to_hex(&crate::merkle_root(&leaves[..m])),
                 proof: led.consistency_proof(m).iter().map(|h| to_hex(h)).collect(),
             }),
-            trusted_keys: None,
             witness_cosignatures: vec![],
-            trusted_witnesses: None,
             key_rotations: Vec::new(),
             anchors: Vec::new(),
-            trusted_tsa: None,
         }
     }
 

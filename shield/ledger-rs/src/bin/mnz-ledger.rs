@@ -11,6 +11,17 @@
 //!   mnz-ledger add-cosig     --store DIR [FILE|-]
 //!   mnz-ledger verify-store  --store DIR
 //!   mnz-ledger silence       --store DIR --max-silence SECS [--now UNIX]
+//!   mnz-ledger c2sp-init     --store DIR --origin NAME [--pkcs11-module LIB --pkcs11-token LABEL --pkcs11-key LABEL]
+//!   mnz-ledger c2sp-vkeys    --store DIR
+//!   mnz-ledger c2sp-checkpoint --store DIR
+//!   mnz-ledger c2sp-export   --store DIR --out DIR
+//!
+//! C2SP interop (c2sp.org): c2sp-init gives the log a C2SP origin and keys
+//! (Ed25519 + ML-DSA-44, in STORE/c2sp.json); from then on every checkpoint
+//! is also signed as a standard C2SP checkpoint over the RFC 6962 tree.
+//! c2sp-vkeys prints the two verifier keys for C2SP clients; c2sp-export
+//! writes the log as static tlog-tiles (checkpoint, tiles, entry bundles)
+//! for any web server to serve.
 //!
 //! With the `--pkcs11-*` options the log's Ed25519 key is generated inside a
 //! PKCS#11 token (HSM) and never leaves it; the PIN is read from
@@ -50,6 +61,10 @@ USAGE:
   mnz-ledger add-cosig     --store DIR [FILE|-]
   mnz-ledger verify-store  --store DIR
   mnz-ledger silence       --store DIR --max-silence SECS [--now UNIX]
+  mnz-ledger c2sp-init     --store DIR --origin NAME [--pkcs11-module LIB --pkcs11-token LABEL --pkcs11-key LABEL]
+  mnz-ledger c2sp-vkeys    --store DIR
+  mnz-ledger c2sp-checkpoint --store DIR
+  mnz-ledger c2sp-export   --store DIR --out DIR
 ";
 
 fn die(code: i32, msg: impl std::fmt::Display) -> ! {
@@ -77,6 +92,8 @@ fn main() {
             "pkcs11-module",
             "pkcs11-token",
             "pkcs11-key",
+            "origin",
+            "out",
         ],
         &["require-auth"],
     )
@@ -212,6 +229,55 @@ fn main() {
                 exit(1);
             }
             eprintln!("all registered hosts reported within {max}s");
+        }
+        "c2sp-init" => {
+            let hsm = match (
+                a.get("pkcs11-module"),
+                a.get("pkcs11-token"),
+                a.get("pkcs11-key"),
+            ) {
+                (None, None, None) => None,
+                (Some(m), Some(t), Some(k)) => Some((m, t, k)),
+                _ => die(
+                    2,
+                    "--pkcs11-module, --pkcs11-token and --pkcs11-key go together",
+                ),
+            };
+            let origin = a.req("origin").unwrap_or_else(|e| die(2, e));
+            let vkeys = Store::c2sp_init(dir, origin, hsm).unwrap_or_else(|e| die(1, e));
+            for v in &vkeys {
+                println!("{}", v.encode());
+            }
+            eprintln!(
+                "C2SP identity {origin} created (c2sp.json is secret: back it up offline); \
+                 every checkpoint from now on is also a C2SP checkpoint. Give C2SP clients \
+                 the two verifier keys above."
+            );
+        }
+        "c2sp-vkeys" => {
+            let s = Store::open(dir, false).unwrap_or_else(|e| die(2, e));
+            let vkeys = s
+                .c2sp_vkeys()
+                .unwrap_or_else(|| die(1, "this store has no C2SP identity (c2sp-init)"));
+            for v in &vkeys {
+                println!("{}", v.encode());
+            }
+        }
+        "c2sp-checkpoint" => {
+            let s = Store::open(dir, false).unwrap_or_else(|e| die(2, e));
+            match s.c2sp_checkpoints().last() {
+                Some(c) => print!("{}", c.note),
+                None => die(1, "no C2SP checkpoint yet (c2sp-init, then checkpoint)"),
+            }
+        }
+        "c2sp-export" => {
+            let out = Path::new(a.req("out").unwrap_or_else(|e| die(2, e)));
+            let s = Store::open(dir, false).unwrap_or_else(|e| die(2, e));
+            let (w, u) = s.c2sp_export(out).unwrap_or_else(|e| die(1, e));
+            eprintln!(
+                "published to {}: {w} files written, {u} already up to date",
+                out.display()
+            );
         }
         other => die(2, format!("unknown command '{other}'\n\n{USAGE}")),
     }

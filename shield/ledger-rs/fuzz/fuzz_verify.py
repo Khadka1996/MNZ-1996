@@ -13,17 +13,22 @@ unknown fields, and the hybrid -> Ed25519 downgrade (v0.1.1 hardening).
 
 Usage:  python3 fuzz_verify.py PATH/TO/mnz-verify N_CASES SEED
 """
-import copy, json, random, subprocess, sys
+import atexit, copy, json, os, random, subprocess, sys, tempfile
 
 BIN, N, SEED = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 rnd = random.Random(SEED)
 # argv list, no shell: no injection is possible; BIN is the developer's own build.
 orig_text = subprocess.run([BIN, "sample"], capture_output=True, text=True, check=True).stdout  # nosemgrep
 ORIG = json.loads(orig_text)
+# the auditor's trust policy comes from outside the bundle, never from it
+POLICY = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+POLICY.write(subprocess.run([BIN, "sample-trust"], capture_output=True, text=True, check=True).stdout)  # nosemgrep
+POLICY.close()
+atexit.register(os.unlink, POLICY.name)
 
 def run(data: bytes):
     try:
-        p = subprocess.run([BIN, "verify", "-"], input=data, capture_output=True, timeout=5)
+        p = subprocess.run([BIN, "verify", "-", "--trust", POLICY.name], input=data, capture_output=True, timeout=5)
     except subprocess.TimeoutExpired:
         return "HANG", ""
     return p.returncode, p.stderr.decode(errors="replace")

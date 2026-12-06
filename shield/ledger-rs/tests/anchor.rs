@@ -694,22 +694,41 @@ fn bundles_carry_anchors_that_mnz_verify_checks() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
 
     // the bundle for checkpoint 1 carries the token; an auditor pins the TSA
-    let mut b: serde_json::Value =
+    let b: serde_json::Value =
         serde_json::from_str(&ok(LEDGER, &["prove", "--store", store, "--counter", "1"])).unwrap();
     assert_eq!(b["anchors"].as_array().map(Vec::len), Some(1));
-    let pin: serde_json::Value =
-        serde_json::from_str(&ok(ANCHOR, &["pin", "--tsa-root", root])).unwrap();
-    b["trusted_tsa"] = pin;
-    let verify = |b: &serde_json::Value| {
-        let o = run(VERIFY, &["verify", "-"], Some(b.to_string().as_bytes()));
+    // the auditor's own trust: the log's keys, and the TSA root file `pin` writes
+    let keys: serde_json::Value =
+        serde_json::from_str(&ok(LEDGER, &["pubkey", "--store", store])).unwrap();
+    let pin_file = std::path::Path::new(store).with_extension("tsa-roots.json");
+    std::fs::write(&pin_file, ok(ANCHOR, &["pin", "--tsa-root", root])).unwrap();
+    let other_pin = std::path::Path::new(store).with_extension("other-roots.json");
+    std::fs::write(&other_pin, ok(ANCHOR, &["pin", "--tsa-root", other_root])).unwrap();
+    let ed = keys["log_keys"]["ed25519"].as_str().unwrap().to_string();
+    let ml = keys["log_keys"]["mldsa"].as_str().unwrap().to_string();
+    let verify_pinned = |b: &serde_json::Value, tsa: Option<&std::path::Path>| {
+        let mut a = vec![
+            "verify",
+            "-",
+            "--trusted-ed25519",
+            &ed,
+            "--trusted-mldsa",
+            &ml,
+        ];
+        if let Some(t) = tsa {
+            a.extend(["--trusted-tsa-roots", t.to_str().unwrap()]);
+        }
+        let o = run(VERIFY, &a, Some(b.to_string().as_bytes()));
         (
             o.status.code(),
             String::from_utf8_lossy(&o.stderr).to_string(),
         )
     };
+    let verify = |b: &serde_json::Value| verify_pinned(b, Some(&pin_file));
     let (code, out) = verify(&b);
     assert_eq!(code, Some(0), "{out}");
     assert!(out.contains("[ok  ] timestamp anchor (TSA time"), "{out}");
+    assert!(out.contains("TIME_ANCHORED                yes"), "{out}");
 
     // anchors removed from the bundle: NOT VERIFIED
     let mut x = b.clone();
@@ -721,31 +740,30 @@ fn bundles_carry_anchors_that_mnz_verify_checks() {
         "{out}"
     );
     // pinned to another TSA: NOT VERIFIED
+    assert_eq!(verify_pinned(&b, Some(&other_pin)).0, Some(1));
+    // the bundle cannot name its own TSA roots
     let mut x = b.clone();
-    x["trusted_tsa"] =
-        serde_json::from_str(&ok(ANCHOR, &["pin", "--tsa-root", other_root])).unwrap();
-    assert_eq!(verify(&x).0, Some(1));
+    x["trusted_tsa"] = serde_json::json!({ "roots": [] });
+    assert_eq!(verify(&x).0, Some(1), "unknown field refused");
     // checkpoint 1's token moved onto checkpoint 2's bundle: NOT VERIFIED
     let mut x: serde_json::Value =
         serde_json::from_str(&ok(LEDGER, &["prove", "--store", store, "--counter", "2"])).unwrap();
     x["anchors"] = b["anchors"].clone();
-    x["trusted_tsa"] = b["trusted_tsa"].clone();
     let (code, out) = verify(&x);
     assert_eq!(code, Some(1), "{out}");
     assert!(out.contains("different checkpoint"), "{out}");
-    // a bundle with anchors but no pinned TSA: verified, anchors not counted
-    let mut x = b.clone();
-    x.as_object_mut().unwrap().remove("trusted_tsa");
-    let (code, out) = verify(&x);
+    // an auditor with no TSA roots: verified, anchors not counted
+    let (code, out) = verify_pinned(&b, None);
     assert_eq!(code, Some(0), "{out}");
     assert!(out.contains("no TSA root pinned; not checked"), "{out}");
+    assert!(out.contains("TIME_ANCHORED                no"), "{out}");
 }
 
 #[test]
 fn a_log_clock_ahead_of_the_tsa_is_caught() {
     use mnz1996_ledger::bundle::{
-        to_hex, verify_bundle, Bundle, WireAnchor, WireCheckpoint, WireEd25519, WireMlDsa,
-        WireSignatures, WireTrustedTsa, ANCHOR_MAX_SKEW_SECS,
+        to_hex, verify_bundle, Bundle, TrustPolicy, WireAnchor, WireCheckpoint, WireEd25519,
+        WireMlDsa, WireSignatures, WireTrustedKeys, WireTrustedTsa, ANCHOR_MAX_SKEW_SECS,
     };
     use mnz1996_ledger::{HybridCheckpointSigner, Ledger};
     let tsa = Tsa::new("clock", "ec", TS_EKU, false);
@@ -773,26 +791,31 @@ fn a_log_clock_ahead_of_the_tsa_is_caught() {
             },
             inclusion: None,
             consistency: None,
-            trusted_keys: None,
             witness_cosignatures: Vec::new(),
-            trusted_witnesses: None,
             key_rotations: Vec::new(),
             anchors: vec![WireAnchor {
                 token: to_hex(&token_from_response(&reply).unwrap()),
             }],
-            trusted_tsa: Some(WireTrustedTsa {
-                roots: tsa.roots().iter().map(|r| to_hex(r)).collect(),
-            }),
         }
+    };
+    let policy = TrustPolicy {
+        log_keys: WireTrustedKeys {
+            ed25519: Some(to_hex(&signer.ed25519_public_key())),
+            mldsa: Some(to_hex(&signer.mldsa_public_key())),
+        },
+        tsa: Some(WireTrustedTsa {
+            roots: tsa.roots().iter().map(|r| to_hex(r)).collect(),
+        }),
+        ..TrustPolicy::default()
     };
     // an honest clock (and one a little ahead, within the skew) passes
     for claimed in [now - 60, now + ANCHOR_MAX_SKEW_SECS / 2] {
-        let r = verify_bundle(&bundle_at(claimed));
+        let r = verify_bundle(&bundle_at(claimed), &policy);
         assert!(r.overall_ok && r.anchor_ok == Some(true), "{r:?}");
     }
     // a checkpoint claiming a time an hour after the TSA stamped it: the
     // log's clock is wrong (or the checkpoint was backdated into the future)
-    let r = verify_bundle(&bundle_at(now + 3600));
+    let r = verify_bundle(&bundle_at(now + 3600), &policy);
     assert!(!r.overall_ok && r.anchor_ok == Some(false), "{r:?}");
     assert!(
         r.notes

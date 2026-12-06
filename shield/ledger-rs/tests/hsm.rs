@@ -256,13 +256,18 @@ fn log_and_witness_keys_live_in_a_pkcs11_token() {
 
     // 6. an auditor verifies offline, pinning the log keys and the witness
     let proof = e.ok(LEDGER, &["prove", "--store", &store, "--index", "3"], None);
-    let mut b: serde_json::Value = serde_json::from_str(&proof).unwrap();
-    b["trusted_keys"] = keys["trusted_keys"].clone();
-    b["trusted_witnesses"] = serde_json::json!({ "keys": [wpk.trim()], "threshold": 1 });
-    e.ok(VERIFY, &["verify", "-"], Some(&b.to_string())); // exit 0 = VERIFIED
-                                                          // requiring a witness that never signed must fail
-    b["trusted_witnesses"] = serde_json::json!({ "keys": ["11".repeat(32)], "threshold": 1 });
-    let o = e.run(VERIFY, &["verify", "-"], Some(&b.to_string()), None);
+    let trust = e.dir.join("trust.json");
+    let mut policy = serde_json::json!({
+        "log_keys": keys["log_keys"],
+        "witnesses": { "keys": [wpk.trim()], "threshold": 1 },
+    });
+    fs::write(&trust, policy.to_string()).unwrap();
+    let verify = ["verify", "-", "--trust", trust.to_str().unwrap()];
+    e.ok(VERIFY, &verify, Some(&proof)); // exit 0 = VERIFIED
+                                         // requiring a witness that never signed must fail
+    policy["witnesses"] = serde_json::json!({ "keys": ["11".repeat(32)], "threshold": 1 });
+    fs::write(&trust, policy.to_string()).unwrap();
+    let o = e.run(VERIFY, &verify, Some(&proof), None);
     assert!(!o.status.success(), "verified without the required witness");
 
     // 7. ATTACK: wrong PIN, or a PIN file others can read -> nothing is signed
@@ -406,10 +411,17 @@ fn log_and_witness_keys_live_in_a_pkcs11_token() {
     e.ok(LEDGER, &["add-cosig", "--store", &store, "-"], Some(&cosig));
     // an auditor holding the ORIGINAL pins verifies the newest checkpoint
     let proof = e.ok(LEDGER, &["prove", "--store", &store, "--index", "6"], None);
-    let mut b: serde_json::Value = serde_json::from_str(&proof).unwrap();
-    b["trusted_keys"] = keys["trusted_keys"].clone();
-    b["trusted_witnesses"] = serde_json::json!({ "keys": [wpk.trim()], "threshold": 1 });
-    e.ok(VERIFY, &["verify", "-"], Some(&b.to_string()));
+    let trust = e.dir.join("trust.json");
+    let policy = serde_json::json!({
+        "log_keys": keys["log_keys"],
+        "witnesses": { "keys": [wpk.trim()], "threshold": 1 },
+    });
+    fs::write(&trust, policy.to_string()).unwrap();
+    e.ok(
+        VERIFY,
+        &["verify", "-", "--trust", trust.to_str().unwrap()],
+        Some(&proof),
+    );
 
     let _ = fs::remove_dir_all(&e.dir);
 }

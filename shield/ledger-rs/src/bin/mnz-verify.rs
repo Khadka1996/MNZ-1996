@@ -1,10 +1,32 @@
 //! mnz-verify — offline verifier for MNZ-1996-SHIELD checkpoints.
 //!
-//! No server, no network. Reads a verification bundle (JSON) and checks the
-//! checkpoint signature(s), optional key pinning, and the inclusion proof.
+//! No server, no network. Reads a verification bundle (JSON) and checks it
+//! against the AUDITOR's own trust policy: which log keys, witnesses and TSA
+//! roots it trusts, and which tree head it recorded last.
 //!
 //!   mnz-verify sample [--tamper]   # print a sample bundle to stdout
-//!   mnz-verify verify [FILE|-]     # verify a bundle (file, or '-' for stdin)
+//!   mnz-verify sample-trust        # print the sample log's trust policy
+//!   mnz-verify verify [FILE|-] TRUST...
+//!                                  # verify a bundle (file, or '-' for stdin)
+//!   mnz-verify c2sp [FILE|-] --vkey VKEY [--vkey VKEY ...] [--quorum N]
+//!                                  # verify a C2SP checkpoint (c2sp.org)
+//!
+//! TRUST, for `verify` (at least a trusted Ed25519 log key is required):
+//!   --trust POLICY.json             a whole policy (see sample-trust)
+//!   --trusted-ed25519 HEX           the log's Ed25519 key
+//!   --trusted-mldsa HEX|@FILE       the log's ML-DSA-65 key (hybrid logs)
+//!   --trusted-witnesses FILE        {"keys": [HEX...], "threshold": N}
+//!   --trusted-tsa-roots FILE        {"roots": [DER HEX...]}
+//!   --trusted-previous SIZE:ROOT    the tree head this auditor recorded
+//!   --require-inclusion             the bundle must prove an event
+//! Flags override the same setting in --trust. The bundle is evidence only:
+//! nothing in it decides what is trusted.
+//!
+//! `c2sp` checks a standard C2SP checkpoint (signed note) against the
+//! verifier keys given: the log's own keys and/or witness cosigner keys.
+//! Signatures from keys not given are ignored; a signature from a given key
+//! that fails is an error. It succeeds when at least N given keys signed
+//! (default: all of them).
 //!
 //! Exit code: 0 = verified, 1 = failed/invalid, 2 = usage error.
 
@@ -12,7 +34,10 @@ use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::process::exit;
 
-use mnz1996_ledger::bundle::{sample_bundle, verify_bundle, Bundle, VerifyReport};
+use mnz1996_ledger::bundle::{
+    sample_bundle, sample_trust_policy, verify_bundle, Bundle, TrustPolicy, VerifyReport,
+    WireTreeHead, WireTrustedTsa, WireTrustedWitnesses,
+};
 
 /// Largest bundle accepted (a real bundle is ~16 KB). Bounds memory use on
 /// hostile input instead of reading an unbounded file or stream.
@@ -29,8 +54,9 @@ fn main() {
             let tamper = args.iter().any(|a| a == "--tamper");
             println!("{}", sample_bundle(tamper).to_json());
         }
+        Some("sample-trust") => println!("{}", sample_trust_policy().to_json()),
         Some("verify") => {
-            let src = args.get(2).cloned().unwrap_or_else(|| OsString::from("-"));
+            let (src, policy) = verify_args(&args[2..]);
             let json = match read_input(&src) {
                 Ok(s) => s,
                 Err(e) => {
@@ -45,16 +71,21 @@ fn main() {
                     exit(1);
                 }
             };
-            let report = verify_bundle(&bundle);
+            let report = verify_bundle(&bundle, &policy);
             print_report(&report);
             exit(if report.overall_ok { 0 } else { 1 });
         }
+        Some("c2sp") => c2sp(&args[2..]),
         _ => {
             eprintln!(
                 "mnz-verify — offline checkpoint verifier\n\n\
                  USAGE:\n  \
                  mnz-verify sample [--tamper]   print a sample bundle\n  \
-                 mnz-verify verify [FILE|-]     verify a bundle (file or stdin)\n"
+                 mnz-verify sample-trust        print the sample log's trust policy\n  \
+                 mnz-verify verify [FILE|-] --trust POLICY.json | --trusted-ed25519 HEX ...\n                                 \
+                 verify a bundle (file or stdin) against your trust policy\n  \
+                 mnz-verify c2sp [FILE|-] --vkey VKEY [--vkey VKEY ...] [--quorum N]\n                                 \
+                 verify a C2SP checkpoint against verifier keys\n"
             );
             exit(2);
         }
@@ -76,6 +107,104 @@ fn read_input(src: &OsStr) -> Result<String, String> {
         return Err(format!("input exceeds {MAX_INPUT} bytes"));
     }
     String::from_utf8(buf).map_err(|_| "input is not valid UTF-8".to_string())
+}
+
+fn verify_usage(msg: &str) -> ! {
+    eprintln!("mnz-verify verify: {msg}");
+    eprintln!(
+        "  trust options: --trust POLICY.json, --trusted-ed25519 HEX, --trusted-mldsa HEX|@FILE,\n  \
+         --trusted-witnesses FILE, --trusted-tsa-roots FILE, --trusted-previous SIZE:ROOT,\n  \
+         --require-inclusion (see `mnz-verify sample-trust`)"
+    );
+    exit(2)
+}
+
+fn read_small(path: &str) -> String {
+    read_input(OsStr::new(path))
+        .unwrap_or_else(|e| verify_usage(&format!("cannot read {path}: {e}")))
+}
+
+/// `verify [FILE|-] [TRUST...]`: the input and the auditor's trust policy.
+fn verify_args(args: &[OsString]) -> (OsString, TrustPolicy) {
+    let (mut src, mut base, mut over) = (None, None, Vec::new());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let flag = a.to_str().unwrap_or("");
+        let mut value = || {
+            it.next()
+                .and_then(|v| v.to_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| verify_usage(&format!("{flag} needs a value")))
+        };
+        match flag {
+            "--trust" => {
+                let p = value();
+                base = Some(
+                    TrustPolicy::from_json(&read_small(&p))
+                        .unwrap_or_else(|e| verify_usage(&format!("bad policy {p}: {e}"))),
+                );
+            }
+            "--trusted-ed25519"
+            | "--trusted-mldsa"
+            | "--trusted-witnesses"
+            | "--trusted-tsa-roots"
+            | "--trusted-previous" => over.push((flag, value())),
+            "--require-inclusion" => over.push((flag, String::new())),
+            _ if flag.starts_with("--") => verify_usage(&format!("unknown option {flag}")),
+            _ if src.is_none() => src = Some(a.clone()),
+            _ => verify_usage("more than one input given"),
+        }
+    }
+    let mut p = base.unwrap_or_default();
+    let hex_key = |v: &str, what: &str| -> String {
+        let v = v.trim().to_ascii_lowercase();
+        if v.is_empty() || !v.len().is_multiple_of(2) || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
+            verify_usage(&format!("{what} must be a hex key"));
+        }
+        v
+    };
+    for (flag, v) in over {
+        match flag {
+            "--trusted-ed25519" => p.log_keys.ed25519 = Some(hex_key(&v, flag)),
+            "--trusted-mldsa" => {
+                let v = match v.strip_prefix('@') {
+                    Some(path) => read_small(path),
+                    None => v,
+                };
+                p.log_keys.mldsa = Some(hex_key(&v, flag));
+            }
+            "--trusted-witnesses" => {
+                p.witnesses = Some(
+                    serde_json::from_str::<WireTrustedWitnesses>(&read_small(&v))
+                        .unwrap_or_else(|e| verify_usage(&format!("bad witnesses {v}: {e}"))),
+                )
+            }
+            "--trusted-tsa-roots" => {
+                p.tsa = Some(
+                    serde_json::from_str::<WireTrustedTsa>(&read_small(&v))
+                        .unwrap_or_else(|e| verify_usage(&format!("bad TSA roots {v}: {e}"))),
+                )
+            }
+            "--trusted-previous" => {
+                let (size, root) = v
+                    .split_once(':')
+                    .and_then(|(s, r)| Some((s.parse::<u64>().ok()?, r)))
+                    .unwrap_or_else(|| verify_usage("--trusted-previous needs SIZE:ROOT"));
+                p.previous = Some(WireTreeHead {
+                    size,
+                    root: hex_key(root, flag),
+                });
+            }
+            _ => p.require_inclusion = true,
+        }
+    }
+    if p.log_keys.ed25519.is_none() {
+        verify_usage(
+            "no trusted log key: give --trusted-ed25519 (and --trusted-mldsa for a hybrid log) \
+             or --trust POLICY.json; a bundle cannot vouch for its own signer",
+        );
+    }
+    (src.unwrap_or_else(|| OsString::from("-")), p)
 }
 
 fn mark(x: Option<bool>) -> &'static str {
@@ -119,12 +248,97 @@ fn print_report(r: &VerifyReport) {
     for n in &r.notes {
         eprintln!("      note: {n}");
     }
+    eprintln!("  established:");
+    for (name, ok) in r.outcomes() {
+        eprintln!("    {:<28} {}", name, if ok { "yes" } else { "no" });
+    }
     eprintln!(
         "  => {}",
         if r.overall_ok {
-            "VERIFIED"
+            "VERIFIED (the trust policy is satisfied)"
         } else {
             "NOT VERIFIED"
         }
+    );
+}
+
+fn usage_error(msg: &str) -> ! {
+    eprintln!("mnz-verify c2sp: {msg}");
+    exit(2)
+}
+
+/// `mnz-verify c2sp [FILE|-] --vkey VKEY ... [--quorum N]`
+fn c2sp(args: &[OsString]) {
+    use mnz1996_ledger::c2sp::{b64, open_checkpoint, Vkey};
+
+    let (mut src, mut vkeys, mut quorum) = (None, Vec::new(), None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.to_str() {
+            Some("--vkey") => {
+                let v = it
+                    .next()
+                    .and_then(|v| v.to_str())
+                    .unwrap_or_else(|| usage_error("--vkey needs a value"));
+                vkeys.push(
+                    Vkey::parse(v).unwrap_or_else(|e| usage_error(&format!("bad vkey: {e}"))),
+                );
+            }
+            Some("--quorum") => {
+                let n = it
+                    .next()
+                    .and_then(|v| v.to_str())
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|&n| n > 0)
+                    .unwrap_or_else(|| usage_error("--quorum needs a positive number"));
+                quorum = Some(n);
+            }
+            _ if src.is_none() => src = Some(a.clone()),
+            _ => usage_error("more than one input given"),
+        }
+    }
+    if vkeys.is_empty() {
+        usage_error("give at least one --vkey");
+    }
+    let quorum = quorum.unwrap_or(vkeys.len());
+    if quorum > vkeys.len() {
+        usage_error("--quorum is larger than the number of keys");
+    }
+    let src = src.unwrap_or_else(|| OsString::from("-"));
+    let text = read_input(&src).unwrap_or_else(|e| {
+        eprintln!("error reading {}: {e}", src.to_string_lossy());
+        exit(2)
+    });
+    let (cp, verified) = match open_checkpoint(text.as_bytes(), &vkeys) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("mnz-verify c2sp: NOT VERIFIED: {e}");
+            exit(1);
+        }
+    };
+    eprintln!("mnz-verify — C2SP checkpoint");
+    eprintln!("  origin {}", cp.origin);
+    eprintln!("  size   {}", cp.size);
+    eprintln!("  root   {}", b64(&cp.root));
+    for v in &verified {
+        let kind = match v.vkey.sig_type {
+            0x01 => "Ed25519 log signature",
+            0x04 => "Ed25519 cosignature",
+            _ => "ML-DSA-44 cosignature",
+        };
+        let at = v.timestamp.map(|t| format!(" at {t}")).unwrap_or_default();
+        eprintln!("  [ok  ] {} ({kind}{at})", v.vkey.name);
+    }
+    if verified.len() < quorum {
+        eprintln!(
+            "  => NOT VERIFIED: {} of the required {quorum} keys signed",
+            verified.len()
+        );
+        exit(1);
+    }
+    eprintln!(
+        "  => VERIFIED ({} of {} keys signed)",
+        verified.len(),
+        vkeys.len()
     );
 }

@@ -13,6 +13,12 @@ publish = false
 sha3 = "0.10"
 ed25519-dalek = "3"
 fips204 = "0.4"   # ML-DSA (FIPS 204), pure Rust, validated against NIST vectors
+# C2SP interop (src/c2sp.rs): the standard RFC 6962 SHA-256 tree and the
+# base64 of signed notes. Both crates were already in the tree (sha2 via
+# fips204, base64ct via der); base64ct is constant-time and rejects
+# non-canonical encodings, as C2SP requires.
+sha2 = "0.10"
+base64ct = { version = "1.8", features = ["alloc"] }
 # Only for the verifier bundle format (Tier C): vetted, pinned.
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
@@ -38,7 +44,7 @@ cryptoki = { version = "0.12", optional = true }
 # from a Time-Stamping Authority. Parsing uses the RustCrypto `formats`
 # crates (Tier C, latest stable releases); certificate chains and signatures
 # are checked by rustls-webpki with aws-lc-rs (Tier A, already used for TLS);
-# SHA-2 is RustCrypto's `sha2` (already in the tree via ed25519-dalek).
+# SHA-2 is RustCrypto's `sha2` (a core dependency, see above).
 cms = { version = "0.2.3", optional = true }
 x509-tsp = { version = "0.1.0", optional = true }
 x509-cert = { version = "0.2.5", default-features = false, optional = true }
@@ -46,7 +52,6 @@ der = { version = "0.7", features = ["alloc", "oid", "derive"], optional = true 
 spki = { version = "0.7", optional = true }
 cmpv2 = { version = "0.2", optional = true }
 pki-types = { package = "rustls-pki-types", version = "1", features = ["std"], optional = true }
-sha2 = { version = "0.10", optional = true }
 
 [dev-dependencies]
 # Test-only: parses the pinned Wycheproof vectors (tests/wycheproof.rs). Same
@@ -70,7 +75,7 @@ net = ["tools", "dep:rustls", "dep:webpki"]
 hsm = ["tools", "dep:cryptoki"]
 # RFC 3161 timestamp anchors: requested and stored by mnz-anchor, checked
 # offline by mnz-verify against pinned TSA roots.
-anchor = ["bundle", "dep:cms", "dep:x509-tsp", "dep:x509-cert", "dep:der", "dep:spki", "dep:cmpv2", "dep:pki-types", "dep:sha2", "dep:webpki", "webpki/aws-lc-rs"]
+anchor = ["bundle", "dep:cms", "dep:x509-tsp", "dep:x509-cert", "dep:der", "dep:spki", "dep:cmpv2", "dep:pki-types", "dep:webpki", "webpki/aws-lc-rs"]
 
 [[bin]]
 name = "mnz-verify"

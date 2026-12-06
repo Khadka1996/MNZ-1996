@@ -9,8 +9,9 @@
 //! - The inclusion and consistency verifiers never panic, overflow or loop,
 //!   for EVERY index and tree size and every proof length up to 3 (the
 //!   path taken depends only on these, never on hash contents).
-//! - Out-of-range indices, truncation (`m > n`) and any proof for the empty
-//!   tree are rejected, for every input.
+//! - Out-of-range indices, truncation (`m > n`), any proof for the empty
+//!   tree, and two equal sizes with different roots (including two empty
+//!   trees) are rejected, for every input.
 //!
 //! Completeness (the proofs the log produces verify) is not repeated here:
 //! the unit tests check it exhaustively with the real SHA3-256 (inclusion
@@ -92,7 +93,7 @@ fn consistency_verifier_never_panics() {
     if m == 0 && !proof.is_empty() {
         assert!(!ok);
     }
-    if m == n && m != 0 && old != new {
+    if m == n && old != new {
         assert!(!ok);
     }
 }

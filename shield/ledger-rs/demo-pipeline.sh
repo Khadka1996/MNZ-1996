@@ -46,14 +46,15 @@ witness_round "$D/store"
 
 say "6. an auditor verifies one event offline, requiring the witness's cosignature"
 "$B/mnz-ledger" prove --store "$D/store" --index 2 > "$D/proof.json"
-python3 - "$D/proof.json" "$D/log-keys.json" "$WITNESS_KEY" <<'EOF'
+# the auditor's OWN trust policy (never part of the bundle): the log keys it
+# obtained out of band, and the witness it requires
+python3 - "$D/trust.json" "$D/log-keys.json" "$WITNESS_KEY" <<'EOF'
 import json, sys
-b = json.load(open(sys.argv[1]))
-b["trusted_keys"] = json.load(open(sys.argv[2]))["trusted_keys"]
-b["trusted_witnesses"] = {"keys": [sys.argv[3]], "threshold": 1}
-json.dump(b, open(sys.argv[1], "w"))
+json.dump({"log_keys": json.load(open(sys.argv[2]))["log_keys"],
+           "witnesses": {"keys": [sys.argv[3]], "threshold": 1}},
+          open(sys.argv[1], "w"))
 EOF
-"$B/mnz-verify" verify "$D/proof.json"
+"$B/mnz-verify" verify "$D/proof.json" --trust "$D/trust.json"
 
 say "7. ATTACK: someone edits the stored log on disk"
 sed -i 's/Failed password for root/Accepted password for root/' "$D/store/events.jsonl"

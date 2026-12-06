@@ -13,9 +13,10 @@
 //! (this tool makes no network connections itself). add checks the reply
 //! against the TSA root you trust, finds the checkpoint it covers, and
 //! stores the token in the log; `mnz-ledger prove` then puts it in bundles.
-//! It can run while `mnz-ingest` holds the store. pin prints the
-//! `trusted_tsa` value an auditor adds to a bundle so that `mnz-verify`
-//! requires an anchor from that TSA.
+//! It can run while `mnz-ingest` holds the store. pin prints the TSA roots
+//! file an auditor gives `mnz-verify --trusted-tsa-roots` (or puts in its
+//! trust policy as `tsa`) so that verification requires an anchor from
+//! that TSA.
 //!
 //! Only the checkpoint's hash is sent to the TSA, never events.
 //!

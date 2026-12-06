@@ -3,13 +3,17 @@
 Adversarial signature test vectors from [C2SP/wycheproof](https://github.com/C2SP/wycheproof),
 run by [`../../ledger-rs/tests/wycheproof.rs`](../../ledger-rs/tests/wycheproof.rs)
 against the exact functions that verify every checkpoint signature
-(`verify_ed25519_sig`, `verify_mldsa65_sig`).
+(`verify_ed25519_sig`, `verify_mldsa65_sig`) and every C2SP ML-DSA-44
+cosignature (`c2sp::verify_mldsa44_sig`, plus seeded ML-DSA-44 key
+generation).
 
 | File | Upstream path | Cases |
 |---|---|---|
 | `ed25519_test.json` | `testvectors_v1/ed25519_test.json` | 210 |
 | `mldsa_65_verify_test.json` | `testvectors_v1/mldsa_65_verify_test.json` | 210 |
 | `mldsa_65_sign_seed_test.json` | `testvectors_v1/mldsa_65_sign_seed_test.json` | 105 (39 seed→key groups) |
+| `mldsa_44_verify_test.json` | `testvectors_v1/mldsa_44_verify_test.json` | 180 |
+| `mldsa_44_sign_seed_test.json` | `testvectors_v1/mldsa_44_sign_seed_test.json` | 86 (28 seed→key groups) |
 
 - **Pinned upstream commit:** `c0cfeee0654850a5f407628a00381e6e685227cd`
 - **Integrity:** `SHA256SUMS` in this folder; CI runs `sha256sum -c SHA256SUMS`.
@@ -20,7 +24,8 @@ Re-fetch and compare (anyone can reproduce):
 
 ```bash
 C=c0cfeee0654850a5f407628a00381e6e685227cd
-for f in ed25519_test.json mldsa_65_verify_test.json mldsa_65_sign_seed_test.json; do
+for f in ed25519_test.json mldsa_65_verify_test.json mldsa_65_sign_seed_test.json \
+         mldsa_44_verify_test.json mldsa_44_sign_seed_test.json; do
   curl -sSfL "https://raw.githubusercontent.com/C2SP/wycheproof/$C/testvectors_v1/$f" | sha256sum
 done
 ```

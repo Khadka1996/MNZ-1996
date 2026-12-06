@@ -63,7 +63,13 @@ An auditor who pins an **old** key and requires **no** witnesses checks a
 bundle on its own: someone holding a stolen retired key could show them a
 chain of their own making. Witnesses that follow the real chain refuse it
 (`conflicting-rotation`), so require witness cosignatures
-(`trusted_witnesses`), or re-pin to the current key after a rotation.
+(`witnesses` in the auditor's trust policy), or re-pin to the current key
+after a rotation.
+
+Auditors pin the log keys **out of band**: from `mnz-ledger pubkey` on the
+log host, or from a channel the operator publishes, into their own trust
+policy (`mnz-verify verify --trust POLICY.json`). Never take them from a
+bundle: whoever made the bundle could have made its keys too.
 
 ## Rules for every key
 
