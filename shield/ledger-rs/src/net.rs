@@ -286,6 +286,44 @@ fn writer(mut store: Store, jobs: mpsc::Receiver<Job>, cfg: IngestConfig, log: i
     }
 }
 
+/// Token bucket: `rate` lines per second, bursts up to one second's worth
+/// (`rate` 0 = unlimited).
+struct Bucket {
+    rate: u64,
+    tokens: f64,
+    at: Instant,
+}
+
+impl Bucket {
+    fn new(rate: u64, now: Instant) -> Self {
+        Bucket {
+            rate,
+            tokens: rate as f64,
+            at: now,
+        }
+    }
+
+    /// Take one token at `now`; returns how long the caller must wait first.
+    fn take(&mut self, now: Instant) -> Duration {
+        if self.rate == 0 {
+            return Duration::ZERO;
+        }
+        let rate = self.rate as f64;
+        let elapsed = now.saturating_duration_since(self.at).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * rate).min(rate);
+        self.at = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            return Duration::ZERO;
+        }
+        // wait until one whole token has built up, and spend it
+        let wait = Duration::from_secs_f64((1.0 - self.tokens) / rate);
+        self.tokens = 0.0;
+        self.at = now + wait;
+        wait
+    }
+}
+
 fn handle(
     tcp: TcpStream,
     tls: Arc<ServerConfig>,
@@ -315,9 +353,7 @@ fn handle(
         .map_err(|e| e.to_string())?;
     let mut r = BufReader::new(s);
     let mut rejects = 0u64;
-    // token bucket: `rate` lines per second, bursts up to one second's worth
-    let mut tokens = cfg.rate as f64;
-    let mut refill = Instant::now();
+    let mut bucket = Bucket::new(cfg.rate, Instant::now());
     loop {
         let line = match read_line_bounded(&mut r, MAX_LINE) {
             Ok(Some(l)) => l,
@@ -327,19 +363,9 @@ fn handle(
         if line.trim().is_empty() {
             continue;
         }
-        if cfg.rate > 0 {
-            let now = Instant::now();
-            tokens = (tokens + now.duration_since(refill).as_secs_f64() * cfg.rate as f64)
-                .min(cfg.rate as f64);
-            refill = now;
-            if tokens < 1.0 {
-                // slow the sender down instead of dropping its events
-                std::thread::sleep(Duration::from_secs_f64((1.0 - tokens) / cfg.rate as f64));
-                tokens = 1.0;
-                refill = Instant::now();
-            }
-            tokens -= 1.0;
-        }
+        // slow the sender down instead of dropping its events (no-op when
+        // a token is available)
+        std::thread::sleep(bucket.take(Instant::now()));
         let (tx, rx) = mpsc::channel();
         jobs.send(Job {
             line,
@@ -590,5 +616,34 @@ mod tests {
         };
         assert!(!checkpoint_due(&time_only, 99, s(9), false));
         assert!(checkpoint_due(&time_only, 1, s(10), false));
+    }
+
+    #[test]
+    fn token_bucket_boundaries() {
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+        let mut b = Bucket::new(10, t0);
+        for _ in 0..10 {
+            assert_eq!(b.take(t0), Duration::ZERO); // a full second's burst
+        }
+        assert_eq!(b.take(t0), ms(100)); // then one line per 1/rate
+        assert_eq!(b.take(t0 + ms(100)), ms(100)); // the wait was spent
+                                                   // exactly one token built up: no wait
+        assert_eq!(b.take(t0 + ms(300)), Duration::ZERO);
+        // half a token: wait for the other half
+        assert_eq!(b.take(t0 + ms(350)), ms(50));
+        // a long idle refills at most one second's worth
+        let t1 = t0 + Duration::from_secs(60);
+        for _ in 0..10 {
+            assert_eq!(b.take(t1), Duration::ZERO);
+        }
+        assert_eq!(b.take(t1), ms(100));
+        // a clock that seems to go backwards does not add tokens
+        assert_eq!(b.take(t0), ms(100));
+        // rate 0 is unlimited
+        let mut u = Bucket::new(0, t0);
+        for _ in 0..1000 {
+            assert_eq!(u.take(t0), Duration::ZERO);
+        }
     }
 }

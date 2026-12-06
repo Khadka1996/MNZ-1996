@@ -95,6 +95,16 @@ struct Env {
     agent: PathBuf,
 }
 
+/// Poll `cond` until it holds (10 s at most), instead of a fixed sleep that
+/// a slow or loaded machine can outrun.
+fn eventually(what: &str, cond: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !cond() {
+        assert!(Instant::now() < deadline, "timed out waiting: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn start(name: &str, cfg: IngestConfig) -> Env {
     let d = dir(name);
     let ca = new_ca();
@@ -173,11 +183,11 @@ fn accepted_events_are_durable_and_resends_are_no_ops() {
         assert_eq!(c.send(l).unwrap().result, "already_logged");
     }
     // a read-only auditor can check the store while the server runs
-    std::thread::sleep(Duration::from_millis(200));
-    let s = Store::open(&e.store, false).unwrap();
-    let rep = s.verify();
+    eventually("three checkpoints", || {
+        Store::open(&e.store, false).is_ok_and(|s| s.verify().checkpoints >= 3)
+    });
+    let rep = Store::open(&e.store, false).unwrap().verify();
     assert!(rep.problems.is_empty(), "{:?}", rep.problems);
-    assert!(rep.checkpoints >= 3);
     let _ = fs::remove_dir_all(&e.d);
 }
 
@@ -194,9 +204,10 @@ fn a_certificate_only_speaks_for_its_own_host() {
     let mut ok = client(&e, &e.good);
     assert_eq!(ok.send(&lines[0]).unwrap().result, "accepted");
     // and the refusal is evidence in the log
-    std::thread::sleep(Duration::from_millis(100));
-    let ev = fs::read_to_string(e.store.join("events.jsonl")).unwrap();
-    assert!(ev.contains("ledger.rejected") && ev.contains("not issued for"));
+    eventually("the refusal is logged", || {
+        fs::read_to_string(e.store.join("events.jsonl"))
+            .is_ok_and(|ev| ev.contains("ledger.rejected") && ev.contains("not issued for"))
+    });
     let _ = fs::remove_dir_all(&e.d);
 }
 

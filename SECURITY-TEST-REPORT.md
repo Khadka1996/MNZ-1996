@@ -23,7 +23,7 @@ they exist.
 | Large-tree proofs (up to 100,000 entries) | **1,400 checks, 0 failures** |
 | Wycheproof adversarial signature vectors | **Ed25519 210/210, ML-DSA-65 210/210** |
 | Fuzzing the offline verifier | **10,000+ mutated bundles: 0 crashes, 0 hangs, 0 forgeries accepted** (after fixes) |
-| Mutation testing (`cargo-mutants`) | **203 mutants: 186 caught, 0 missed** (17 do not compile) |
+| Mutation testing (`cargo-mutants`) | **every module, 0 unexplained survivors**: core 203 (186 caught, 17 do not compile); store/agent/witness/fsutil/cli 321 (280 caught, 2 timeouts, 35 do not compile); network 81 (69 caught, 11 do not compile); witness with gossip 68 (57 caught, 9 do not compile). Each survivor got a test or was reviewed as equivalent ([§3](#3-bugs-found-and-fixed) #17, #18) |
 | Python ↔ Rust parity | byte-identical on all published vectors |
 | Minimum Rust version | verified on exactly 1.89 (1.89 for `File::try_lock`; dependencies need 1.88) |
 | Dependency vulnerabilities (RustSec + OSV) | **0** across 105 crates (46 without the TLS stack) |
@@ -161,6 +161,7 @@ Every fix ships with a regression test, so it cannot silently come back.
 | 15 | Low | Test temp directories had predictable names in the shared system temp dir | semgrep |
 | 16 | Medium | **Ledger crash on hostile input:** cutting a rejection reason with `String::truncate` panicked inside a multi-byte character; serde quotes attacker-supplied field names in its errors | code review while adding ingest |
 | 17 | Test gap | 59 of 293 injected bugs in the new store/witness/agent code survived, incl. a removed "sequence went backwards" check | cargo-mutants; 15 tests added, 4 survivors reviewed as equivalent |
+| 18 | Test gap | Network and gossip code: line-length and checkpoint-schedule boundaries, the rate limiter (disabling it went unnoticed on a loaded machine), and a gossip proof with the right size but wrong root | cargo-mutants; logic extracted into unit-tested functions (token bucket, schedule), tests added, 1 survivor reviewed as equivalent |
 
 ## 4. OWASP-style API checklist (shieldfy/API-Security-Checklist)
 
@@ -230,5 +231,6 @@ cargo build --release --locked
 python3 fuzz/fuzz_verify.py target/release/mnz-verify 2000 1
 cargo audit && cargo deny --locked check
 # mutation testing: copy shield/ elsewhere, then in the copy's ledger-rs:
-#   cargo mutants --in-place --file src/lib.rs --file src/bundle.rs
+#   find src tests -name '*.rs' -exec touch {} +   # copies keep old mtimes: force a rebuild
+#   cargo mutants --in-place -- -- --skip exhaustive --skip huge_tree
 ```

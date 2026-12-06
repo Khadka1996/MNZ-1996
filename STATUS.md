@@ -76,7 +76,7 @@ does not exist as code yet.
 | Wycheproof / known-answer | ✅ Ed25519 + ML-DSA-65 (verify + seeded keygen) |
 | Ledger tamper suite | 🟡 12/12 data-at-rest attacks (Python) + end-to-end attacks on the real binaries (`tests/tools.rs`, `demo-pipeline.sh`): stored-log edit/delete/reorder/truncate/duplicate, stripped agent signature, forged checkpoint, agent impersonation, replay, old-epoch key, history rewrite (equivocation evidence), witness rollback, agent silence, host log truncation, crash mid-write. Still missing: timestamp skew, clock desync, flooding, policy rollback, witness compromise, malicious update |
 | Fuzzing | 🟡 black-box verifier fuzzer in CI; coverage-guided `cargo-fuzz` not set up |
-| Mutation testing | ✅ 186/186 viable mutants caught |
+| Mutation testing | ✅ every module; every viable mutant caught, or reviewed as equivalent and excluded with a written reason (`.cargo/mutants.toml`) |
 | Static analysis | ✅ clippy, semgrep, bandit · ❌ CodeQL |
 | Dependencies / secrets | ✅ cargo-audit, cargo-deny, OSV, gitleaks |
 | Property tests (`proptest`) | ❌ |

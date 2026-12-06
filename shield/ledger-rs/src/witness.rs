@@ -767,6 +767,16 @@ mod tests {
         let mut back = bundle_for(&l5, &signer, 5, 20, Some(4));
         back.checkpoint = a.state.clone().unwrap().checkpoint;
         back.signatures = a.state.clone().unwrap().signatures;
+        // a proof that does not start from the peer's tree is refused
+        let mut wrong = back.clone();
+        wrong.consistency.as_mut().unwrap().old_root = to_hex(&[7u8; 32]); // right size, wrong root
+        assert!(a.gossip(&hd, Some(&wrong)).is_err());
+        let mut wrong = back.clone();
+        wrong.consistency.as_mut().unwrap().old_size = 3; // wrong size
+        assert!(a.gossip(&hd, Some(&wrong)).is_err());
+        let mut wrong = back.clone();
+        wrong.consistency = None;
+        assert!(a.gossip(&hd, Some(&wrong)).is_err());
         assert!(matches!(
             a.gossip(&hd, Some(&back)).unwrap(),
             Gossip::Consistent(_)

@@ -27,4 +27,8 @@ exclude_re = [
   # Equal counters are handled earlier in observe (identical: re-cosign;
   # different: equivocation evidence), so `<` and `<=` are the same here.
   'src/witness.rs:.*replace < with <= in Witness::observe',
+  # Same in gossip: a peer head with my counter is either in my history
+  # (consistent) or contradicts it (equivocation) before this comparison,
+  # so `>` and `>=` select the same cases.
+  'src/witness.rs:.*replace > with >= in Witness::gossip',
 ]
