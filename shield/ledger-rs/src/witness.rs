@@ -407,4 +407,88 @@ mod tests {
         k.key_id = [9; 32];
         assert_eq!(contradiction(&base, &k), None);
     }
+
+    // ---- gaps found by cargo-mutants ----
+
+    #[test]
+    fn witness_refusals_name_the_reason() {
+        let d = crate::fsutil::test_dir("witness2").join("w");
+        let signer = HybridCheckpointSigner::from_seeds(&[1; 32], &[2; 32]);
+        Witness::init(&d, &signer.key_id()).unwrap();
+        let mut w = Witness::open(&d).unwrap();
+        let mut led = Ledger::new();
+        for i in 0..3 {
+            led.append(evt(i, "a"));
+        }
+        let old = bundle_for(&led, &signer, 1, 10, None);
+        w.observe(&old).unwrap();
+        led.append(evt(3, "b"));
+        w.observe(&bundle_for(&led, &signer, 2, 11, Some(3)))
+            .unwrap();
+        let reason = |r: Result<StoredCosig, ObserveError>| match r {
+            Err(ObserveError::Rejected(m)) => m,
+            other => panic!("expected refusal, got {other:?}"),
+        };
+        assert!(reason(w.observe(&old)).contains("stale"));
+        // right old size, wrong old root
+        led.append(evt(4, "c"));
+        let mut b = bundle_for(&led, &signer, 3, 12, Some(4));
+        b.consistency.as_mut().unwrap().old_root = to_hex(&[7u8; 32]);
+        assert!(reason(w.observe(&b)).contains("must start from my last tree"));
+        // wrong old size, right root
+        let mut b = bundle_for(&led, &signer, 3, 12, Some(4));
+        b.consistency.as_mut().unwrap().old_size = 3;
+        assert!(reason(w.observe(&b)).contains("must start from my last tree"));
+        w.observe(&bundle_for(&led, &signer, 3, 12, Some(4)))
+            .unwrap();
+        drop(w);
+        // a corrupt (unreadable) state is an error, not "no state"
+        std::fs::remove_file(d.join("state.json")).unwrap();
+        std::fs::create_dir(d.join("state.json")).unwrap();
+        assert!(Witness::open(&d).is_err());
+    }
+
+    #[test]
+    fn chain_tip_only_difference_is_a_fork_and_evidence_needs_the_named_key() {
+        let led = {
+            let mut l = Ledger::new();
+            l.append(evt(0, "a"));
+            l
+        };
+        let a = led.checkpoint_hybrid(1, 1);
+        let mut b = a.clone();
+        b.counter = 2;
+        b.chain_tip = [9; 32];
+        assert_eq!(contradiction(&a, &b), Some("fork"));
+
+        let signer = HybridCheckpointSigner::from_seeds(&[1; 32], &[2; 32]);
+        let other = HybridCheckpointSigner::from_seeds(&[3; 32], &[4; 32]);
+        let sa = StoredCheckpoint::from_hybrid(&signer.sign(a.clone()));
+        let sb = StoredCheckpoint::from_hybrid(&signer.sign(b.clone()));
+        let ok = Evidence {
+            kind: "fork".into(),
+            log_key_id: to_hex(&signer.key_id()),
+            previous: sa.clone(),
+            conflicting: sb.clone(),
+        };
+        assert_eq!(check_evidence(&ok).unwrap(), "fork");
+        // one checkpoint by a different key: no conviction of the named log
+        for (p, c) in [
+            (
+                sa.clone(),
+                StoredCheckpoint::from_hybrid(&other.sign(b.clone())),
+            ),
+            (
+                StoredCheckpoint::from_hybrid(&other.sign(a.clone())),
+                sb.clone(),
+            ),
+        ] {
+            let e = Evidence {
+                previous: p,
+                conflicting: c,
+                ..ok.clone()
+            };
+            assert!(check_evidence(&e).is_err());
+        }
+    }
 }

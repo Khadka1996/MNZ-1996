@@ -1059,4 +1059,47 @@ mod tests {
         });
         assert!(!verify_bundle(&c).overall_ok);
     }
+
+    #[test]
+    fn witness_policy_failures_say_why() {
+        let mut b = sample_bundle(false);
+        let w1 = cosign(&mut b, 1);
+        b.trusted_witnesses = Some(WireTrustedWitnesses {
+            keys: vec![w1.clone()],
+            threshold: 0,
+        });
+        let r = verify_bundle(&b);
+        assert!(
+            r.notes.iter().any(|n| n.contains("at least 1")),
+            "{:?}",
+            r.notes
+        );
+        assert!(!r.notes.iter().any(|n| n.contains("only")), "{:?}", r.notes);
+        b.trusted_witnesses = Some(WireTrustedWitnesses {
+            keys: vec![w1.clone()],
+            threshold: 2,
+        });
+        let r = verify_bundle(&b);
+        assert!(
+            r.notes
+                .iter()
+                .any(|n| n.contains("only 1 of the required 2")),
+            "{:?}",
+            r.notes
+        );
+        assert!(!r.notes.iter().any(|n| n.contains("at least 1")));
+        b.trusted_witnesses = Some(WireTrustedWitnesses {
+            keys: vec![w1],
+            threshold: 1,
+        });
+        let r = verify_bundle(&b);
+        assert!(r.overall_ok);
+        assert!(
+            !r.notes
+                .iter()
+                .any(|n| n.contains("only") || n.contains("at least")),
+            "{:?}",
+            r.notes
+        );
+    }
 }

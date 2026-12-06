@@ -25,6 +25,8 @@ pub mod agent;
 pub mod cli;
 #[cfg(feature = "tools")]
 pub(crate) mod fsutil;
+#[cfg(feature = "net")]
+pub mod net;
 #[cfg(feature = "tools")]
 pub mod store;
 #[cfg(feature = "tools")]

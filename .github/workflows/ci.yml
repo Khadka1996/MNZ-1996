@@ -81,9 +81,17 @@ jobs:
         working-directory: shield/ledger-rs
         run: cargo test --locked --test tools
 
+      - name: mTLS ingest (wrong host, wrong CA, expired, no cert, limits)
+        working-directory: shield/ledger-rs
+        run: cargo test --locked --test net
+
       - name: Verifier-only build (no operational tools)
         working-directory: shield/ledger-rs
         run: cargo test --locked --no-default-features --features bundle --lib --bins
+
+      - name: Offline tools without networking (no TLS dependency)
+        working-directory: shield/ledger-rs
+        run: cargo test --locked --no-default-features --features tools --lib --bins
 
       - name: Serde-free crypto core builds and tests
         working-directory: shield/ledger-rs
@@ -96,6 +104,10 @@ jobs:
       - name: Pipeline demo (agent -> ledger -> witness -> verifier; attacks caught)
         working-directory: shield/ledger-rs
         run: ./demo-pipeline.sh
+
+      - name: Network demo (agent -> mnz-send -> mTLS -> mnz-ingest; impostors refused)
+        working-directory: shield/ledger-rs
+        run: ./demo-network.sh
 
       - name: Offline verifier — clean bundle must VERIFY
         working-directory: shield/ledger-rs

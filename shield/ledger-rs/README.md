@@ -212,9 +212,47 @@ it with `mnz-witness check-evidence`, with no trust in the witness.
 `trusted_witnesses: {keys, threshold}`, requires that many distinct trusted
 witnesses to have countersigned the checkpoint.
 
+### `mnz-ingest` / `mnz-send` — network ingest over mutual TLS
+
+`mnz-ingest` is the network front of the store; `mnz-send` forwards an
+agent's events to it. The whole flow, including two impostors, runs in
+[`demo-network.sh`](demo-network.sh) (CI runs it).
+
+```bash
+./dev-certs.sh pki ca                        # private CA (keep ca-key.pem offline)
+./dev-certs.sh pki server ledger.example     # server certificate
+./dev-certs.sh pki client acme web-1         # client cert for web-1.acme.mnz, valid 1 day
+
+mnz-ingest serve --store log/ --listen 0.0.0.0:7443 \
+  --ca pki/ca.pem --cert pki/server.pem --key pki/server-key.pem
+
+mnz-agent run --state agent.json --file /var/log/auth.log --follow \
+  | mnz-send --connect ledger.example:7443 --server-name ledger.example \
+      --ca pki/ca.pem --cert pki/web-1.pem --key pki/web-1-key.pem
+```
+
+| Property | How |
+|---|---|
+| Encryption | TLS 1.3 only (rustls; TLS 1.2 compiled out), post-quantum hybrid key exchange X25519MLKEM768 preferred |
+| Who may connect | only clients with a certificate from your CA; wrong CA, expired, or no certificate: handshake fails |
+| Who may send for a host | a certificate for `HOST.TENANT.mnz` may send only that host's events; anything else is rejected **and logged** |
+| What "accepted" means | the event passed every admission rule and is fsynced, before the reply is sent |
+| Retries | `mnz-send` reconnects with backoff and re-sends; an exact re-send of any logged event is a no-op |
+| Abuse limits | connection cap (`--max-conns`), per-connection rate (`--rate`, the sender is slowed, not dropped), hang-up after `--max-rejects` rejected lines, handshake and idle timeouts, 1 MiB line limit |
+| Checkpoints | signed every `--checkpoint-every` events or `--checkpoint-interval` seconds |
+| While running | `prove`, `verify-store` and `add-cosig` keep working (read-only / separate lock); other writers are locked out |
+
+mTLS protects the transport and who may connect. It does not replace the
+agent's event signatures, which are still checked on every event.
+
 ### Honest limits of these MVPs
 
-- Transport is a local pipe; there is **no network ingest, no mTLS** yet.
+- **Certificate revocation is not checked** (no CRL/OCSP). Short-lived client
+  certificates (1 day from `dev-certs.sh`) limit the damage; the server does
+  not itself refuse long-lived certificates.
+- `register-host` needs the store's write lock, so enrolling a host means
+  briefly stopping `mnz-ingest`.
+- One ingest process per store; no high availability yet.
 - Signing keys are files (mode 0600), **not an HSM/TPM**. The seed buffers
   this code holds are wiped with `zeroize`, but intermediate copies (JSON
   parsing, inside the crypto libraries) are not guaranteed to be. Copies of
@@ -235,6 +273,7 @@ witnesses to have countersigned the checkpoint.
 EXPERIMENTAL — not for production use. In place: hash-integrity, Ed25519
 checkpoints, hybrid Ed25519 + ML-DSA checkpoints, RFC 6962 inclusion and
 consistency proofs, Wycheproof-tested signature verification, the offline
-verifier CLI, and MVPs of the persistent store, the host agent and a witness.
+verifier CLI, and MVPs of the persistent store, mTLS network ingest, the host
+agent and a witness.
 Keys here live in memory for tests; in production they belong in an HSM/TPM/KMS
 and rotate (KEY-MANAGEMENT.md).

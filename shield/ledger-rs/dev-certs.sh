@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Make a private CA plus certificates for mnz-ingest (server) and agents
+# (clients), with the openssl command-line tool. FOR TESTS AND PILOTS: a real
+# deployment keeps the CA key offline / in an HSM and automates renewal.
+#
+#   ./dev-certs.sh DIR ca                          # CA (10 years)
+#   ./dev-certs.sh DIR server NAME                 # server cert for DNS NAME (90 days)
+#   ./dev-certs.sh DIR client TENANT HOST          # client cert for HOST.TENANT.mnz (1 day)
+#
+# Client certificates live one day, as ARCHITECTURE.md asks ("24h certs"):
+# a stolen certificate stops working by itself. Renew daily.
+set -euo pipefail
+umask 077
+D=$1; shift
+mkdir -p "$D"
+key() { openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$1" 2>/dev/null; }
+case "${1:-}" in
+  ca)
+    key "$D/ca-key.pem"
+    openssl req -x509 -new -key "$D/ca-key.pem" -sha256 -days 3650 -subj "/CN=MNZ-1996 ingest CA" \
+      -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+      -out "$D/ca.pem"
+    chmod 644 "$D/ca.pem" ;;
+  server)
+    name=$2; key "$D/server-key.pem"
+    openssl req -new -key "$D/server-key.pem" -subj "/CN=$name" -out "$D/server.csr"
+    openssl x509 -req -in "$D/server.csr" -CA "$D/ca.pem" -CAkey "$D/ca-key.pem" -CAcreateserial \
+      -days 90 -sha256 -out "$D/server.pem" -extfile <(printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n' "$name") 2>/dev/null
+    rm -f "$D/server.csr"; chmod 644 "$D/server.pem" ;;
+  client)
+    tenant=$2; host=$3; n="$host.$tenant.mnz"
+    [[ "$tenant" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ && "$host" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] \
+      || { echo "tenant and host must be lowercase DNS labels" >&2; exit 2; }
+    key "$D/$host-key.pem"
+    openssl req -new -key "$D/$host-key.pem" -subj "/CN=$n" -out "$D/$host.csr"
+    openssl x509 -req -in "$D/$host.csr" -CA "$D/ca.pem" -CAkey "$D/ca-key.pem" -CAcreateserial \
+      -days 1 -sha256 -out "$D/$host.pem" -extfile <(printf 'subjectAltName=DNS:%s\nextendedKeyUsage=clientAuth\nbasicConstraints=CA:FALSE\n' "$n") 2>/dev/null
+    rm -f "$D/$host.csr"; chmod 644 "$D/$host.pem" ;;
+  *) sed -n '2,12p' "$0"; exit 2 ;;
+esac

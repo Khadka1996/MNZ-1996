@@ -2,7 +2,8 @@
 
 Every capability promised anywhere in the docs, and where it really stands.
 Updated with each release. **Current release: v0.1.1 — research prototype.**
-This file describes `main`, which is ahead of v0.1.1 (Month-1 steps 1–4 below).
+This file describes `main`, which is ahead of v0.1.1 (Month-1 steps 1–4 and
+network ingest, below).
 
 Legend: ✅ built and tested · 🟡 partial · ❌ not built (design only)
 
@@ -12,10 +13,11 @@ Legend: ✅ built and tested · 🟡 partial · ❌ not built (design only)
 ledger library and offline verifier are built and tested to a high standard,
 and Month 1 of the roadmap (TEST-PLAN.md) now has working MVPs on top of
 them: a persistent store (`mnz-ledger`), a host agent with forward-secure
-signing (`mnz-agent`) and an independent witness (`mnz-witness`), connected
-by a local pipe. Everything else in the design (network ingest with mTLS,
-witness gossip, HSM-backed keys, policy engine, deception grid, AI analyst,
-dashboard, and the whole crypto pillar) does not exist as code yet.
+signing (`mnz-agent`), network ingest over mutual TLS (`mnz-ingest`,
+`mnz-send`) and an independent witness (`mnz-witness`). Everything else in the
+design (witness gossip, HSM-backed keys, certificate revocation, policy
+engine, deception grid, AI analyst, dashboard, and the whole crypto pillar)
+does not exist as code yet.
 
 ## MNZ-1996-SHIELD
 
@@ -42,8 +44,8 @@ dashboard, and the whole crypto pillar) does not exist as code yet.
 
 | Component (source doc) | Status |
 |---|---|
-| Rust agent: collection, send-now, heartbeats, mTLS 24h certs (ARCHITECTURE, THREAT-MODEL) | 🟡 file tail, signing, send-now, heartbeats, silence and truncation detection; ❌ mTLS, network transport, kernel sources |
-| Ingest API, Node LTS + Fastify, schema validation (ARCHITECTURE) | ❌ |
+| Rust agent: collection, send-now, heartbeats, mTLS 24h certs (ARCHITECTURE, THREAT-MODEL) | 🟡 file tail, signing, send-now over mTLS (`mnz-send`), heartbeats, silence and truncation detection; 1-day client certs from `dev-certs.sh` (lifetime not enforced by the server); ❌ revocation, kernel sources |
+| Ingest API, Node LTS + Fastify, schema validation (ARCHITECTURE) | 🟡 built in **Rust** instead (`mnz-ingest`, decision record in DEPENDENCY-POLICY.md): TLS 1.3 mTLS, strict JSON schema (unknown fields rejected), certificate-to-host binding, rate/connection/reject limits. Fastify still planned for the public/dashboard API |
 | Streaming / cache (NATS or Redis) | ❌ |
 | Detection rules, ATT&CK mapping (THREAT-MODEL §18) | ❌ |
 | AI analyst, read-only, anti-fabrication citations (ARCHITECTURE) | ❌ |
@@ -116,11 +118,13 @@ dashboard, and the whole crypto pillar) does not exist as code yet.
 4. ✅ **Agent MVP:** `mnz-agent` (collect from a file, sign with
    forward-secure epoch keys, send now, heartbeats).
 
+5. ✅ **Network ingest:** `mnz-ingest` / `mnz-send`, TLS 1.3 mutual TLS,
+   certificate-to-host binding, rate and connection limits.
+
 ## Next steps, in order
 
-1. **Network ingest** with mTLS (Fastify per DEPENDENCY-POLICY, or Rust)
-   replacing the local pipe; rate limiting.
-2. **Several witnesses + gossip** so clients compare views; an external
+1. **Several witnesses + gossip** so clients compare views; an external
    timestamp/anchor.
-3. **Keys in HSM/TPM/KMS**, key revocation list, log-key rotation.
-4. Then Month 2 onward: honeytokens, detection, policy engine, independent audit.
+2. **Keys in HSM/TPM/KMS**, certificate and key revocation, log-key rotation;
+   server-side enforcement of short certificate lifetimes.
+3. Then Month 2 onward: honeytokens, detection, policy engine, independent audit.

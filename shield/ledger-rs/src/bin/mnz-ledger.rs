@@ -109,7 +109,7 @@ fn main() {
             let text = read_all(src);
             let c: StoredCosig = serde_json::from_str(&text)
                 .unwrap_or_else(|e| die(1, format!("bad cosignature: {e}")));
-            let mut s = Store::open(dir, true).unwrap_or_else(|e| die(2, e));
+            let mut s = Store::open_for_cosigs(dir).unwrap_or_else(|e| die(2, e));
             match s.add_cosig(c) {
                 Ok(true) => eprintln!("cosignature stored"),
                 Ok(false) => eprintln!("cosignature already stored"),

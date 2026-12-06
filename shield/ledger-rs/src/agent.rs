@@ -290,4 +290,42 @@ mod tests {
         assert!(c.ends_with("bytes]"));
         assert_eq!(clip_payload("short"), "short");
     }
+
+    // ---- gaps found by cargo-mutants ----
+
+    #[test]
+    fn clip_payload_exact_boundaries() {
+        let limit = MAX_PAYLOAD - 64;
+        let exact = "a".repeat(limit);
+        assert_eq!(clip_payload(&exact), exact);
+        let over = "a".repeat(limit + 1);
+        assert_eq!(
+            clip_payload(&over),
+            format!("{} [truncated 1 bytes]", "a".repeat(limit))
+        );
+        // the cut lands inside a 2-byte char: must move back, not forward
+        let odd = format!("a{}", "é".repeat(limit));
+        let c = clip_payload(&odd);
+        let kept = c.split(" [truncated").next().unwrap();
+        assert!(kept.len() <= limit);
+        assert_eq!(kept.len(), limit - 1);
+    }
+
+    #[test]
+    fn init_validates_ids_and_reports_its_key() {
+        let base = crate::fsutil::test_dir("agent-init");
+        for (t, h) in [("", "h"), ("t", ""), ("@t", "h"), ("t", "@h")] {
+            assert!(
+                Agent::init(&base.join(format!("{t}-{h}.json")), t, h).is_err(),
+                "{t}/{h}"
+            );
+        }
+        let pk = Agent::init(&base.join("ok.json"), "t", "h").unwrap();
+        let a = Agent::open(&base.join("ok.json")).unwrap();
+        assert_eq!(a.public_key(), pk);
+        // two agents never share a key (fresh OS randomness)
+        let pk2 = Agent::init(&base.join("ok2.json"), "t", "h").unwrap();
+        assert_ne!(pk, pk2);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

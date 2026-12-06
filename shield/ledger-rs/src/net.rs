@@ -1,0 +1,539 @@
+//! Network ingest over mutual TLS (used by `mnz-ingest` and `mnz-send`).
+//!
+//! * **TLS 1.3 only**, via rustls (memory-safe) with the aws-lc-rs provider;
+//!   post-quantum hybrid key exchange (X25519MLKEM768) preferred.
+//! * **Client certificates are required** and must chain to the operator's
+//!   CA. A certificate is valid only for its own host: it must carry the DNS
+//!   name `HOST.TENANT.mnz`, and every event on that connection must claim
+//!   exactly that tenant and host. Anything else is rejected and logged.
+//! * The protocol is JSON lines: the client sends one [`Submission`] per
+//!   line, the server answers one [`Reply`] per line after the event is on
+//!   disk (fsync), so "accepted" means durable.
+//! * Abuse limits: a cap on concurrent connections, a per-connection rate
+//!   (the server slows the sender down rather than dropping events), a cap on
+//!   rejections per connection, handshake and idle timeouts, and the store's
+//!   line-length limit.
+//!
+//! mTLS is transport security. It does not replace the agent's own event
+//! signatures, which still prove which host produced each event.
+//!
+//! [`Submission`]: crate::store::Submission
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::server::WebPkiClientVerifier;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection};
+use rustls::{StreamOwned, ALL_VERSIONS};
+use serde::{Deserialize, Serialize};
+
+use crate::fsutil::read_secret;
+use crate::store::{Outcome, Store, Submission, MAX_LINE};
+
+// ------------------------------ configuration ------------------------------
+
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+fn tls13_only() -> Vec<&'static rustls::SupportedProtocolVersion> {
+    ALL_VERSIONS
+        .iter()
+        .copied()
+        .filter(|v| v.version == rustls::ProtocolVersion::TLSv1_3)
+        .collect()
+}
+
+/// All certificates in a PEM file (at least one).
+pub fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
+    let certs = CertificateDer::pem_file_iter(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if certs.is_empty() {
+        return Err(format!("{}: no certificates found", path.display()));
+    }
+    Ok(certs)
+}
+
+/// A private key from a PEM file. Like every secret here, the file must not
+/// be readable by other users.
+pub fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>, String> {
+    let pem = read_secret(path)?;
+    PrivateKeyDer::from_pem_slice(pem.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn roots(ca: &Path) -> Result<RootCertStore, String> {
+    let mut roots = RootCertStore::empty();
+    for c in load_certs(ca)? {
+        roots.add(c).map_err(|e| format!("{}: {e}", ca.display()))?;
+    }
+    Ok(roots)
+}
+
+/// Server side: our certificate + key, and the CA that client certs must
+/// chain to.
+pub fn server_config(ca: &Path, cert: &Path, key: &Path) -> Result<Arc<ServerConfig>, String> {
+    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots(ca)?), provider())
+        .build()
+        .map_err(|e| format!("client verifier: {e}"))?;
+    let cfg = ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&tls13_only())
+        .map_err(|e| e.to_string())?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(load_certs(cert)?, load_key(key)?)
+        .map_err(|e| format!("server certificate: {e}"))?;
+    Ok(Arc::new(cfg))
+}
+
+/// Client side: the CA the server cert must chain to, and our cert + key.
+pub fn client_config(ca: &Path, cert: &Path, key: &Path) -> Result<Arc<ClientConfig>, String> {
+    let cfg = ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&tls13_only())
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots(ca)?)
+        .with_client_auth_cert(load_certs(cert)?, load_key(key)?)
+        .map_err(|e| format!("client certificate: {e}"))?;
+    Ok(Arc::new(cfg))
+}
+
+// ------------------------------- identity -------------------------------
+
+fn dns_label_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 63
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+}
+
+/// The DNS name a client certificate must carry to send events for
+/// `tenant`/`host`: `HOST.TENANT.mnz`. `None` if they are not DNS-safe
+/// (lowercase letters, digits, '-'; 1–63 characters), since such hosts
+/// cannot be bound to a certificate.
+pub fn identity_name(tenant: &str, host: &str) -> Option<String> {
+    (dns_label_ok(tenant) && dns_label_ok(host)).then(|| format!("{host}.{tenant}.mnz"))
+}
+
+/// Does this (already chain-verified) client certificate belong to
+/// `tenant`/`host`?
+pub fn cert_allows(cert: &CertificateDer<'_>, tenant: &str, host: &str) -> Result<(), String> {
+    let name = identity_name(tenant, host).ok_or_else(|| {
+        format!("'{tenant}/{host}' is not DNS-safe, so it cannot be bound to a client certificate")
+    })?;
+    let ee =
+        webpki::EndEntityCert::try_from(cert).map_err(|e| format!("client certificate: {e:?}"))?;
+    let sn = ServerName::try_from(name.as_str()).map_err(|e| e.to_string())?;
+    ee.verify_is_valid_for_subject_name(&sn)
+        .map_err(|_| format!("the client certificate is not issued for {name}"))
+}
+
+// -------------------------------- protocol --------------------------------
+
+/// The server's answer to one submitted line.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Reply {
+    /// "accepted", "already_logged", "rejected" or "error"
+    pub result: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap: Option<(u64, u64)>,
+}
+
+impl Reply {
+    fn from_outcome(o: Result<Outcome, String>) -> Reply {
+        let (result, reason, gap) = match o {
+            Ok(Outcome::Accepted { gap }) => ("accepted", None, gap),
+            Ok(Outcome::AlreadyLogged) => ("already_logged", None, None),
+            Ok(Outcome::Rejected(r)) => ("rejected", Some(r), None),
+            Err(e) => ("error", Some(e), None),
+        };
+        Reply {
+            result: result.into(),
+            reason,
+            gap,
+        }
+    }
+}
+
+/// Read one line of at most `max` bytes (newline excluded). `Ok(None)` at a
+/// clean end of stream; an over-long line is an error (the connection is
+/// then closed, since its framing can no longer be trusted).
+fn read_line_bounded(r: &mut impl BufRead, max: usize) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let n = r.take(max as u64 + 2).read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+    } else if n > max {
+        return Err(std::io::Error::other(format!(
+            "line longer than {max} bytes"
+        )));
+    }
+    if buf.len() > max {
+        return Err(std::io::Error::other(format!(
+            "line longer than {max} bytes"
+        )));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| std::io::Error::other("line is not UTF-8"))
+}
+
+// --------------------------------- server ---------------------------------
+
+/// Server settings.
+#[derive(Clone, Debug)]
+pub struct IngestConfig {
+    pub require_auth: bool,
+    /// lines per second per connection (0 = unlimited)
+    pub rate: u64,
+    pub max_conns: usize,
+    /// close a connection after this many rejected lines
+    pub max_rejects: u64,
+    pub handshake_timeout: Duration,
+    pub idle_timeout: Duration,
+    /// sign a checkpoint after this many accepted events (0 = never)
+    pub checkpoint_every: u64,
+    /// ... or this often, if anything new arrived (0 = never)
+    pub checkpoint_interval: Duration,
+}
+
+impl Default for IngestConfig {
+    fn default() -> Self {
+        IngestConfig {
+            require_auth: true,
+            rate: 1000,
+            max_conns: 256,
+            max_rejects: 100,
+            handshake_timeout: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(300),
+            checkpoint_every: 1000,
+            checkpoint_interval: Duration::from_secs(60),
+        }
+    }
+}
+
+struct Job {
+    line: String,
+    peer: CertificateDer<'static>,
+    reply: mpsc::Sender<Reply>,
+}
+
+/// The single writer: owns the store, applies jobs in arrival order, signs
+/// checkpoints on count or time.
+fn writer(mut store: Store, jobs: mpsc::Receiver<Job>, cfg: IngestConfig, log: impl Fn(&str)) {
+    let mut since = 0u64;
+    let mut last_cp = Instant::now();
+    let tick = if cfg.checkpoint_interval.is_zero() {
+        Duration::from_secs(3600)
+    } else {
+        cfg.checkpoint_interval.min(Duration::from_secs(1))
+    };
+    loop {
+        let job = jobs.recv_timeout(tick);
+        if let Ok(j) = &job {
+            let peer = &j.peer;
+            let check = |s: &Submission| cert_allows(peer, &s.tenant_id, &s.host_id);
+            let out = store.submit_with(&j.line, cfg.require_auth, &check);
+            if let Ok(Outcome::Accepted { .. }) = out {
+                since += 1;
+            }
+            if let Ok(Outcome::Rejected(r)) = &out {
+                log(&format!("rejected: {r}"));
+            }
+            if let Err(e) = &out {
+                log(&format!("STORAGE ERROR: {e}"));
+            }
+            let _ = j.reply.send(Reply::from_outcome(out));
+        }
+        let due_count = cfg.checkpoint_every > 0 && since >= cfg.checkpoint_every;
+        let due_time = !cfg.checkpoint_interval.is_zero()
+            && since > 0
+            && last_cp.elapsed() >= cfg.checkpoint_interval;
+        let closing = matches!(job, Err(mpsc::RecvTimeoutError::Disconnected));
+        if due_count || due_time || (closing && since > 0) {
+            match store.checkpoint() {
+                Ok(c) => log(&format!(
+                    "checkpoint {} (size {})",
+                    c.checkpoint.counter, c.checkpoint.size
+                )),
+                Err(e) => log(&format!("CHECKPOINT ERROR: {e}")),
+            }
+            since = 0;
+            last_cp = Instant::now();
+        }
+        if closing {
+            return;
+        }
+    }
+}
+
+fn handle(
+    tcp: TcpStream,
+    tls: Arc<ServerConfig>,
+    jobs: mpsc::Sender<Job>,
+    cfg: &IngestConfig,
+) -> Result<(), String> {
+    tcp.set_read_timeout(Some(cfg.handshake_timeout))
+        .and_then(|_| tcp.set_write_timeout(Some(cfg.handshake_timeout)))
+        .map_err(|e| e.to_string())?;
+    let conn = ServerConnection::new(tls).map_err(|e| e.to_string())?;
+    let mut s = StreamOwned::new(conn, tcp);
+    while s.conn.is_handshaking() {
+        s.conn
+            .complete_io(&mut s.sock)
+            .map_err(|e| format!("handshake: {e}"))?;
+    }
+    let peer = s
+        .conn
+        .peer_certificates()
+        .and_then(|c| c.first())
+        .ok_or("no client certificate")?
+        .clone()
+        .into_owned();
+    s.sock
+        .set_read_timeout(Some(cfg.idle_timeout))
+        .and_then(|_| s.sock.set_write_timeout(Some(cfg.idle_timeout)))
+        .map_err(|e| e.to_string())?;
+    let mut r = BufReader::new(s);
+    let mut rejects = 0u64;
+    // token bucket: `rate` lines per second, bursts up to one second's worth
+    let mut tokens = cfg.rate as f64;
+    let mut refill = Instant::now();
+    loop {
+        let line = match read_line_bounded(&mut r, MAX_LINE) {
+            Ok(Some(l)) => l,
+            Ok(None) => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        if cfg.rate > 0 {
+            let now = Instant::now();
+            tokens = (tokens + now.duration_since(refill).as_secs_f64() * cfg.rate as f64)
+                .min(cfg.rate as f64);
+            refill = now;
+            if tokens < 1.0 {
+                // slow the sender down instead of dropping its events
+                std::thread::sleep(Duration::from_secs_f64((1.0 - tokens) / cfg.rate as f64));
+                tokens = 1.0;
+                refill = Instant::now();
+            }
+            tokens -= 1.0;
+        }
+        let (tx, rx) = mpsc::channel();
+        jobs.send(Job {
+            line,
+            peer: peer.clone(),
+            reply: tx,
+        })
+        .map_err(|_| "ledger writer stopped")?;
+        let reply = rx.recv().map_err(|_| "ledger writer stopped")?;
+        let rejected = reply.result == "rejected";
+        let text = serde_json::to_string(&reply).map_err(|e| e.to_string())?;
+        let w = r.get_mut();
+        w.write_all(text.as_bytes())
+            .and_then(|_| w.write_all(b"\n"))
+            .and_then(|_| w.flush())
+            .map_err(|e| e.to_string())?;
+        if rejected {
+            rejects += 1;
+            if rejects >= cfg.max_rejects {
+                return Err(format!("closed after {rejects} rejected lines"));
+            }
+        }
+    }
+}
+
+/// Run the ingest server until the listener fails. Sends the bound address
+/// on `ready` once listening (useful with port 0).
+pub fn serve(
+    store: Store,
+    listen: &str,
+    tls: Arc<ServerConfig>,
+    cfg: IngestConfig,
+    ready: Option<mpsc::Sender<SocketAddr>>,
+    log: impl Fn(&str) + Send + Sync + 'static,
+) -> Result<(), String> {
+    let listener = TcpListener::bind(listen).map_err(|e| format!("{listen}: {e}"))?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let log = Arc::new(log);
+    log(&format!(
+        "listening on {addr} (TLS 1.3, client certificates required)"
+    ));
+    if let Some(r) = ready {
+        let _ = r.send(addr);
+    }
+    let (jtx, jrx) = mpsc::channel::<Job>();
+    {
+        let cfg = cfg.clone();
+        let log = log.clone();
+        std::thread::spawn(move || writer(store, jrx, cfg, move |m| log(m)));
+    }
+    let active = Arc::new(AtomicUsize::new(0));
+    for stream in listener.incoming() {
+        let Ok(tcp) = stream else { continue };
+        let peer_addr = tcp.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+        if active.fetch_add(1, Ordering::SeqCst) >= cfg.max_conns {
+            active.fetch_sub(1, Ordering::SeqCst);
+            log(&format!(
+                "{peer_addr}: refused, {} connections open",
+                cfg.max_conns
+            ));
+            continue; // dropping the socket closes it
+        }
+        let (tls, jobs, cfg, active, log) = (
+            tls.clone(),
+            jtx.clone(),
+            cfg.clone(),
+            active.clone(),
+            log.clone(),
+        );
+        std::thread::spawn(move || {
+            if let Err(e) = handle(tcp, tls, jobs, &cfg) {
+                log(&format!("{peer_addr}: {e}"));
+            }
+            active.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+    Ok(())
+}
+
+// --------------------------------- client ---------------------------------
+
+type ClientStream = BufReader<StreamOwned<ClientConnection, TcpStream>>;
+
+/// A reconnecting mTLS client: one line out, one [`Reply`] back.
+pub struct Client {
+    addr: String,
+    server_name: ServerName<'static>,
+    tls: Arc<ClientConfig>,
+    timeout: Duration,
+    conn: Option<ClientStream>,
+}
+
+impl Client {
+    pub fn new(
+        addr: &str,
+        server_name: &str,
+        tls: Arc<ClientConfig>,
+        timeout: Duration,
+    ) -> Result<Client, String> {
+        Ok(Client {
+            addr: addr.into(),
+            server_name: ServerName::try_from(server_name.to_string())
+                .map_err(|e| format!("server name: {e}"))?,
+            tls,
+            timeout,
+            conn: None,
+        })
+    }
+
+    fn connect(&mut self) -> Result<&mut ClientStream, String> {
+        if self.conn.is_none() {
+            let sa = self
+                .addr
+                .to_socket_addrs()
+                .map_err(|e| format!("{}: {e}", self.addr))?
+                .next()
+                .ok_or_else(|| format!("{}: no address", self.addr))?;
+            let tcp = TcpStream::connect_timeout(&sa, self.timeout)
+                .map_err(|e| format!("{}: {e}", self.addr))?;
+            tcp.set_read_timeout(Some(self.timeout))
+                .and_then(|_| tcp.set_write_timeout(Some(self.timeout)))
+                .map_err(|e| e.to_string())?;
+            let _ = tcp.set_nodelay(true);
+            let conn = ClientConnection::new(self.tls.clone(), self.server_name.clone())
+                .map_err(|e| e.to_string())?;
+            let mut s = StreamOwned::new(conn, tcp);
+            while s.conn.is_handshaking() {
+                s.conn
+                    .complete_io(&mut s.sock)
+                    .map_err(|e| format!("TLS handshake with {}: {e}", self.addr))?;
+            }
+            self.conn = Some(BufReader::new(s));
+        }
+        Ok(self.conn.as_mut().expect("connected above"))
+    }
+
+    /// Send one line and wait for the server's reply. On any I/O error the
+    /// connection is dropped; the caller may retry (the ledger treats an
+    /// exact re-send as a no-op).
+    pub fn send(&mut self, line: &str) -> Result<Reply, String> {
+        let res = (|| {
+            let c = self.connect()?;
+            let w = c.get_mut();
+            w.write_all(line.as_bytes())
+                .and_then(|_| w.write_all(b"\n"))
+                .and_then(|_| w.flush())
+                .map_err(|e| format!("send: {e}"))?;
+            let text = read_line_bounded(c, MAX_LINE)
+                .map_err(|e| format!("receive: {e}"))?
+                .ok_or("server closed the connection")?;
+            serde_json::from_str::<Reply>(&text).map_err(|e| format!("bad reply: {e}"))
+        })();
+        if res.is_err() {
+            self.conn = None;
+        }
+        res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_names_are_strict_dns_labels() {
+        assert_eq!(
+            identity_name("acme", "web-1").as_deref(),
+            Some("web-1.acme.mnz")
+        );
+        for (t, h) in [
+            ("Acme", "web-1"),
+            ("acme", "web_1"),
+            ("acme", "-web"),
+            ("acme", "web-"),
+            ("", "web"),
+            ("acme", "a.b"),
+            ("acme", "é"),
+        ] {
+            assert!(identity_name(t, h).is_none(), "{t}/{h}");
+        }
+        assert!(identity_name("acme", &"a".repeat(63)).is_some());
+        assert!(identity_name("acme", &"a".repeat(64)).is_none());
+    }
+
+    #[test]
+    fn bounded_line_reader() {
+        let mut r = std::io::Cursor::new(b"abc\r\nde\n".to_vec());
+        assert_eq!(
+            read_line_bounded(&mut r, 3).unwrap().as_deref(),
+            Some("abc")
+        );
+        assert_eq!(read_line_bounded(&mut r, 3).unwrap().as_deref(), Some("de"));
+        assert_eq!(read_line_bounded(&mut r, 3).unwrap(), None);
+        let mut r = std::io::Cursor::new(b"abcd\n".to_vec());
+        assert!(read_line_bounded(&mut r, 3).is_err());
+        let mut r = std::io::Cursor::new(b"abcdefgh".to_vec());
+        assert!(read_line_bounded(&mut r, 3).is_err());
+        let mut r = std::io::Cursor::new(b"\xff\n".to_vec());
+        assert!(read_line_bounded(&mut r, 3).is_err());
+    }
+}

@@ -71,9 +71,9 @@ Rules:
 - Rust: current stable toolchain. Node: active LTS. Solidity: a current stable
   pinned compiler, never `^`-floating.
 
-Chosen stack reflects this: **Rust** (stable) for core/agent/verifier,
-**Node LTS + Fastify** for the API (faster than Express, schema validation
-hardens inputs), **TypeScript + Next.js** for the dashboard, **Solidity/Yul**
+Chosen stack reflects this: **Rust** (stable) for core/agent/verifier **and
+event ingest** (decision 2026-12-06, see below), **Node LTS + Fastify** for the
+public/dashboard API (faster than Express, schema validation hardens inputs), **TypeScript + Next.js** for the dashboard, **Solidity/Yul**
 for on-chain, **Python/SageMath** for the cryptanalysis lab.
 
 ## Consequence for the stack
@@ -82,3 +82,21 @@ ARCHITECTURE.md's stack (Node LTS + Fastify, PostgreSQL, Redis/NATS, Rust crypto
 stands, read through this policy: dependencies are **few, pinned, audited, and
 reproducible**, crypto comes from **vetted Tier-A libraries**, and the only new
 primitive is the clearly-labelled experimental MNZ-1996 hash.
+
+## Decision record: event ingest in Rust over mTLS (2026-12-06)
+
+The ARCHITECTURE.md stack placed all APIs on Node + Fastify. Event ingest
+(agents → ledger) is instead a Rust service, `mnz-ingest`, chosen by the
+maintainer because it writes straight into the single-writer ledger store in
+the same process, keeps the evidence path in one memory-safe language, and
+adds no npm supply chain. Fastify remains the choice for the later public and
+dashboard APIs.
+
+TLS is Tier A, so it is never reimplemented: `mnz-ingest` uses **rustls**
+(TLS 1.3 only, TLS 1.2 compiled out, post-quantum hybrid X25519MLKEM768 key
+exchange preferred) with the **aws-lc-rs** crypto provider (AWS-LC, FIPS 140-3
+validated). This is the one place a second crypto implementation is allowed,
+and only for the transport: checkpoint, agent and witness signatures still use
+the pinned pure-Rust crates. `ring` and `openssl` stay banned in `deny.toml`;
+the pure-Rust TLS provider was rejected as experimental and unaudited.
+

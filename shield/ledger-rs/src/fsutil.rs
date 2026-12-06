@@ -192,7 +192,11 @@ pub struct Lock(#[allow(dead_code)] File);
 
 impl Lock {
     pub fn acquire(dir: &Path) -> Result<Lock, String> {
-        let p = dir.join("lock");
+        Self::acquire_named(dir, "lock")
+    }
+
+    pub fn acquire_named(dir: &Path, name: &str) -> Result<Lock, String> {
+        let p = dir.join(name);
         let f = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -228,4 +232,46 @@ pub fn test_dir(name: &str) -> std::path::PathBuf {
     let d = base.join(format!("{name}-{}", crate::bundle::to_hex(&r[..8])));
     b.create(&d).unwrap();
     d
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn randomness_is_not_constant() {
+        let (a, b) = (random32().unwrap(), random32().unwrap());
+        assert_ne!(*a, *b);
+        assert_ne!(*a, [0u8; 32]);
+    }
+
+    #[test]
+    fn read_lines_limits_and_torn_tail() {
+        let d = test_dir("lines");
+        let f = d.join("x.jsonl");
+        std::fs::write(&f, b"abc\nde\nfgh").unwrap();
+        let l = read_lines(&f, 3).unwrap();
+        assert_eq!(l.lines, vec!["abc", "de"]);
+        assert_eq!((l.torn_bytes, l.complete_len), (3, 7));
+        assert!(read_lines(&f, 2).is_err()); // "abc" is longer than 2
+        assert!(read_lines(&d.join("missing"), 3).unwrap().lines.is_empty());
+        assert!(read_lines(&d, 3).is_err()); // a directory is an error, not empty
+        std::fs::write(&f, b"ok\n\xff\n").unwrap();
+        assert!(read_lines(&f, 9).is_err());
+    }
+
+    #[test]
+    fn read_secret_is_capped_and_permission_checked() {
+        let d = test_dir("secret");
+        let f = d.join("s");
+        create_secret(&f, &vec![b'a'; 70 * 1024]).unwrap();
+        assert_eq!(read_secret(&f).unwrap().len(), 64 * 1024);
+        assert!(create_secret(&f, b"x").is_err()); // never overwritten
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o640)).unwrap();
+            assert!(read_secret(&f).is_err());
+        }
+    }
 }

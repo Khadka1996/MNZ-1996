@@ -236,6 +236,9 @@ struct Tracker {
     last: HashMap<HostId, (u64, Hash)>,
     /// last ingest time per host (for silence detection)
     last_seen: HashMap<HostId, u64>,
+    /// digest of every logged agent event, by host and sequence number, so an
+    /// exact re-send (agent restart, network retry) is recognised
+    seen: HashMap<(HostId, u64), Hash>,
     ledger_seq: u64,
 }
 
@@ -296,12 +299,11 @@ impl Tracker {
         }
         let key = (e.tenant_id.clone(), e.host_id.clone());
         let last = self.last.get(&key).copied();
-        // An exact re-send of the last logged event (e.g. after an agent
-        // restart) is harmless: report it, do not log it twice.
-        if let Some((ls, lh)) = last {
-            if e.seq_no == ls && event_digest(e, auth) == lh {
-                return Verdict::AlreadyLogged;
-            }
+        // An exact re-send of an event already logged (agent restart, network
+        // retry) is harmless: report it, do not log it twice. Anything else
+        // reusing a sequence number is a replay and is rejected below.
+        if self.seen.get(&(key.clone(), e.seq_no)) == Some(&event_digest(e, auth)) {
+            return Verdict::AlreadyLogged;
         }
         match (self.hosts.get(&key), auth) {
             (Some(k), Some(a)) => {
@@ -369,6 +371,9 @@ impl Tracker {
                 .insert(key.clone(), (e.seq_no, event_digest(e, auth)));
         }
         self.last_seen.insert(key.clone(), e.ingest_time);
+        self.seen
+            .entry((key.clone(), e.seq_no))
+            .or_insert_with(|| event_digest(e, auth));
         if key_change && e.event_type == AGENT_KEY_EVENT {
             if let Some(k) = self.hosts.get(&key).copied() {
                 if let Ok(pk) = parse_key_payload(&e.payload, k.epoch) {
@@ -543,9 +548,12 @@ impl Store {
             }
             Ok(l.lines)
         };
-        let ev_lines = read(Self::EVENTS)?;
-        let cp_lines = read(Self::CHECKPOINTS)?;
+        // Checkpoints first, then events: a writer appends events before the
+        // checkpoint that covers them, so a concurrent reader never sees a
+        // checkpoint for events it has not read.
         let cs_lines = read(Self::COSIGS)?;
+        let cp_lines = read(Self::CHECKPOINTS)?;
+        let ev_lines = read(Self::EVENTS)?;
 
         let parse =
             |name: &str, i: usize, e: serde_json::Error| format!("{name} line {}: {e}", i + 1);
@@ -654,6 +662,18 @@ impl Store {
     /// Offer one submitted line (a JSON [`Submission`]). I/O errors are
     /// `Err`; a refused event is `Ok(Outcome::Rejected)` and is logged.
     pub fn submit(&mut self, line: &str, require_auth: bool) -> Result<Outcome, String> {
+        self.submit_with(line, require_auth, &|_| Ok(()))
+    }
+
+    /// Like [`Store::submit`], with an extra admission check supplied by the
+    /// caller (network ingest uses it to bind events to the client
+    /// certificate's identity). A refusal is logged like any other.
+    pub fn submit_with(
+        &mut self,
+        line: &str,
+        require_auth: bool,
+        check: &dyn Fn(&Submission) -> Result<(), String>,
+    ) -> Result<Outcome, String> {
         let parsed = if line.len() > MAX_LINE {
             Err(format!("line longer than {MAX_LINE} bytes"))
         } else {
@@ -663,7 +683,10 @@ impl Store {
         let (verdict, who) = match &parsed {
             Ok(sub) => {
                 let e = sub.event(now_secs());
-                let v = self.tracker.judge(&e, sub.auth.as_ref(), require_auth);
+                let v = match check(sub) {
+                    Err(r) => Verdict::Reject(r),
+                    Ok(()) => self.tracker.judge(&e, sub.auth.as_ref(), require_auth),
+                };
                 if let Verdict::Accept { .. } = v {
                     self.write_record(Record {
                         event: WireEvent::from(&e),
@@ -682,8 +705,9 @@ impl Store {
             Verdict::AlreadyLogged => Outcome::AlreadyLogged,
             Verdict::Reject(reason) => {
                 let digest: Hash = Sha3_256::digest(line.as_bytes()).into();
-                let mut reason_short = reason.clone();
-                reason_short.truncate(300);
+                // char-based cut: reasons can quote attacker-supplied text, and
+                // String::truncate panics inside a multi-byte character
+                let reason_short: String = reason.chars().take(300).collect();
                 let mut p = serde_json::json!({
                     "reason": reason_short,
                     "line_sha3": to_hex(&digest),
@@ -861,6 +885,15 @@ impl Store {
                 .collect(),
             trusted_witnesses: None,
         })
+    }
+
+    /// Open read-only, holding only the cosignature lock: lets witness rounds
+    /// run while `mnz-ingest` holds the main lock (it never writes cosigs).
+    pub fn open_for_cosigs(dir: &Path) -> Result<Store, String> {
+        let lock = Lock::acquire_named(dir, "cosigs.lock")?;
+        let mut s = Store::open(dir, false)?;
+        s._lock = Some(lock);
+        Ok(s)
     }
 
     /// Store a witness countersignature after checking it.
@@ -1169,5 +1202,378 @@ mod tests {
             0
         )
         .is_ok());
+    }
+
+    // ---- gaps found by cargo-mutants ----
+
+    fn base_event() -> Event {
+        Event {
+            version: 1,
+            tenant_id: "acme".into(),
+            host_id: "web-1".into(),
+            seq_no: 0,
+            agent_time: 1,
+            ingest_time: 1,
+            event_type: "log.line".into(),
+            severity: "info".into(),
+            payload: "p".into(),
+        }
+    }
+
+    fn rejected(t: &Tracker, e: &Event) -> bool {
+        matches!(t.judge(e, None, false), Verdict::Reject(_))
+    }
+
+    #[test]
+    fn every_field_limit_is_enforced_exactly() {
+        let t = Tracker::default();
+        assert!(!rejected(&t, &base_event()));
+        type Edit = Box<dyn Fn(&mut Event)>;
+        let cases: Vec<(&str, Edit, bool)> = vec![
+            ("version", Box::new(|e| e.version = 2), true),
+            ("tenant empty", Box::new(|e| e.tenant_id.clear()), true),
+            (
+                "tenant 128",
+                Box::new(|e| e.tenant_id = "t".repeat(128)),
+                false,
+            ),
+            (
+                "tenant 129",
+                Box::new(|e| e.tenant_id = "t".repeat(129)),
+                true,
+            ),
+            ("host empty", Box::new(|e| e.host_id.clear()), true),
+            ("host 128", Box::new(|e| e.host_id = "h".repeat(128)), false),
+            ("host 129", Box::new(|e| e.host_id = "h".repeat(129)), true),
+            (
+                "reserved tenant",
+                Box::new(|e| e.tenant_id = "@x".into()),
+                true,
+            ),
+            (
+                "reserved host",
+                Box::new(|e| e.host_id = LEDGER_ID.into()),
+                true,
+            ),
+            (
+                "control char",
+                Box::new(|e| e.host_id = "a\u{7}b".into()),
+                true,
+            ),
+            ("type empty", Box::new(|e| e.event_type.clear()), true),
+            (
+                "type 64",
+                Box::new(|e| e.event_type = "y".repeat(64)),
+                false,
+            ),
+            ("type 65", Box::new(|e| e.event_type = "y".repeat(65)), true),
+            (
+                "type reserved",
+                Box::new(|e| e.event_type = "ledger.rejected".into()),
+                true,
+            ),
+            ("severity empty", Box::new(|e| e.severity.clear()), true),
+            (
+                "severity 64",
+                Box::new(|e| e.severity = "s".repeat(64)),
+                false,
+            ),
+            (
+                "severity 65",
+                Box::new(|e| e.severity = "s".repeat(65)),
+                true,
+            ),
+            (
+                "payload max",
+                Box::new(|e| e.payload = "p".repeat(MAX_PAYLOAD)),
+                false,
+            ),
+            (
+                "payload max+1",
+                Box::new(|e| e.payload = "p".repeat(MAX_PAYLOAD + 1)),
+                true,
+            ),
+        ];
+        for (name, f, want_reject) in cases {
+            let mut e = base_event();
+            f(&mut e);
+            assert_eq!(rejected(&t, &e), want_reject, "{name}");
+        }
+    }
+
+    #[test]
+    fn validly_signed_old_event_replayed_out_of_order_is_rejected() {
+        let d = tmpdir("backwards");
+        Store::init(&d).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        let k = [5u8; 32];
+        s.register_host("acme", "web-1", &to_hex(&agent_public_key(&k)))
+            .unwrap();
+        for i in 0..3 {
+            let l = signed_line(&k, 0, i, "log.line", "x");
+            assert_eq!(s.submit(&l, true).unwrap(), Outcome::Accepted { gap: None });
+        }
+        // genuinely signed by the right key, but seq 1 is behind 2
+        let old = signed_line(&k, 0, 1, "log.line", "different");
+        match s.submit(&old, true).unwrap() {
+            Outcome::Rejected(r) => assert!(r.contains("behind"), "{r}"),
+            o => panic!("backwards event accepted: {o:?}"),
+        }
+        let dup = signed_line(&k, 0, 2, "log.line", "different");
+        match s.submit(&dup, true).unwrap() {
+            Outcome::Rejected(r) => assert!(r.contains("duplicate"), "{r}"),
+            o => panic!("duplicate accepted: {o:?}"),
+        }
+        // a host whose very first event is not 0 shows a gap from 0
+        let mut first: Submission = serde_json::from_str(&signed_line(&k, 0, 3, "t", "x")).unwrap();
+        first.host_id = "new-host".into();
+        first.auth = None;
+        assert_eq!(
+            s.submit(&serde_json::to_string(&first).unwrap(), false)
+                .unwrap(),
+            Outcome::Accepted { gap: Some((0, 3)) }
+        );
+    }
+
+    #[test]
+    fn only_agent_key_events_rotate_keys() {
+        let mut t = Tracker::default();
+        let key = ("acme".to_string(), "web-1".to_string());
+        let pk0 = agent_public_key(&[1u8; 32]);
+        t.hosts.insert(
+            key.clone(),
+            HostKey {
+                epoch: 0,
+                pubkey: pk0,
+            },
+        );
+        let mut e = base_event();
+        // a log line whose payload *looks like* a key announcement
+        e.payload =
+            serde_json::json!({"epoch": 1, "ed25519": to_hex(&agent_public_key(&[2u8; 32]))})
+                .to_string();
+        t.apply(&e, None, true);
+        assert_eq!(
+            t.hosts[&key],
+            HostKey {
+                epoch: 0,
+                pubkey: pk0
+            }
+        );
+        // the same payload as a real agent.key event does rotate
+        e.event_type = AGENT_KEY_EVENT.into();
+        e.seq_no = 1;
+        t.apply(&e, None, true);
+        assert_eq!(t.hosts[&key].epoch, 1);
+        // but not when the caller says the event was not admitted
+        let mut e2 = e.clone();
+        e2.seq_no = 2;
+        e2.payload =
+            serde_json::json!({"epoch": 2, "ed25519": to_hex(&agent_public_key(&[3u8; 32]))})
+                .to_string();
+        t.apply(&e2, None, false);
+        assert_eq!(t.hosts[&key].epoch, 1);
+    }
+
+    #[test]
+    fn injected_reserved_records_are_reported() {
+        let d = tmpdir("reserved");
+        Store::init(&d).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        s.submit(
+            &serde_json::to_string(&Submission::from_event(&base_event(), None)).unwrap(),
+            false,
+        )
+        .unwrap();
+        drop(s);
+        // an attacker appends a record claiming to be from '@ledger' tenant on another host
+        let mut e = base_event();
+        e.tenant_id = LEDGER_ID.into();
+        let rec = Record {
+            event: WireEvent::from(&e),
+            auth: None,
+        };
+        crate::fsutil::append_line(
+            &d.join("events.jsonl"),
+            &serde_json::to_string(&rec).unwrap(),
+        )
+        .unwrap();
+        let s = Store::open(&d, false).unwrap();
+        let rep = s.verify();
+        assert!(
+            rep.problems.iter().any(|p| p.contains("reserved")),
+            "{:?}",
+            rep.problems
+        );
+    }
+
+    #[test]
+    fn oversized_lines_are_rejected_and_logged() {
+        let d = tmpdir("bigline");
+        Store::init(&d).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        let big = "x".repeat(MAX_LINE + 1);
+        match s.submit(&big, false).unwrap() {
+            Outcome::Rejected(r) => assert!(r.contains("longer than"), "{r}"),
+            o => panic!("{o:?}"),
+        }
+        let at_limit = "x".repeat(MAX_LINE);
+        match s.submit(&at_limit, false).unwrap() {
+            Outcome::Rejected(r) => assert!(r.contains("malformed"), "{r}"),
+            o => panic!("{o:?}"),
+        }
+    }
+
+    #[test]
+    fn proofs_cosigs_silence_and_report_boundaries() {
+        let d = tmpdir("bounds");
+        Store::init(&d).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        let k = [5u8; 32];
+        s.register_host("acme", "web-1", &to_hex(&agent_public_key(&k)))
+            .unwrap();
+        for i in 0..3 {
+            s.submit(&signed_line(&k, 0, i, "t", "x"), true).unwrap();
+        }
+        let rep = s.verify();
+        assert!(rep.warnings.iter().any(|w| w.contains("not yet covered")));
+        assert!(s.prove(None, None, None).is_err()); // no checkpoint yet
+        s.checkpoint().unwrap();
+        assert_eq!(s.checkpoints().len(), 1);
+        let rep = s.verify();
+        assert_eq!((rep.events, rep.checkpoints), (4, 1));
+        assert!(
+            !rep.warnings.iter().any(|w| w.contains("not yet covered")),
+            "{:?}",
+            rep.warnings
+        );
+
+        // proof bounds: size is 4
+        assert!(s.prove(None, Some(3), None).is_ok());
+        assert!(s.prove(None, Some(4), None).is_err());
+        assert!(s.prove(None, None, Some(4)).is_ok());
+        assert!(s.prove(None, None, Some(5)).is_err());
+        assert!(s.prove(Some(9), None, None).is_err());
+        assert!(s.prove(Some(1), None, None).is_ok());
+
+        // cosignatures: valid added once per witness, invalid refused
+        let cp = s.checkpoints()[0].checkpoint.to_checkpoint().unwrap();
+        let cos = |seed: u8| StoredCosig {
+            counter: 1,
+            cosignature: WireCosignature {
+                witness_key: to_hex(&agent_public_key(&[seed; 32])),
+                signature: to_hex(&crate::witness_sign(&[seed; 32], &cp)),
+            },
+        };
+        assert!(s.add_cosig(cos(1)).unwrap());
+        assert!(!s.add_cosig(cos(1)).unwrap());
+        assert!(s.add_cosig(cos(2)).unwrap());
+        let mut bad = cos(3);
+        bad.cosignature.signature = cos(4).cosignature.signature;
+        assert!(s.add_cosig(bad).is_err());
+        let mut wrong = cos(5);
+        wrong.counter = 2;
+        assert!(s.add_cosig(wrong).is_err());
+        assert_eq!(
+            s.prove(None, None, None)
+                .unwrap()
+                .witness_cosignatures
+                .len(),
+            2
+        );
+
+        // silence: exactly max is fine, one second more is silent
+        let last = *s.tracker.last_seen.values().max().unwrap();
+        assert!(s.silent_hosts(10, last + 10).is_empty());
+        assert_eq!(s.silent_hosts(10, last + 11).len(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn verify_survives_truncation_below_several_checkpoints() {
+        let d = tmpdir("trunc2");
+        Store::init(&d).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        let k = [5u8; 32];
+        s.register_host("acme", "web-1", &to_hex(&agent_public_key(&k)))
+            .unwrap();
+        s.submit(&signed_line(&k, 0, 0, "t", "x"), true).unwrap();
+        s.checkpoint().unwrap();
+        s.submit(&signed_line(&k, 0, 1, "t", "x"), true).unwrap();
+        s.checkpoint().unwrap();
+        drop(s);
+        let ev = d.join("events.jsonl");
+        let text = std::fs::read_to_string(&ev).unwrap();
+        let first: Vec<&str> = text.lines().take(1).collect();
+        std::fs::write(&ev, first.join("\n") + "\n").unwrap();
+        let s = Store::open(&d, false).unwrap();
+        let rep = s.verify(); // must not panic
+        assert!(
+            rep.problems
+                .iter()
+                .filter(|p| p.contains("truncated"))
+                .count()
+                >= 2,
+            "{:?}",
+            rep.problems
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn long_non_ascii_rejection_reason_does_not_panic() {
+        let d = tmpdir("utf8reason");
+        Store::init(&d).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        // serde quotes the unknown field name in its error message
+        let line = format!("{{\"{}\": 1}}", "é".repeat(400));
+        assert!(matches!(
+            s.submit(&line, false).unwrap(),
+            Outcome::Rejected(_)
+        ));
+        let mut odd = String::from("x");
+        odd.push_str(&"é".repeat(400));
+        assert!(matches!(
+            s.submit(&format!("{{\"{odd}\": 1}}"), false).unwrap(),
+            Outcome::Rejected(_)
+        ));
+    }
+
+    #[test]
+    fn any_exact_resend_is_a_no_op_and_custom_checks_are_logged() {
+        let d = tmpdir("resend");
+        Store::init(&d).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        let k = [5u8; 32];
+        s.register_host("acme", "web-1", &to_hex(&agent_public_key(&k)))
+            .unwrap();
+        let lines: Vec<String> = (0..4).map(|i| signed_line(&k, 0, i, "t", "x")).collect();
+        for l in &lines {
+            assert_eq!(s.submit(l, true).unwrap(), Outcome::Accepted { gap: None });
+        }
+        // a network retry re-sends older, already-logged events
+        for l in &lines {
+            assert_eq!(s.submit(l, true).unwrap(), Outcome::AlreadyLogged);
+        }
+        let deny = |_: &Submission| Err("certificate is for another host".to_string());
+        let next = signed_line(&k, 0, 4, "t", "x");
+        match s.submit_with(&next, true, &deny).unwrap() {
+            Outcome::Rejected(r) => assert!(r.contains("another host")),
+            o => panic!("{o:?}"),
+        }
+        assert_eq!(
+            s.submit(&next, true).unwrap(),
+            Outcome::Accepted { gap: None }
+        );
+        drop(s);
+        let s = Store::open(&d, false).unwrap();
+        assert!(s.verify().problems.is_empty());
+    }
+
+    #[test]
+    fn published_limits_are_what_the_docs_say() {
+        assert_eq!(MAX_PAYLOAD, 65_536);
+        assert_eq!(MAX_LINE, 1_048_576);
+        assert_eq!((MAX_ID, MAX_TYPE), (128, 64));
     }
 }

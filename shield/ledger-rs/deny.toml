@@ -18,6 +18,8 @@ allow = [
   "MIT",
   "BSD-3-Clause",
   "Unicode-3.0",
+  # ISC: permissive, OSI-approved; used by rustls-webpki and AWS-LC (TLS only).
+  "ISC",
 ]
 confidence-threshold = 0.9
 
@@ -31,9 +33,14 @@ confidence-threshold = 0.9
 multiple-versions = "warn"
 wildcards = "deny"
 # Dependency policy: never pull in a second implementation of core crypto.
+# The one exception: aws-lc-rs (AWS-LC, FIPS 140-3 validated) is the TLS
+# crypto provider for network ingest (feature `net`), chosen by the maintainer
+# over Node/OpenSSL and over the experimental pure-Rust TLS provider. It is
+# used only by rustls for the transport; checkpoints, agent and witness
+# signatures never touch it.
 deny = [
   { crate = "openssl", reason = "Tier A crypto comes from the pinned pure-Rust crates" },
-  { crate = "ring", reason = "Tier A crypto comes from the pinned pure-Rust crates" },
+  { crate = "ring", reason = "Tier A crypto comes from the pinned pure-Rust crates (TLS uses aws-lc-rs)" },
 ]
 
 [sources]

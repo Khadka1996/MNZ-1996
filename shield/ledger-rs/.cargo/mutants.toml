@@ -2,7 +2,7 @@
 #
 # Every mutant excluded below was reviewed and is EQUIVALENT: the mutated code
 # cannot change any observable result, so no test can kill it. All other
-# mutants in src/lib.rs and src/bundle.rs are caught by the test suite.
+# mutants are caught by the test suite.
 #
 # Run on a copy that includes ../testvectors (the Wycheproof test reads it),
 # e.g. copy shield/ somewhere and run `cargo mutants --in-place` in the copy.
@@ -13,4 +13,18 @@ exclude_re = [
   # Test fixture only: sample event timestamps and the tamper flip (any
   # changed nibble still corrupts the root).
   'in sample_bundle',
+  # fsync of the parent directory: affects durability across power loss only,
+  # which no in-process test can observe.
+  'replace sync_parent with \(\)',
+  # Test helper.
+  'in test_dir',
+  # seq == last is handled by the guard just before this one (duplicate),
+  # so `<` and `<=` select the same cases.
+  'src/store.rs:.*replace < with <= in Tracker::judge',
+  # Two checkpoints with different key-IDs never contradict each other
+  # (`contradiction` returns None), so evidence fails either way.
+  'replace \|\| with && in check_evidence',
+  # Equal counters are handled earlier in observe (identical: re-cosign;
+  # different: equivocation evidence), so `<` and `<=` are the same here.
+  'src/witness.rs:.*replace < with <= in Witness::observe',
 ]

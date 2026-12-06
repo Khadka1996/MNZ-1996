@@ -109,6 +109,7 @@ Unverifiable claims → flagged "UNSUPPORTED" (red)
 |---|---|---|
 | Crypto core | **Rust** lib (hash, Merkle, signing) | one trusted impl; used by agent, verifier, Node (napi-rs) |
 | Backend API | Node.js (active LTS) + **Fastify** | faster than Express; schema-based request validation also hardens inputs (security win) |
+| Event ingest (agents → ledger) | **Rust** `mnz-ingest`, rustls TLS 1.3 + mTLS | writes straight into the single-writer ledger; one memory-safe language on the evidence path (decision record in DEPENDENCY-POLICY.md) |
 | Database | PostgreSQL, **append-only role** (no UPDATE/DELETE on event tables) | |
 | Streaming | NATS or Redis Streams | Kafka only when scale needs it |
 | Cache | Redis | |

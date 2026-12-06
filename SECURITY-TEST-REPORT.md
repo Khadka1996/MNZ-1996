@@ -3,11 +3,11 @@
 **Scope:** MNZ-1996-SHIELD tamper-evident ledger: Python reference
 (`shield/ledger`), Rust core and `mnz-verify` offline verifier
 (`shield/ledger-rs`), as tagged **v0.1.1**; plus, on `main`, the MVPs of the
-persistent store (`mnz-ledger`), host agent (`mnz-agent`) and witness
-(`mnz-witness`) — §2b.
-**Not in scope:** components that are still design documents (network ingest
-API, mTLS, witness gossip, policy engine, deception grid, MNZ-1996-HASH). They
-cannot be tested until they exist.
+persistent store (`mnz-ledger`), host agent (`mnz-agent`), witness
+(`mnz-witness`) and mTLS network ingest (`mnz-ingest`, `mnz-send`): §2b, §2c.
+**Not in scope:** components that are still design documents (witness gossip,
+policy engine, deception grid, MNZ-1996-HASH). They cannot be tested until
+they exist.
 
 > **Status: experimental, not production-ready.** Every result below is
 > reproducible, but nothing here has had an independent audit yet. See
@@ -25,7 +25,7 @@ cannot be tested until they exist.
 | Mutation testing (`cargo-mutants`) | **203 mutants: 186 caught, 0 missed** (17 do not compile) |
 | Python ↔ Rust parity | byte-identical on all published vectors |
 | Minimum Rust version | verified on exactly 1.89 (1.89 for `File::try_lock`; dependencies need 1.88) |
-| Dependency vulnerabilities (RustSec + OSV) | **0** across 46 crates |
+| Dependency vulnerabilities (RustSec + OSV) | **0** across 105 crates (46 without the TLS stack) |
 | Supply-chain policy (`cargo-deny`) | advisories, bans, licenses, sources: **all ok** |
 | Secrets in git history (`gitleaks`) | **0** |
 | Static analysis (`semgrep`, 248 rules; `bandit`; `clippy -D warnings`) | **0 findings** |
@@ -102,6 +102,25 @@ Run against the real binaries by `shield/ledger-rs/tests/tools.rs` and
 | Second concurrent writer; stale lock after a crash | **Locked out; no stale lock** | OS file lock released when the process dies |
 | Key file readable by other users | **Refused** | mode check (must be 0600) |
 
+### 2c. Attacks on network ingest (mTLS)
+
+Run by `shield/ledger-rs/tests/net.rs` and `demo-network.sh` (both in CI).
+
+| Attack | Outcome |
+|---|---|
+| Client certificate from a different CA | **Handshake refused**; nothing reaches the store |
+| Expired client certificate | **Handshake refused** |
+| No client certificate | **Handshake refused** |
+| Plain TCP, no TLS | **Nothing logged** |
+| Valid certificate for host B sending host A's (validly signed) events | **Rejected and logged** (certificate names `HOST.TENANT.mnz`) |
+| Client talks to a server with a different name | **Client refuses** (server certificate checked) |
+| Network retry re-sends already-logged events | **No duplicates** (exact re-send is a no-op) |
+| Flooding one connection | **Throttled** to the configured rate (sender slowed, nothing dropped) |
+| Many junk lines | **Connection closed** after `--max-rejects` rejections |
+| Over-long line (2 MiB) | **Connection closed**, nothing buffered |
+| More connections than `--max-conns` | **Refused** |
+| TLS key file readable by others | **Refused** at startup |
+
 ## 3. Bugs found and fixed
 
 Every fix ships with a regression test, so it cannot silently come back.
@@ -123,6 +142,8 @@ Every fix ships with a regression test, so it cannot silently come back.
 | 13 | Medium | Lock file left behind when a tool exited early (e.g. witness reporting misbehaviour), blocking the next run; a crash would do the same | end-to-end tests → replaced by an OS file lock |
 | 14 | Low | CI actions referenced by mutable tags (`@v4`), so an upstream change could alter the build | semgrep → pinned to commit SHAs |
 | 15 | Low | Test temp directories had predictable names in the shared system temp dir | semgrep |
+| 16 | Medium | **Ledger crash on hostile input:** cutting a rejection reason with `String::truncate` panicked inside a multi-byte character; serde quotes attacker-supplied field names in its errors | code review while adding ingest |
+| 17 | Test gap | 59 of 293 injected bugs in the new store/witness/agent code survived, incl. a removed "sequence went backwards" check | cargo-mutants; 15 tests added, 4 survivors reviewed as equivalent |
 
 ## 4. OWASP-style API checklist (shieldfy/API-Security-Checklist)
 
@@ -132,7 +153,7 @@ today. It is adopted as the acceptance checklist for the ingest API
 
 | Checklist section | Applies today? | Status |
 |---|---|---|
-| Authentication, Access (TLS, HSTS, throttling), OAuth | No (no API) | Planned: mTLS ingest, per-key rate limits |
+| Authentication, Access (TLS, HSTS, throttling), OAuth | **Yes** (ingest) | TLS 1.3 mutual TLS, certificate bound to one host, per-connection rate limit, connection cap; no HTTP, so HSTS/OAuth do not apply |
 | Input validation | **Yes** (verifier input) | Strict JSON (unknown fields rejected), strict hex, size cap, overflow-safe sizes, fuzzed |
 | Processing (no entity expansion, DEBUG off) | **Yes** | JSON only, no XML/YAML; release builds; no debug output paths |
 | Output (generic errors, no secrets, proper status) | **Yes** (CLI) | Exit codes 0/1/2; no secret material ever printed |
@@ -149,10 +170,10 @@ today. It is adopted as the acceptance checklist for the ingest API
   vetted libraries' own guarantees.
 - **Coverage-guided fuzzing** (cargo-fuzz/libFuzzer) not set up; our fuzzer is
   black-box and mutation-based.
-- **Unbuilt components** (network API, mTLS, witness gossip, policy engine)
-  have no tests because they have no code. The agent, store and witness are
-  MVPs with the limits listed in `shield/ledger-rs/README.md` (local pipe, file
-  keys, single witness, no rate limiting). A compromised host *before* events reach the log, colluding
+- **Unbuilt components** (witness gossip, policy engine) have no tests
+  because they have no code. The agent, store, ingest and witness are MVPs
+  with the limits listed in `shield/ledger-rs/README.md` (file keys, single
+  witness, no certificate revocation, one ingest process). A compromised host *before* events reach the log, colluding
   insiders, and kernel-level attackers are outside what the ledger alone can
   stop (THREAT-MODEL.md, "Residual loopholes").
 - Known, reviewed: duplicate crate versions (two RustCrypto generations, from
@@ -184,6 +205,7 @@ python3 gen_vectors.py --check
 cd ../ledger-rs
 cargo test --locked                       # unit, CLI, Wycheproof, parity, end-to-end attacks
 ./demo-pipeline.sh                        # agent -> ledger -> witness -> verifier, then attacks
+./demo-network.sh                         # the same over mTLS, with impostors refused
 cargo test --no-default-features --locked
 cargo build --release --locked
 python3 fuzz/fuzz_verify.py target/release/mnz-verify 2000 1
