@@ -65,6 +65,18 @@ fn hostile_inputs_exit_cleanly_never_panic() {
         ("not json", b"hello".to_vec(), 1),
         ("non-UTF-8 bytes", vec![0xff, 0xfe, b'{', b'}'], 2),
         ("deep nesting", vec![b'['; 100_000], 1),
+        // RUSTSEC-2026-0650: serde_json could overflow the stack parsing a
+        // Value from hostile input (fixed in 1.0.157)
+        ("deep object nesting", b"{\"a\":".repeat(100_000), 1),
+        (
+            "deep nesting inside a field",
+            {
+                let mut b = b"{\"bundle_version\":".to_vec();
+                b.extend(b"[".repeat(100_000));
+                b
+            },
+            1,
+        ),
         ("oversized (17 MB)", vec![b' '; 17 * 1024 * 1024], 2),
     ];
     for (name, input, want) in cases {
