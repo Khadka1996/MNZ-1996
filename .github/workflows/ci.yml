@@ -139,6 +139,10 @@ jobs:
         working-directory: shield/ledger-rs
         run: cargo build --release --locked
 
+      - name: Scale benchmark (1 million events; numbers in the log)
+        working-directory: shield/ledger-rs
+        run: cargo run --release --locked --example scale -- 1000000 200000 /dev/shm/mnz-scale
+
       - name: Pipeline demo (agent -> ledger -> witness -> verifier; attacks caught)
         working-directory: shield/ledger-rs
         run: ./demo-pipeline.sh

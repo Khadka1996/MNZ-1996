@@ -37,7 +37,7 @@ does not exist as code yet.
 | Key-ID inside every signature (KEY-MANAGEMENT rule 2) | ✅ | SHA3 key fingerprint bound into signed bytes; verifier checks it names the embedded keys |
 | Stable ML-DSA key across restarts | ✅ | keys derived from stored 32-byte seeds; Wycheproof seeded-keygen vectors pass |
 | Monotonic checkpoint counter enforced | ✅ | `check_progression`: rejects rollback, equivocation, shrink, time reversal, and any key change not backed by a logged, doubly-signed rotation (`check_progression_with` + `KeySchedule`) |
-| **Persistent storage** (PostgreSQL append-only role) | 🟡 | `mnz-ledger`: append-only JSON-lines files, fsync per event, OS lock, crash repair, full self-audit (`verify-store`). Not PostgreSQL; whole log held in memory |
+| **Persistent storage** (PostgreSQL append-only role) | 🟡 | `mnz-ledger`: append-only JSON-lines files, fsync per event, OS lock, crash repair, full self-audit (`verify-store`). Events stay on disk; memory holds only the Merkle trees, chain tip and an index (about 185 bytes per event); checkpoints and proofs take O(log² n), measured flat up to 1 million events (`examples/scale.rs`, shield/ledger-rs/README.md). Not PostgreSQL; opening replays the whole file (about 13 s per million events) |
 | Offline verifier CLI `mnz-verify` | ✅ | strict, fuzzed, hostile-input tested; trust (log keys, witnesses, TSA roots, recorded tree head) comes only from the auditor's policy, never from the bundle; reports each outcome (signature, identity, inclusion, history continuity, witness quorum, time anchor) separately |
 | Agent event signatures, forward-secure epoch keys | ✅ | `mnz-agent`: SHA3 seed ratchet, next key announced under the previous key; ledger enforces the key chain; enrolment revocable (`revoke-host`). Agent keys are files, not TPM |
 | Witnesses, gossip, split-view detection | 🟡 | `mnz-witness`: append-only countersigning, rollback refusal, offline-checkable equivocation/fork/truncation/time-reversal evidence checked against every checkpoint it ever accepted; signed witness heads exchanged by `gossip` (catch up with a log proof, convict split views); `mnz-verify` enforces a k-of-n witness threshold (`demo-gossip.sh`). Gossip over mutual TLS with `mnz-gossip` (witnesses serve signed heads, the log serves consistency proofs, `sync` catches up or convicts); peers configured by hand, no discovery; no external timestamp anchor |
@@ -191,7 +191,11 @@ host-to-auditor pipeline, external time anchors).
 3. Reproducible release builds with signed SLSA provenance: built
    (release/README.md). Next: an SBOM, and SLSA Build Level 3 (the build
    in an isolated reusable workflow).
-4. Scale: tile storage benchmarks at millions of events per day.
+4. Scale: measured and fixed (shield/ledger-rs/README.md, "Scale"): at
+   1 million events a checkpoint takes 2.6 ms, a proof 0.1 ms, memory
+   185 MB. Next: a snapshot of the trees so opening does not replay the
+   whole file, and tiles kept on disk instead of in memory beyond ~10
+   million events.
 5. ML-DSA in the HSM once a PKCS#11 3.2 token runs in CI, agent keys in a
    TPM.
 6. Then Month 2 onward: honeytokens, detection, policy engine. An

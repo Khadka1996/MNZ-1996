@@ -128,6 +128,42 @@ cargo kani --no-default-features --lib -Z stubbing -Z unstable-options \
 The proofs run in CI on every push (about 6 minutes). The largest needs
 about 2 GB of memory.
 
+## Scale
+
+`examples/scale.rs` appends events through the store exactly as
+`mnz-ledger serve` does and measures as the log grows (CI runs it with
+1 million events on every push):
+
+```sh
+cargo run --release --example scale -- 1000000 200000 /dev/shm/mnz-scale
+```
+
+Measured on a 2015 laptop (Intel i5-5200U, 2 cores, 8 GB):
+
+| Events | Checkpoint | Inclusion proof | Consistency proof | Memory |
+|---|---|---|---|---|
+| 200,000 | 1.4 ms | 0.1 ms | < 0.1 ms | 37 MB |
+| 1,000,000 | 2.6 ms | 0.1 ms | < 0.1 ms | 185 MB |
+
+- **Checkpoints and proofs do not grow with the log.** The store keeps the
+  node hashes of both trees (SHA3-256 and the RFC 6962 SHA-256 tree for
+  C2SP), so a root or proof for any size is O(log² n) lookups
+  (`src/tree.rs`). Before this, each checkpoint rehashed every event:
+  174 ms at 20,000 events, projected at about 90 s at 10 million.
+- **Memory is about 185 bytes per event.** Events stay in
+  `events.jsonl`; memory holds the trees (about 130 bytes per event), each
+  event's file offset, and the re-send index. Proofs and tile export read
+  events from disk. Before: about 1.4 KB per event, every event held twice.
+- **Writes:** about 1,500 events a second on this laptop's SSD with an
+  fsync per event (about 130 million a day); 48,000 a second when the
+  disk is not the limit. Agent signature checks come on top.
+- **Opening** replays and re-checks the whole file: about 13 s per
+  million events, 381 bytes per event on disk.
+
+Not yet done: a snapshot of the trees, so opening a large store does not
+replay everything, and Merkle tiles kept on disk rather than in memory
+beyond about 10 million events.
+
 ## Dependency policy
 
 SHA-3 (`sha3`), Ed25519 (`ed25519-dalek`), and ML-DSA (`fips204`) come from

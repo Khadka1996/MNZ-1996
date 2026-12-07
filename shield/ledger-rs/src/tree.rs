@@ -48,6 +48,12 @@ impl<T: TreeHash> Tree<T> {
         &self.levels[0]
     }
 
+    /// Stored nodes at `level`: roots of the complete subtrees of
+    /// 2^level leaves, in order (empty above the top).
+    pub(crate) fn level(&self, level: usize) -> &[Hash] {
+        self.levels.get(level).map_or(&[], Vec::as_slice)
+    }
+
     pub(crate) fn push(&mut self, leaf: Hash) {
         self.levels[0].push(leaf);
         let mut l = 0;

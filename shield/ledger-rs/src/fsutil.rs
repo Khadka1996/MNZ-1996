@@ -117,10 +117,102 @@ pub(crate) fn sync_parent(path: &Path) {
 
 /// The complete lines of a JSON-lines file, and the size of an incomplete
 /// final line (a write cut off by a crash), if any.
+#[derive(Debug)]
 pub struct Lines {
     pub lines: Vec<String>,
     pub torn_bytes: usize,
     pub complete_len: u64,
+}
+
+/// Stream a JSON-lines file without holding it in memory: `f(offset,
+/// line)` for each complete line, `offset` being where the line starts.
+/// Same rules as [`read_lines`]: a missing file is empty; lines must be
+/// UTF-8 and at most `max_line` bytes. Returns `(complete_len,
+/// torn_bytes)`: the length up to the last newline, and the bytes of an
+/// incomplete final line after it (a write cut short by a crash).
+pub fn for_each_line(
+    path: &Path,
+    max_line: usize,
+    mut f: impl FnMut(u64, &str) -> Result<(), String>,
+) -> Result<(u64, usize), String> {
+    use std::io::BufRead;
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let mut r = std::io::BufReader::with_capacity(1 << 16, file);
+    let mut buf = Vec::new();
+    let (mut offset, mut n) = (0u64, 0usize);
+    loop {
+        buf.clear();
+        // never buffer more than one line past the limit
+        let got = r
+            .by_ref()
+            .take(max_line as u64 + 2)
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if got == 0 {
+            return Ok((offset, 0));
+        }
+        if buf.last() != Some(&b'\n') {
+            // no newline within the limit: a longer complete line is an
+            // error; no newline at all is a torn final line, of any length
+            let mut torn = buf.len();
+            loop {
+                let chunk = r
+                    .fill_buf()
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                if chunk.is_empty() {
+                    return Ok((offset, torn));
+                }
+                if chunk.contains(&b'\n') {
+                    return Err(format!(
+                        "{} line {}: longer than {max_line} bytes",
+                        path.display(),
+                        n + 1
+                    ));
+                }
+                let l = chunk.len();
+                torn += l;
+                r.consume(l);
+            }
+        }
+        let raw = &buf[..buf.len() - 1];
+        if raw.len() > max_line {
+            return Err(format!(
+                "{} line {}: longer than {max_line} bytes",
+                path.display(),
+                n + 1
+            ));
+        }
+        let line = std::str::from_utf8(raw)
+            .map_err(|_| format!("{} line {}: not UTF-8", path.display(), n + 1))?;
+        f(offset, line)?;
+        offset += buf.len() as u64;
+        n += 1;
+    }
+}
+
+/// The complete line starting at byte `offset` (without its newline).
+pub fn read_line_at(path: &Path, offset: u64, max_line: usize) -> Result<String, String> {
+    use std::io::{BufRead, Seek, SeekFrom};
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut f = File::open(path).map_err(err)?;
+    f.seek(SeekFrom::Start(offset)).map_err(err)?;
+    let mut buf = Vec::new();
+    std::io::BufReader::new(f)
+        .take(max_line as u64 + 1)
+        .read_until(b'\n', &mut buf)
+        .map_err(err)?;
+    if buf.pop() != Some(b'\n') {
+        return Err(format!(
+            "{}: no complete line at byte {offset}",
+            path.display()
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|_| format!("{}: line at byte {offset} is not UTF-8", path.display()))
 }
 
 /// Read a JSON-lines file. A missing file is empty. Lines must be UTF-8 and
@@ -273,5 +365,53 @@ mod tests {
             std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o640)).unwrap();
             assert!(read_secret(&f).is_err());
         }
+    }
+
+    /// The streaming reader gives the same lines, offsets, torn tail and
+    /// errors as reading the whole file.
+    #[test]
+    fn streamed_lines_match_whole_file_reads() {
+        let dir = std::env::temp_dir().join(format!("mnz-lines-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("x.jsonl");
+        let cases: Vec<&[u8]> = vec![
+            b"",
+            b"a\n",
+            b"a\nbb\n\nccc\n",
+            b"a\nbb\ntorn",
+            b"a\n0123456789",      // torn tail longer than the limit
+            b"a\n0123456789\nb\n", // complete line longer than the limit
+            b"a\n\xff\n",          // not UTF-8
+            b"\n\n",
+        ];
+        for c in cases {
+            std::fs::write(&f, c).unwrap();
+            let whole = read_lines(&f, 8);
+            let mut lines = Vec::new();
+            let streamed = for_each_line(&f, 8, |off, l| {
+                lines.push((off, l.to_string()));
+                Ok(())
+            });
+            match (whole, streamed) {
+                (Ok(w), Ok((complete, torn))) => {
+                    assert_eq!(
+                        lines.iter().map(|x| x.1.clone()).collect::<Vec<_>>(),
+                        w.lines
+                    );
+                    assert_eq!((complete, torn), (w.complete_len, w.torn_bytes), "{c:?}");
+                    for (off, l) in &lines {
+                        assert_eq!(&read_line_at(&f, *off, 8).unwrap(), l);
+                    }
+                }
+                (Err(_), Err(_)) => {}
+                (w, s) => panic!("{c:?}: {w:?} vs {s:?}"),
+            }
+        }
+        // a missing file is empty
+        assert_eq!(
+            for_each_line(&dir.join("none"), 8, |_, _| Ok(())),
+            Ok((0, 0))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

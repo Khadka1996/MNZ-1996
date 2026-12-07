@@ -41,13 +41,15 @@ use crate::bundle::{
 };
 use crate::c2sp::{self, LogSigner, Vkey};
 use crate::fsutil::{
-    append_line, create_secret, now_secs, read_lines, read_secret, truncate_to, Lock,
+    append_line, create_secret, for_each_line, now_secs, read_line_at, read_lines, read_secret,
+    truncate_to, Lock,
 };
 use crate::keys::{generate_pkcs11, new_seed_hex, parse_seed, KeySource, LazyKey, Pkcs11Ref};
 use crate::{
-    agent_signing_bytes, check_progression_with, verify_agent_sig, verify_witness_sig, Checkpoint,
-    Event, Hash, HybridCheckpointSigner, HybridSignedCheckpoint, KeyRotation, KeySchedule, Ledger,
-    SeqAnomalyKind, AGENT_KEY_EVENT, ALG_HYBRID_ED25519_MLDSA65,
+    agent_signing_bytes, check_progression_with, genesis_tip, verify_agent_sig, verify_witness_sig,
+    Checkpoint, Event, Hash, HybridCheckpointSigner, HybridSignedCheckpoint, KeyRotation,
+    KeySchedule, LogIndex, SeqAnomaly, SeqAnomalyKind, SeqChecker, AGENT_KEY_EVENT,
+    ALG_HYBRID_ED25519_MLDSA65,
 };
 
 /// Tenant and host id of events the ledger writes itself. Ids starting
@@ -432,9 +434,13 @@ struct Tracker {
     last: HashMap<HostId, (u64, Hash)>,
     /// last ingest time per host (for silence detection)
     last_seen: HashMap<HostId, u64>,
-    /// digest of every logged agent event, by host and sequence number, so an
-    /// exact re-send (agent restart, network retry) is recognised
-    seen: HashMap<(HostId, u64), Hash>,
+    /// the first logged event for each host and sequence number, as an
+    /// index into the log, so an exact re-send (agent restart, network
+    /// retry) is recognised by comparing it with that event on disk. About
+    /// 30 bytes per event (hosts are numbered in `host_ids`), where the
+    /// digest and the host's names took about 150.
+    seen: HashMap<(u32, u64), usize>,
+    host_ids: HashMap<HostId, u32>,
     /// hosts whose enrolment was revoked (and not renewed)
     revoked: std::collections::HashSet<HostId>,
     /// every agent key any host has used: a key is never enrolled twice
@@ -497,7 +503,14 @@ fn check_fields(e: &Event) -> Result<(), String> {
 }
 
 impl Tracker {
-    fn judge(&self, e: &Event, auth: Option<&WireAuth>, require_auth: bool) -> Verdict {
+    /// `stored(i)`: the digest of logged event `i` (read from disk).
+    fn judge(
+        &self,
+        e: &Event,
+        auth: Option<&WireAuth>,
+        require_auth: bool,
+        stored: &dyn Fn(usize) -> Option<Hash>,
+    ) -> Verdict {
         if let Err(r) = check_fields(e) {
             return Verdict::Reject(r);
         }
@@ -512,8 +525,14 @@ impl Tracker {
         // An exact re-send of an event already logged (agent restart, network
         // retry) is harmless: report it, do not log it twice. Anything else
         // reusing a sequence number is a replay and is rejected below.
-        if self.seen.get(&(key.clone(), e.seq_no)) == Some(&event_digest(e, auth)) {
-            return Verdict::AlreadyLogged;
+        let first = self
+            .host_ids
+            .get(&key)
+            .and_then(|h| self.seen.get(&(*h, e.seq_no)));
+        if let Some(&i) = first {
+            if stored(i) == Some(event_digest(e, auth)) {
+                return Verdict::AlreadyLogged;
+            }
         }
         match (self.hosts.get(&key), auth) {
             (Some(k), Some(a)) => {
@@ -570,7 +589,7 @@ impl Tracker {
 
     /// Record an accepted agent event. `key_change` applies an `agent.key`
     /// rotation (only for events that passed `judge`).
-    fn apply(&mut self, e: &Event, auth: Option<&WireAuth>, key_change: bool) {
+    fn apply(&mut self, e: &Event, auth: Option<&WireAuth>, key_change: bool, index: usize) {
         let key = (e.tenant_id.clone(), e.host_id.clone());
         let high = self
             .last
@@ -581,9 +600,9 @@ impl Tracker {
                 .insert(key.clone(), (e.seq_no, event_digest(e, auth)));
         }
         self.last_seen.insert(key.clone(), e.ingest_time);
-        self.seen
-            .entry((key.clone(), e.seq_no))
-            .or_insert_with(|| event_digest(e, auth));
+        let next = self.host_ids.len() as u32;
+        let h = *self.host_ids.entry(key.clone()).or_insert(next);
+        self.seen.entry((h, e.seq_no)).or_insert(index);
         if key_change && e.event_type == AGENT_KEY_EVENT {
             if let Some(k) = self.hosts.get(&key).copied() {
                 if let Ok(pk) = parse_key_payload(&e.payload, k.epoch) {
@@ -708,8 +727,16 @@ pub struct Store {
     dir: PathBuf,
     signer: HybridCheckpointSigner,
     key_location: String,
-    pub ledger: Ledger,
-    records: Vec<Record>,
+    /// The trees and chain tip; the events stay on disk.
+    pub ledger: LogIndex,
+    /// where each event's line starts in events.jsonl
+    offsets: Vec<u64>,
+    /// length of events.jsonl (the offset of the next event)
+    events_len: u64,
+    /// chain tip at each size a checkpoint covers (for verify-store)
+    tips_at: HashMap<usize, Hash>,
+    seq: SeqChecker,
+    seq_anomalies: Vec<SeqAnomaly>,
     checkpoints: Vec<StoredCheckpoint>,
     cosigs: Vec<StoredCosig>,
     anchors: Vec<StoredAnchor>,
@@ -798,7 +825,6 @@ impl Store {
         let an_lines = read(Self::ANCHORS)?;
         let cs_lines = read(Self::COSIGS)?;
         let cp_lines = read(Self::CHECKPOINTS)?;
-        let ev_lines = read(Self::EVENTS)?;
 
         let parse =
             |name: &str, i: usize, e: serde_json::Error| format!("{name} line {}: {e}", i + 1);
@@ -806,8 +832,12 @@ impl Store {
             dir: dir.to_path_buf(),
             signer,
             key_location,
-            ledger: Ledger::new(),
-            records: Vec::new(),
+            ledger: LogIndex::new(),
+            offsets: Vec::new(),
+            events_len: 0,
+            tips_at: HashMap::new(),
+            seq: SeqChecker::default(),
+            seq_anomalies: Vec::new(),
             checkpoints: Vec::new(),
             cosigs: Vec::new(),
             anchors: Vec::new(),
@@ -821,13 +851,40 @@ impl Store {
             torn,
             _lock: lock,
         };
-        for (i, l) in ev_lines.iter().enumerate() {
-            let rec: Record = serde_json::from_str(l).map_err(|e| parse(Self::EVENTS, i, e))?;
-            s.replay(i, rec);
-        }
         for (i, l) in cp_lines.iter().enumerate() {
             s.checkpoints
                 .push(serde_json::from_str(l).map_err(|e| parse(Self::CHECKPOINTS, i, e))?);
+        }
+        // events last, streamed: only the index stays in memory. The chain
+        // tip is kept at every size a checkpoint covers.
+        let want: std::collections::HashSet<usize> = s
+            .checkpoints
+            .iter()
+            .filter_map(|c| usize::try_from(c.checkpoint.size).ok())
+            .collect();
+        if want.contains(&0) {
+            s.tips_at.insert(0, genesis_tip());
+        }
+        let ev_path = dir.join(Self::EVENTS);
+        let (complete, torn_bytes) = for_each_line(&ev_path, MAX_LINE, |offset, l| {
+            let i = s.offsets.len();
+            let rec: Record = serde_json::from_str(l).map_err(|e| parse(Self::EVENTS, i, e))?;
+            s.replay(i, rec, offset);
+            if want.contains(&s.ledger.size()) {
+                s.tips_at.insert(s.ledger.size(), s.ledger.chain_tip());
+            }
+            Ok(())
+        })?;
+        s.events_len = complete;
+        if torn_bytes > 0 {
+            if write {
+                truncate_to(&ev_path, complete)?;
+            }
+            s.torn.push(format!(
+                "{}: incomplete final line of {torn_bytes} bytes{}",
+                Self::EVENTS,
+                if write { " removed" } else { "" }
+            ));
         }
         for (i, l) in cs_lines.iter().enumerate() {
             s.cosigs
@@ -967,44 +1024,72 @@ impl Store {
     }
 
     /// Re-run the admission rules over a stored record.
-    fn replay(&mut self, i: usize, rec: Record) {
+    fn replay(&mut self, i: usize, rec: Record, offset: u64) {
         let e: Event = (&rec.event).into();
         if e.tenant_id == LEDGER_ID && e.host_id == LEDGER_ID {
             if let Err(p) = self.tracker.apply_ledger_event(&e, i) {
                 self.replay_problems.push(format!("event {i}: {p}"));
             }
         } else {
-            match self.tracker.judge(&e, rec.auth.as_ref(), false) {
-                Verdict::Accept { .. } => self.tracker.apply(&e, rec.auth.as_ref(), true),
+            let v = self
+                .tracker
+                .judge(&e, rec.auth.as_ref(), false, &|j| self.stored_digest(j));
+            match v {
+                Verdict::Accept { .. } => self.tracker.apply(&e, rec.auth.as_ref(), true, i),
                 Verdict::AlreadyLogged => {
                     self.replay_problems
                         .push(format!("event {i}: the same event is logged twice"));
-                    self.tracker.apply(&e, rec.auth.as_ref(), false);
+                    self.tracker.apply(&e, rec.auth.as_ref(), false, i);
                 }
                 Verdict::Reject(r) => {
                     self.replay_problems.push(format!(
                         "event {i} ({}/{} seq {}): {r}",
                         e.tenant_id, e.host_id, e.seq_no
                     ));
-                    self.tracker.apply(&e, rec.auth.as_ref(), false);
+                    self.tracker.apply(&e, rec.auth.as_ref(), false, i);
                 }
             }
         }
+        self.index_event(&e, offset);
+    }
+
+    /// Add an event (already on disk at `offset`) to the in-memory index.
+    fn index_event(&mut self, e: &Event, offset: u64) {
+        let i = self.ledger.size();
+        if let Some(a) = self.seq.check(i, e) {
+            self.seq_anomalies.push(a);
+        }
         self.ledger.append(e);
-        self.records.push(rec);
+        self.offsets.push(offset);
+    }
+
+    /// Logged event `i`, read back from events.jsonl.
+    fn read_record(&self, i: usize) -> Result<Record, String> {
+        let offset = *self.offsets.get(i).ok_or_else(|| format!("no event {i}"))?;
+        let path = self.dir.join(Self::EVENTS);
+        let line = read_line_at(&path, offset, MAX_LINE)?;
+        serde_json::from_str(&line).map_err(|e| format!("{} event {i}: {e}", path.display()))
+    }
+
+    /// Digest of logged event `i` as stored (for re-send detection).
+    fn stored_digest(&self, i: usize) -> Option<Hash> {
+        let r = self.read_record(i).ok()?;
+        Some(event_digest(&(&r.event).into(), r.auth.as_ref()))
     }
 
     fn write_record(&mut self, rec: Record) -> Result<(), String> {
         let line = serde_json::to_string(&rec).map_err(|e| e.to_string())?;
         append_line(&self.dir.join(Self::EVENTS), &line)?;
+        let offset = self.events_len;
+        self.events_len += line.len() as u64 + 1;
         let e: Event = (&rec.event).into();
+        let i = self.ledger.size();
         if e.tenant_id == LEDGER_ID {
-            self.tracker.apply_ledger_event(&e, self.ledger.size())?;
+            self.tracker.apply_ledger_event(&e, i)?;
         } else {
-            self.tracker.apply(&e, rec.auth.as_ref(), true);
+            self.tracker.apply(&e, rec.auth.as_ref(), true, i);
         }
-        self.ledger.append(e);
-        self.records.push(rec);
+        self.index_event(&e, offset);
         Ok(())
     }
 
@@ -1058,7 +1143,11 @@ impl Store {
                 let e = sub.event(now_secs());
                 let v = match check(sub) {
                     Err(r) => Verdict::Reject(r),
-                    Ok(()) => self.tracker.judge(&e, sub.auth.as_ref(), require_auth),
+                    Ok(()) => self
+                        .tracker
+                        .judge(&e, sub.auth.as_ref(), require_auth, &|j| {
+                            self.stored_digest(j)
+                        }),
                 };
                 if let Verdict::Accept { .. } = v {
                     self.write_record(Record {
@@ -1240,6 +1329,11 @@ impl Store {
         let sc = StoredCheckpoint::from_hybrid(&signed);
         let line = serde_json::to_string(&sc).map_err(|e| e.to_string())?;
         append_line(&self.dir.join(Self::CHECKPOINTS), &line)?;
+        if let Ok(n) = usize::try_from(sc.checkpoint.size) {
+            if n == self.ledger.size() {
+                self.tips_at.insert(n, self.ledger.chain_tip());
+            }
+        }
         self.checkpoints.push(sc.clone());
         if let Some(c2) = c2 {
             let line = serde_json::to_string(&c2).map_err(|e| e.to_string())?;
@@ -1299,6 +1393,84 @@ impl Store {
         &self.c2sp_checkpoints
     }
 
+    /// Every tile and entry bundle of c2sp.org/tlog-tiles for the trees of
+    /// these sizes, each path once: the full tiles of the largest, and the
+    /// partial tiles of each. The same files as [`c2sp::tlog_tiles`] for
+    /// each size, but Merkle tiles come from the stored tree levels (level
+    /// L holds the tree's level 8L) and entry bundles from one pass over
+    /// events.jsonl, so memory does not grow with the log.
+    fn each_tile(
+        &self,
+        sizes: &[usize],
+        f: &mut dyn FnMut(String, Vec<u8>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        use c2sp::{tile_path, MAX_ENTRY, TILE_WIDTH as W};
+        let Some(&max) = sizes.iter().max() else {
+            return Ok(());
+        };
+        if max > self.ledger.size() {
+            return Err(format!(
+                "tree size {max} but only {} entries",
+                self.ledger.size()
+            ));
+        }
+        // Merkle tiles
+        for level in 0u8.. {
+            let shift = 8 * u32::from(level);
+            let Some(count) = max.checked_shr(shift).filter(|&c| c > 0) else {
+                break;
+            };
+            let hashes = self.ledger.rfc6962_level(shift as usize);
+            for n in 0..count / W {
+                f(
+                    tile_path(Some(level), n as u64, W),
+                    hashes[n * W..(n + 1) * W].concat(),
+                )?;
+            }
+            let partial: std::collections::BTreeSet<usize> = sizes
+                .iter()
+                .map(|s| s >> shift)
+                .filter(|c| !c.is_multiple_of(W))
+                .collect();
+            for c in partial {
+                let n = c / W;
+                f(
+                    tile_path(Some(level), n as u64, c % W),
+                    hashes[n * W..c].concat(),
+                )?;
+            }
+        }
+        // entry bundles, in one pass: emitted at each full bundle and at
+        // each size that ends inside one
+        let want: std::collections::HashSet<usize> = sizes.iter().copied().collect();
+        let mut bundle = Vec::new();
+        let mut i = 0usize;
+        for_each_line(&self.dir.join(Self::EVENTS), MAX_LINE, |_, line| {
+            if i >= max {
+                return Ok(());
+            }
+            let rec: Record = serde_json::from_str(line).map_err(|e| format!("event {i}: {e}"))?;
+            let entry = Event::from(&rec.event).canonical();
+            if entry.len() > MAX_ENTRY {
+                return Err(format!("entry {i} is longer than {MAX_ENTRY} bytes"));
+            }
+            bundle.extend_from_slice(&(entry.len() as u16).to_be_bytes());
+            bundle.extend_from_slice(&entry);
+            i += 1;
+            let n = ((i - 1) / W) as u64;
+            if i.is_multiple_of(W) {
+                f(tile_path(None, n, W), std::mem::take(&mut bundle))?;
+            } else if want.contains(&i) {
+                f(tile_path(None, n, i % W), bundle.clone())?;
+            }
+            Ok(())
+        })?;
+        if i < max {
+            return Err(format!("events.jsonl holds {i} events, the tree {max}"));
+        }
+        Ok(())
+    }
+
     /// Publish the log as C2SP tlog-tiles under `out`: `checkpoint` (the
     /// latest C2SP checkpoint), every tile and entry bundle, and the partial
     /// tiles of every C2SP checkpoint size. Serve `out` with any static web
@@ -1319,9 +1491,6 @@ impl Store {
                 problems.join("; ")
             ));
         }
-        let canon: Vec<Vec<u8>> = self.ledger.events().iter().map(Event::canonical).collect();
-        let entries: Vec<&[u8]> = canon.iter().map(Vec::as_slice).collect();
-        let leaves = self.ledger.rfc6962_leaves();
         // an existing checkpoint must be this log's, at a size it extends
         let cp_path = out.join("checkpoint");
         if cp_path.exists() {
@@ -1330,7 +1499,7 @@ impl Store {
                 format!("{} is not a checkpoint of this log: {e}", cp_path.display())
             })?;
             let n = usize::try_from(cp.size).unwrap_or(usize::MAX);
-            if n > leaves.len() || self.ledger.rfc6962_root_at(n) != cp.root {
+            if n > self.ledger.size() || self.ledger.rfc6962_root_at(n) != cp.root {
                 return Err(format!(
                     "{} holds a tree of size {} that this log does not contain: refusing to overwrite it",
                     cp_path.display(),
@@ -1338,22 +1507,17 @@ impl Store {
                 ));
             }
         }
-        let mut files: std::collections::BTreeMap<String, Vec<u8>> = Default::default();
+        let mut sizes = Vec::new();
         for c2 in &self.c2sp_checkpoints {
             let (cp, _) = c2sp::open_checkpoint(c2.note.as_bytes(), &vkeys)?;
-            let size = usize::try_from(cp.size).map_err(|_| "size overflow")?;
-            for (path, bytes) in c2sp::tlog_tiles(&entries, size)? {
-                if files.get(&path).is_some_and(|b| *b != bytes) {
-                    return Err(format!("internal error: two versions of {path}"));
-                }
-                files.insert(path, bytes);
-            }
+            sizes.push(usize::try_from(cp.size).map_err(|_| "size overflow")?);
         }
-        // check everything before writing anything
-        for (path, bytes) in &files {
-            let f = out.join(path);
-            if f.exists()
-                && std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))? != *bytes
+        // tiles never change: check every one before writing any, then
+        // write the missing ones. Generated twice rather than held in
+        // memory (they are about as large as the log).
+        self.each_tile(&sizes, &mut |path, bytes| {
+            let f = out.join(&path);
+            if f.exists() && std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))? != bytes
             {
                 return Err(format!(
                     "{} already exists with different contents: tiles never change, so another log was \
@@ -1361,21 +1525,23 @@ impl Store {
                     f.display()
                 ));
             }
-        }
+            Ok(())
+        })?;
         let (mut written, mut unchanged) = (0, 0);
-        for (path, bytes) in &files {
-            let f = out.join(path);
+        self.each_tile(&sizes, &mut |path, bytes| {
+            let f = out.join(&path);
             if f.exists() {
                 unchanged += 1;
-                continue;
+                return Ok(());
             }
             if let Some(parent) = f.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("{}: {e}", parent.display()))?;
             }
-            crate::fsutil::atomic_write(&f, bytes, false)?;
+            crate::fsutil::atomic_write(&f, &bytes, false)?;
             written += 1;
-        }
+            Ok(())
+        })?;
         // the mutable checkpoint goes last: it never names tiles not yet there
         if std::fs::read(&cp_path).ok().as_deref() == Some(latest.note.as_bytes()) {
             unchanged += 1;
@@ -1424,7 +1590,7 @@ impl Store {
                 Some(WireInclusion {
                     index: i,
                     tree_size: size,
-                    event: Some(self.records[i].event.clone()),
+                    event: Some(self.read_record(i)?.event),
                     leaf: None,
                     proof: self
                         .ledger
@@ -1609,7 +1775,6 @@ impl Store {
         r.problems.extend(self.replay_problems.iter().cloned());
         r.warnings.extend(self.torn.iter().cloned());
         let leaves = self.ledger.leaves();
-        let tips = self.ledger.chain_tips();
         let schedule = self.schedule();
         let mut prev: Option<Checkpoint> = None;
         for sc in &self.checkpoints {
@@ -1632,7 +1797,7 @@ impl Store {
                         r.problems.push(format!(
                             "checkpoint {c}: the first {n} stored events do not match its root (events edited, removed or reordered)"
                         ));
-                    } else if tips[n] != cp.chain_tip {
+                    } else if self.tips_at.get(&n) != Some(&cp.chain_tip) {
                         r.problems
                             .push(format!("checkpoint {c}: chain tip does not match"));
                     }
@@ -1695,7 +1860,7 @@ impl Store {
                 ));
             }
         }
-        for a in self.ledger.seq_anomalies() {
+        for a in &self.seq_anomalies {
             let what = match a.kind {
                 SeqAnomalyKind::Gap => "gap (events missing before they were logged)",
                 SeqAnomalyKind::Duplicate => "duplicate",
@@ -1914,10 +2079,8 @@ mod tests {
         // reopen: replay rebuilds identical state, rejections were logged
         let s = Store::open(&d, false).unwrap();
         assert!(s.verify().problems.is_empty());
-        let rejected = s
-            .records
-            .iter()
-            .filter(|r| r.event.event_type == EV_REJECTED)
+        let rejected = (0..s.ledger.size())
+            .filter(|&i| s.read_record(i).unwrap().event.event_type == EV_REJECTED)
             .count();
         assert_eq!(rejected, 7);
         assert_eq!(s.tracker.hosts[&("acme".into(), "web-1".into())].epoch, 1);
@@ -1972,7 +2135,7 @@ mod tests {
     }
 
     fn rejected(t: &Tracker, e: &Event) -> bool {
-        matches!(t.judge(e, None, false), Verdict::Reject(_))
+        matches!(t.judge(e, None, false, &|_| None), Verdict::Reject(_))
     }
 
     #[test]
@@ -2103,7 +2266,7 @@ mod tests {
         e.payload =
             serde_json::json!({"epoch": 1, "ed25519": to_hex(&agent_public_key(&[2u8; 32]))})
                 .to_string();
-        t.apply(&e, None, true);
+        t.apply(&e, None, true, 0);
         assert_eq!(
             t.hosts[&key],
             HostKey {
@@ -2114,7 +2277,7 @@ mod tests {
         // the same payload as a real agent.key event does rotate
         e.event_type = AGENT_KEY_EVENT.into();
         e.seq_no = 1;
-        t.apply(&e, None, true);
+        t.apply(&e, None, true, 1);
         assert_eq!(t.hosts[&key].epoch, 1);
         // but not when the caller says the event was not admitted
         let mut e2 = e.clone();
@@ -2122,7 +2285,7 @@ mod tests {
         e2.payload =
             serde_json::json!({"epoch": 2, "ed25519": to_hex(&agent_public_key(&[3u8; 32]))})
                 .to_string();
-        t.apply(&e2, None, false);
+        t.apply(&e2, None, false, 2);
         assert_eq!(t.hosts[&key].epoch, 1);
     }
 
@@ -2367,6 +2530,59 @@ mod tests {
             r.warnings.iter().any(|w| w.contains("no C2SP copy")),
             "{r:?}"
         );
+    }
+
+    /// The streamed export writes exactly the files of the reference
+    /// `c2sp::tlog_tiles` for every checkpoint size, across tile and
+    /// bundle boundaries, and nothing else.
+    #[test]
+    fn export_matches_the_reference_tiles_across_boundaries() {
+        let d = tmpdir("c2sp-export-reference");
+        Store::init(&d).unwrap();
+        Store::c2sp_init(&d, "mnz.example/test-log", None).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        let sizes = [1usize, 255, 256, 257, 513, 600];
+        for i in 0..600u64 {
+            let line = format!(
+                r#"{{"version":1,"tenant_id":"acme","host_id":"web-1","seq_no":{i},"agent_time":{i},"type":"log.line","severity":"info","payload":"entry {i}"}}"#
+            );
+            s.submit(&line, false).unwrap();
+            if sizes.contains(&s.ledger.size()) {
+                s.checkpoint().unwrap();
+            }
+        }
+        assert_eq!(s.c2sp_checkpoints().len(), sizes.len());
+        let out = d.parent().unwrap().join("www");
+        s.c2sp_export(&out).unwrap();
+
+        let canon: Vec<Vec<u8>> = (0..s.ledger.size())
+            .map(|i| Event::from(&s.read_record(i).unwrap().event).canonical())
+            .collect();
+        let entries: Vec<&[u8]> = canon.iter().map(Vec::as_slice).collect();
+        let mut want = std::collections::BTreeMap::new();
+        for &n in &sizes {
+            for (path, bytes) in c2sp::tlog_tiles(&entries, n).unwrap() {
+                want.insert(path, bytes);
+            }
+        }
+        let mut got = std::collections::BTreeMap::new();
+        let mut stack = vec![out.join("tile")];
+        while let Some(dir) = stack.pop() {
+            for e in std::fs::read_dir(&dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    let rel = p.strip_prefix(&out).unwrap().to_str().unwrap().to_string();
+                    got.insert(rel, std::fs::read(&p).unwrap());
+                }
+            }
+        }
+        assert_eq!(got.len(), want.len());
+        for (path, bytes) in &want {
+            assert_eq!(got.get(path), Some(bytes), "{path}");
+        }
+        let _ = std::fs::remove_dir_all(d.parent().unwrap());
     }
 
     #[test]

@@ -380,62 +380,41 @@ pub struct SeqAnomaly {
 }
 
 // ---------------- the append-only ledger ----------------
-/// The events, plus everything derived from them kept up to date on
-/// append, so checkpoints and proofs never rehash the log: the SHA3-256
-/// tree, the RFC 6962 SHA-256 tree kept alongside it for C2SP, and the
-/// chain tip after every prefix. Each event is encoded and hashed once.
-pub struct Ledger {
-    events: Vec<Event>,
+/// Everything a log needs to sign checkpoints and answer proofs, without
+/// the events themselves: the SHA3-256 tree, the RFC 6962 SHA-256 tree
+/// kept alongside it for C2SP, and the chain tip. About 130 bytes per
+/// event; each event is encoded and hashed once, on append. The store
+/// (`mnz-ledger`) keeps only this in memory and reads events from disk.
+pub struct LogIndex {
     sha3: tree::Tree<Sha3Tree>,
     rfc6962: tree::Tree<c2sp::Rfc6962>,
-    /// `tips[k]` is the chain tip over the first k events.
-    tips: Vec<Hash>,
+    tip: Hash,
 }
 
-impl Default for Ledger {
+impl Default for LogIndex {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Ledger {
+impl LogIndex {
     pub fn new() -> Self {
         Self {
-            events: Vec::new(),
             sha3: tree::Tree::default(),
             rfc6962: tree::Tree::default(),
-            tips: vec![sha3(&[DOMAIN_EVENT])], // genesis
+            tip: genesis_tip(),
         }
     }
 
-    /// A ledger over these events, everything derived recomputed from them.
-    pub fn from_events(events: Vec<Event>) -> Self {
-        let mut l = Self::new();
-        for e in events {
-            l.append(e);
-        }
-        l
-    }
-
-    pub fn append(&mut self, e: Event) {
+    pub fn append(&mut self, e: &Event) {
         let c = e.canonical();
         self.sha3.push(sha3(&[DOMAIN_LEAF, &c])); // = e.leaf_hash()
         self.rfc6962.push(c2sp::leaf_hash(&c));
-        let tip = sha3(&[DOMAIN_EVENT, self.chain_tip_ref(), &c]);
-        self.tips.push(tip);
-        self.events.push(e);
-    }
-
-    fn chain_tip_ref(&self) -> &Hash {
-        self.tips.last().expect("genesis tip")
-    }
-
-    pub fn events(&self) -> &[Event] {
-        &self.events
+        self.tip = sha3(&[DOMAIN_EVENT, &self.tip, &c]);
     }
 
     pub fn size(&self) -> usize {
-        self.events.len()
+        self.sha3.len()
     }
 
     /// SHA3-256 leaf hashes, one per event.
@@ -455,7 +434,7 @@ impl Ledger {
     }
 
     /// Root of the SHA3-256 tree over the first `size` events.
-    /// Panics if `size` is larger than the ledger.
+    /// Panics if `size` is larger than the log.
     pub fn root_at(&self, size: usize) -> Hash {
         self.sha3.root(size)
     }
@@ -464,6 +443,11 @@ impl Ledger {
     /// Panics unless `i < size <= self.size()`.
     pub fn inclusion_proof_at(&self, i: usize, size: usize) -> Vec<Hash> {
         self.sha3.inclusion_proof(i, size)
+    }
+
+    /// Proof that the first `old_size` entries are unchanged.
+    pub fn consistency_proof(&self, old_size: usize) -> Vec<Hash> {
+        self.sha3.consistency_proof(old_size, self.size())
     }
 
     /// Consistency proof from the first `m` to the first `n` events.
@@ -482,16 +466,157 @@ impl Ledger {
         self.rfc6962.consistency_proof(m, n)
     }
 
+    /// Stored nodes of the RFC 6962 tree at `level` (level 0 = leaves):
+    /// the roots of its complete subtrees of 2^level entries, in order.
+    /// These are exactly the hashes C2SP tiles hold.
+    pub(crate) fn rfc6962_level(&self, level: usize) -> &[Hash] {
+        self.rfc6962.level(level)
+    }
+
     /// Hash chain tip over all events in order.
     pub fn chain_tip(&self) -> Hash {
-        *self.chain_tip_ref()
+        self.tip
+    }
+
+    /// Build an (unsigned) Ed25519 checkpoint over the current state.
+    pub fn checkpoint(&self, counter: u64, timestamp: u64) -> Checkpoint {
+        self.checkpoint_with_alg(counter, timestamp, ALG_ED25519)
+    }
+
+    /// Build an (unsigned) hybrid Ed25519 + ML-DSA checkpoint.
+    pub fn checkpoint_hybrid(&self, counter: u64, timestamp: u64) -> Checkpoint {
+        self.checkpoint_with_alg(counter, timestamp, ALG_HYBRID_ED25519_MLDSA65)
+    }
+
+    fn checkpoint_with_alg(&self, counter: u64, timestamp: u64, alg: &str) -> Checkpoint {
+        Checkpoint {
+            version: 1,
+            alg: alg.to_string(),
+            key_id: [0u8; 32], // filled in by the signer
+            counter,
+            size: self.size() as u64,
+            root: self.root(),
+            chain_tip: self.chain_tip(),
+            timestamp,
+        }
+    }
+}
+
+/// The chain tip of the empty log.
+pub fn genesis_tip() -> Hash {
+    sha3(&[DOMAIN_EVENT])
+}
+
+/// Per-(tenant, host) sequence check over events in log order, one event
+/// at a time (so a store can run it while streaming its file). Each host
+/// numbers its events 0, 1, 2, ... ; anything else is reported: a gap
+/// (events deleted before they reached the log), a duplicate (replay), or
+/// a step backwards (reorder). Same rules as `seq_anomalies` in the Python
+/// reference.
+#[derive(Default)]
+pub struct SeqChecker {
+    /// highest sequence number seen so far, per host
+    last: std::collections::HashMap<(String, String), u64>,
+}
+
+impl SeqChecker {
+    /// Check the event at `index`; `Some` if it breaks its host's sequence.
+    pub fn check(&mut self, index: usize, e: &Event) -> Option<SeqAnomaly> {
+        let key = (e.tenant_id.clone(), e.host_id.clone());
+        let prev = self.last.get(&key).copied();
+        // None = this host's counter is exhausted (prev == u64::MAX)
+        let expected = match prev {
+            None => Some(0),
+            Some(p) => p.checked_add(1),
+        };
+        let kind = match (expected, prev) {
+            (Some(x), _) if e.seq_no == x => None,
+            (Some(x), _) if e.seq_no > x => Some(SeqAnomalyKind::Gap),
+            (_, Some(p)) if e.seq_no == p => Some(SeqAnomalyKind::Duplicate),
+            _ => Some(SeqAnomalyKind::Backwards),
+        };
+        // continue from the highest number seen, so one anomaly is
+        // reported once rather than cascading over every later event
+        let high = prev.map_or(e.seq_no, |p| p.max(e.seq_no));
+        self.last.insert(key, high);
+        kind.map(|kind| SeqAnomaly {
+            index,
+            tenant_id: e.tenant_id.clone(),
+            host_id: e.host_id.clone(),
+            // u64::MAX + 1 is not representable; report MAX
+            expected: expected.unwrap_or(u64::MAX),
+            got: e.seq_no,
+            kind,
+        })
+    }
+}
+
+/// An in-memory log: the events and their [`LogIndex`].
+#[derive(Default)]
+pub struct Ledger {
+    events: Vec<Event>,
+    index: LogIndex,
+}
+
+impl Ledger {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A ledger over these events, everything derived recomputed from them.
+    pub fn from_events(events: Vec<Event>) -> Self {
+        let mut l = Self::new();
+        for e in events {
+            l.append(e);
+        }
+        l
+    }
+
+    pub fn append(&mut self, e: Event) {
+        self.index.append(&e);
+        self.events.push(e);
+    }
+
+    /// The hashes derived from the events.
+    pub fn index(&self) -> &LogIndex {
+        &self.index
+    }
+
+    pub fn events(&self) -> &[Event] {
+        &self.events
+    }
+
+    pub fn size(&self) -> usize {
+        self.events.len()
+    }
+
+    pub fn leaves(&self) -> &[Hash] {
+        self.index.leaves()
+    }
+
+    pub fn rfc6962_leaves(&self) -> &[Hash] {
+        self.index.rfc6962_leaves()
+    }
+
+    pub fn root(&self) -> Hash {
+        self.index.root()
+    }
+
+    pub fn chain_tip(&self) -> Hash {
+        self.index.chain_tip()
     }
 
     /// Chain tip after each prefix: element k is the tip over the first k
-    /// events (element 0 is the genesis tip). Lets a verifier check many
-    /// stored checkpoints in one pass.
-    pub fn chain_tips(&self) -> &[Hash] {
-        &self.tips
+    /// events (element 0 is the genesis tip).
+    pub fn chain_tips(&self) -> Vec<Hash> {
+        let mut tip = genesis_tip();
+        let mut out = Vec::with_capacity(self.events.len() + 1);
+        out.push(tip);
+        for e in &self.events {
+            tip = sha3(&[DOMAIN_EVENT, &tip, &e.canonical()]);
+            out.push(tip);
+        }
+        out
     }
 
     pub fn seqs(&self) -> Vec<u64> {
@@ -503,46 +628,17 @@ impl Ledger {
     /// they reached the log), a duplicate (replay), or a step backwards
     /// (reorder). Same rules as `seq_anomalies` in the Python reference.
     pub fn seq_anomalies(&self) -> Vec<SeqAnomaly> {
-        use std::collections::HashMap;
-        // highest sequence number accepted so far, per host
-        let mut last: HashMap<(&str, &str), u64> = HashMap::new();
-        let mut out = Vec::new();
-        for (index, e) in self.events.iter().enumerate() {
-            let key = (e.tenant_id.as_str(), e.host_id.as_str());
-            let prev = last.get(&key).copied();
-            // None = this host's counter is exhausted (prev == u64::MAX)
-            let expected = match prev {
-                None => Some(0),
-                Some(p) => p.checked_add(1),
-            };
-            let kind = match (expected, prev) {
-                (Some(x), _) if e.seq_no == x => None,
-                (Some(x), _) if e.seq_no > x => Some(SeqAnomalyKind::Gap),
-                (_, Some(p)) if e.seq_no == p => Some(SeqAnomalyKind::Duplicate),
-                _ => Some(SeqAnomalyKind::Backwards),
-            };
-            if let Some(kind) = kind {
-                out.push(SeqAnomaly {
-                    index,
-                    tenant_id: e.tenant_id.clone(),
-                    host_id: e.host_id.clone(),
-                    // u64::MAX + 1 is not representable; report MAX
-                    expected: expected.unwrap_or(u64::MAX),
-                    got: e.seq_no,
-                    kind,
-                });
-            }
-            // continue from the highest number seen, so one anomaly is
-            // reported once rather than cascading over every later event
-            let high = prev.map_or(e.seq_no, |p| p.max(e.seq_no));
-            last.insert(key, high);
-        }
-        out
+        let mut c = SeqChecker::default();
+        self.events
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| c.check(i, e))
+            .collect()
     }
 
     /// RFC 6962 proof that the first `old_size` entries are unchanged.
     pub fn consistency_proof(&self, old_size: usize) -> Vec<Hash> {
-        self.sha3.consistency_proof(old_size, self.size())
+        self.index.consistency_proof(old_size)
     }
 
     /// Append-only check against an auditor's stored `(old_size, old_root)`.
@@ -729,25 +825,12 @@ impl CheckpointSigner {
 impl Ledger {
     /// Build an (unsigned) Ed25519 checkpoint over the current state.
     pub fn checkpoint(&self, counter: u64, timestamp: u64) -> Checkpoint {
-        self.checkpoint_with_alg(counter, timestamp, ALG_ED25519)
+        self.index.checkpoint(counter, timestamp)
     }
 
     /// Build an (unsigned) hybrid Ed25519 + ML-DSA checkpoint.
     pub fn checkpoint_hybrid(&self, counter: u64, timestamp: u64) -> Checkpoint {
-        self.checkpoint_with_alg(counter, timestamp, ALG_HYBRID_ED25519_MLDSA65)
-    }
-
-    fn checkpoint_with_alg(&self, counter: u64, timestamp: u64, alg: &str) -> Checkpoint {
-        Checkpoint {
-            version: 1,
-            alg: alg.to_string(),
-            key_id: [0u8; 32], // filled in by the signer
-            counter,
-            size: self.size() as u64,
-            root: self.root(),
-            chain_tip: self.chain_tip(),
-            timestamp,
-        }
+        self.index.checkpoint_hybrid(counter, timestamp)
     }
 }
 
