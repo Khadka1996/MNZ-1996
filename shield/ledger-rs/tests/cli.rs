@@ -36,7 +36,10 @@ fn sample(tamper: bool) -> Vec<u8> {
 
 /// `verify - --trust FILE` with the sample log's trust policy.
 fn verify_args() -> Vec<std::ffi::OsString> {
-    let f = std::env::temp_dir().join(format!("mnz-cli-trust-{}.json", std::process::id()));
+    // one file per call: tests run in parallel and must not share it
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let f = std::env::temp_dir().join(format!("mnz-cli-trust-{}-{n}.json", std::process::id()));
     let policy = Command::new(BIN)
         .arg("sample-trust")
         .output()

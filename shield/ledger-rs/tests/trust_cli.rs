@@ -29,7 +29,8 @@ fn run(args: &[&str], stdin: &str) -> (i32, String) {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    c.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    // the verifier may exit before reading (a usage error): ignore broken pipes
+    let _ = c.stdin.take().unwrap().write_all(stdin.as_bytes());
     let o: Output = c.wait_with_output().unwrap();
     (
         o.status.code().unwrap_or(-1),
