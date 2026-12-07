@@ -26,3 +26,6 @@ npm-debug.log*
 dist/
 build/
 *.log
+
+# Release builds (release/build-dist.sh)
+/dist/

@@ -113,6 +113,13 @@ required-features = ["tools", "anchor"]
 opt-level = 3
 lto = true
 
+# Published binaries (release/build-dist.sh). One codegen unit and no
+# symbols, so the same source gives the same bytes on every machine.
+[profile.dist]
+inherits = "release"
+codegen-units = 1
+strip = "symbols"
+
 [[test]]
 name = "hsm"
 required-features = ["hsm"]

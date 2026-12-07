@@ -1,0 +1,70 @@
+name: release
+
+# Reproducible release binaries with signed SLSA build provenance.
+#
+# Builds the binaries twice from scratch (release/check-reproducible.sh)
+# and stops unless both are byte-identical; then signs SLSA v1 provenance
+# for every binary with Sigstore (GitHub artifact attestations) and checks
+# it. Anyone can verify a binary two independent ways (release/README.md):
+# rebuild it and compare bytes, or `gh attestation verify` it.
+#
+# A tag v* also creates a DRAFT GitHub release with the binaries; nothing
+# is published until a maintainer publishes the draft by hand.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Reproducible build, provenance, draft release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # draft release (tags only)
+      id-token: write # Sigstore signing identity for the attestation
+      attestations: write # store the attestation
+    steps:
+      - name: Check out
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Build twice from scratch; every binary must be byte-identical
+        run: KEEP="$PWD/dist" release/check-reproducible.sh
+
+      - name: Sign SLSA build provenance (Sigstore)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+
+      - name: The provenance verifies for every binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for f in dist/mnz-*; do
+            gh attestation verify "$f" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-digest "$GITHUB_SHA"
+          done
+
+      - name: Keep the binaries with this run
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mnz-1996-linux-x86_64-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+
+      - name: Draft release (tags only; published by hand)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --draft --verify-tag \
+            --title "MNZ-1996 $TAG (research prototype)" \
+            --notes "Reproducible build of $GITHUB_SHA with signed SLSA provenance. Verify before use: see release/README.md." \
+            dist/*
