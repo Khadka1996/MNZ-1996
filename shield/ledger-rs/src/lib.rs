@@ -469,7 +469,7 @@ impl LogIndex {
     /// Stored nodes of the RFC 6962 tree at `level` (level 0 = leaves):
     /// the roots of its complete subtrees of 2^level entries, in order.
     /// These are exactly the hashes C2SP tiles hold.
-    pub(crate) fn rfc6962_level(&self, level: usize) -> &[Hash] {
+    pub fn rfc6962_level(&self, level: usize) -> &[Hash] {
         self.rfc6962.level(level)
     }
 

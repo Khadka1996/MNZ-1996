@@ -124,6 +124,11 @@ strip = "symbols"
 name = "hsm"
 required-features = ["hsm"]
 
+# Scale benchmark (README "Scale"); needs the store.
+[[example]]
+name = "scale"
+required-features = ["tools"]
+
 [lints.rust]
 # `cargo kani` sets cfg(kani) for the formal proofs in src/proofs.rs.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
