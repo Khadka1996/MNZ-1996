@@ -1,0 +1,521 @@
+//! The C2SP witness protocol (c2sp.org/tlog-witness) through the real
+//! binaries and real HTTP: `mnz-witness c2sp-serve` against
+//! `mnz-ledger c2sp-witness`, plus raw requests for every status code the
+//! spec assigns, concurrent submissions (the size check and the persist
+//! must be atomic), restarts, and a tampered state file.
+#![cfg(feature = "tools")]
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::Duration;
+
+use mnz1996_ledger::c2sp::{self, leaf_hash, LogSigner, Vkey};
+use mnz1996_ledger::http1::{read_response, Response};
+use mnz1996_ledger::tlog_witness::{cosigned_note, origin_hash, AddCheckpoint};
+use mnz1996_ledger::{Hash, SeedSigner};
+
+const LEDGER: &str = env!("CARGO_BIN_EXE_mnz-ledger");
+const WITNESS: &str = env!("CARGO_BIN_EXE_mnz-witness");
+const VERIFY: &str = env!("CARGO_BIN_EXE_mnz-verify");
+const ORIGIN: &str = "log.example/witnessed";
+
+fn tmp(name: &str) -> PathBuf {
+    let d = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("c2sp-witness-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn run(bin: &str, args: &[&str]) -> Output {
+    Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn ok(bin: &str, args: &[&str]) -> String {
+    let o = run(bin, args);
+    assert!(
+        o.status.success(),
+        "{bin} {args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    String::from_utf8(o.stdout).unwrap()
+}
+
+/// The test log, signed in-process.
+fn log() -> LogSigner {
+    LogSigner::new(ORIGIN, Box::new(SeedSigner::new(&[11; 32])), &[12; 32]).unwrap()
+}
+
+fn leaves(n: usize) -> Vec<Hash> {
+    (0..n)
+        .map(|i| leaf_hash(format!("e{i}").as_bytes()))
+        .collect()
+}
+
+fn signed(n: usize) -> String {
+    log()
+        .sign(n as u64, c2sp::merkle_root(&leaves(n)), 1)
+        .unwrap()
+}
+
+/// A witness directory with the test log configured. Returns its vkeys.
+fn witness_dir(d: &Path) -> Vec<Vkey> {
+    let w = d.join("w");
+    let w = w.to_str().unwrap();
+    let vk = ok(
+        WITNESS,
+        &["c2sp-init", "--dir", w, "--name", "witness.example/t"],
+    );
+    let mut args = vec!["c2sp-add-log", "--dir", w];
+    let lk: Vec<String> = log().vkeys().iter().map(Vkey::encode).collect();
+    args.extend(lk.iter().map(String::as_str));
+    ok(WITNESS, &args);
+    vk.lines().map(|l| Vkey::parse(l).unwrap()).collect()
+}
+
+/// A running `mnz-witness c2sp-serve`, killed on drop.
+struct Server {
+    child: Child,
+    addr: String,
+}
+
+impl Server {
+    fn start(dir: &Path, prefix: &str) -> Server {
+        let w = dir.join("w");
+        let mut args = vec![
+            "c2sp-serve",
+            "--dir",
+            w.to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+        ];
+        if !prefix.is_empty() {
+            args.extend(["--prefix", prefix]);
+        }
+        let mut child = Command::new(WITNESS)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut err = BufReader::new(child.stderr.take().unwrap());
+        let mut first = String::new();
+        err.read_line(&mut first).unwrap();
+        let addr = first
+            .split("http://")
+            .nth(1)
+            .and_then(|r| r.split(['/', ' ']).next())
+            .unwrap_or_else(|| panic!("no address in {first:?}"))
+            .to_string();
+        // keep draining the log so the server never blocks on a full pipe
+        std::thread::spawn(move || {
+            let mut sink = String::new();
+            let _ = err.read_to_string(&mut sink);
+        });
+        Server { child, addr }
+    }
+
+    fn url(&self, prefix: &str) -> String {
+        format!("http://{}{prefix}", self.addr)
+    }
+
+    /// Send raw bytes on a fresh connection, read one response.
+    fn raw(&self, bytes: &[u8]) -> Response {
+        let mut s = TcpStream::connect(&self.addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        s.write_all(bytes).unwrap();
+        read_response(&mut BufReader::new(s)).unwrap()
+    }
+
+    fn post(&self, path: &str, body: &[u8]) -> Response {
+        let mut b = format!(
+            "POST {path} HTTP/1.1\r\nHost: w\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        b.extend_from_slice(body);
+        self.raw(&b)
+    }
+
+    fn add(&self, old: u64, proof: Vec<Hash>, note: &str) -> Response {
+        let body = AddCheckpoint {
+            old_size: old,
+            proof,
+            checkpoint: note.as_bytes().to_vec(),
+        }
+        .encode();
+        self.post("/add-checkpoint", &body)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn every_status_code_of_the_spec_over_http() {
+    let d = tmp("status");
+    let wk = witness_dir(&d);
+    let srv = Server::start(&d, "");
+    // 200: first contact, and the cosignature lines verify
+    let c5 = signed(5);
+    let r = srv.add(0, vec![], &c5);
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let (_, v) = cosigned_note(&c5, &r.body, &wk).unwrap();
+    assert_eq!(v.len(), 2);
+    // 409 with the size, as text/x.tlog.size
+    let c9 = signed(9);
+    let r = srv.add(0, vec![], &c9);
+    assert_eq!(r.status, 409);
+    assert_eq!(r.content_type.as_deref(), Some("text/x.tlog.size"));
+    assert_eq!(r.body, b"5\n");
+    // 422: no proof, a wrong proof; then 200 with the right one
+    assert_eq!(srv.add(5, vec![], &c9).status, 422);
+    let mut p = c2sp::consistency_proof(&leaves(9), 5);
+    p[0][31] ^= 1;
+    assert_eq!(srv.add(5, p, &c9).status, 422);
+    let r = srv.add(5, c2sp::consistency_proof(&leaves(9), 5), &c9);
+    assert_eq!(r.status, 200);
+    // 400: old size above the checkpoint size, garbage
+    assert_eq!(srv.add(10, vec![], &c9).status, 400);
+    assert_eq!(srv.post("/add-checkpoint", b"old x\n\n").status, 400);
+    // 403: the log's origin, an impostor's keys
+    let imp = LogSigner::new(ORIGIN, Box::new(SeedSigner::new(&[66; 32])), &[67; 32]).unwrap();
+    let forged = imp.sign(20, c2sp::merkle_root(&leaves(20)), 1).unwrap();
+    assert_eq!(
+        srv.add(9, c2sp::consistency_proof(&leaves(20), 9), &forged)
+            .status,
+        403
+    );
+    // 404: a log the witness does not know
+    let other = LogSigner::new(
+        "other.example/log",
+        Box::new(SeedSigner::new(&[11; 32])),
+        &[12; 32],
+    )
+    .unwrap()
+    .sign(1, c2sp::merkle_root(&leaves(1)), 1)
+    .unwrap();
+    assert_eq!(srv.add(0, vec![], &other).status, 404);
+    // the monitoring endpoint: the latest cosigned checkpoint, all 4 sigs
+    let get = |path: &str| {
+        srv.raw(format!("GET {path} HTTP/1.1\r\nHost: w\r\nConnection: close\r\n\r\n").as_bytes())
+    };
+    let r = get(&format!("/{}/checkpoint", origin_hash(ORIGIN)));
+    assert_eq!(r.status, 200);
+    let mut all = log().vkeys().to_vec();
+    all.extend(wk.clone());
+    let (cp, v) = c2sp::open_checkpoint(&r.body, &all).unwrap();
+    assert_eq!((cp.size, v.len()), (9, 4));
+    assert_eq!(
+        get(&format!("/{}/checkpoint", origin_hash("other.example/log"))).status,
+        404
+    );
+    assert_eq!(get("/add-checkpoint").status, 405);
+    assert_eq!(get("/sign-subtree").status, 404);
+    // HTTP-level refusals
+    let r = srv.raw(
+        b"POST /add-checkpoint HTTP/1.1\r\nHost: w\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+    );
+    assert_eq!(r.status, 501);
+    let r = srv.raw(
+        b"POST /add-checkpoint HTTP/1.1\r\nHost: w\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab",
+    );
+    assert_eq!(r.status, 400);
+    let r = srv.raw(
+        format!(
+            "POST /add-checkpoint HTTP/1.1\r\nHost: w\r\nContent-Length: {}\r\n\r\n",
+            1 << 20
+        )
+        .as_bytes(),
+    );
+    assert_eq!(r.status, 413);
+    // keep-alive: two requests on one connection
+    let mut s = TcpStream::connect(&srv.addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut rd = BufReader::new(s.try_clone().unwrap());
+    for _ in 0..2 {
+        s.write_all(b"GET /nope HTTP/1.1\r\nHost: w\r\n\r\n")
+            .unwrap();
+        assert_eq!(read_response(&mut rd).unwrap().status, 404);
+    }
+    // nothing above moved the witness past 9
+    assert_eq!(srv.add(0, vec![], &c9).body, b"9\n");
+}
+
+#[test]
+fn a_log_gets_cosigned_through_the_cli_and_the_result_verifies() {
+    let d = tmp("cli");
+    let wk = witness_dir(&d);
+    let vk_file = d.join("witness.vkeys");
+    fs::write(
+        &vk_file,
+        wk.iter().map(|k| k.encode() + "\n").collect::<String>(),
+    )
+    .unwrap();
+    // a real store with a C2SP identity
+    let s = d.join("s");
+    let s = s.to_str().unwrap();
+    ok(LEDGER, &["init", "--store", s]);
+    let log_vk = ok(
+        LEDGER,
+        &["c2sp-init", "--store", s, "--origin", "store.example/log"],
+    );
+    let w = d.join("w");
+    let mut args = vec!["c2sp-add-log", "--dir", w.to_str().unwrap()];
+    args.extend(log_vk.lines());
+    ok(WITNESS, &args);
+    let srv = Server::start(&d, "/witness");
+    let append = |from: u64, to: u64, every: &str| {
+        let ev: String = (from..to)
+            .map(|i| {
+                format!(
+                    "{{\"version\":1,\"tenant_id\":\"t\",\"host_id\":\"h\",\"seq_no\":{i},\
+                     \"agent_time\":{i},\"type\":\"x\",\"severity\":\"info\",\"payload\":\"p{i}\"}}\n"
+                )
+            })
+            .collect();
+        let mut c = Command::new(LEDGER)
+            .args(["append", "--store", s, "--checkpoint-every", every])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(ev.as_bytes()).unwrap();
+        assert!(c.wait().unwrap().success());
+    };
+    let submit = |url: &str| {
+        run(
+            LEDGER,
+            &[
+                "c2sp-witness",
+                "--store",
+                s,
+                "--url",
+                url,
+                "--witness-vkeys",
+                vk_file.to_str().unwrap(),
+            ],
+        )
+    };
+    let url = srv.url("/witness");
+    append(0, 7, "7");
+    let o = submit(&url);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    // the log grows: the client meets a 409 and proves consistency
+    append(7, 40, "33");
+    let o = submit(&url);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let cosigned = d.join("cosigned");
+    fs::write(&cosigned, &o.stdout).unwrap();
+    let mut v = vec!["c2sp".to_string(), cosigned.to_str().unwrap().to_string()];
+    for k in log_vk.lines().chain(
+        wk.iter()
+            .map(Vkey::encode)
+            .collect::<Vec<_>>()
+            .iter()
+            .map(String::as_str),
+    ) {
+        v.extend(["--vkey".to_string(), k.to_string()]);
+    }
+    v.extend(["--quorum".to_string(), "4".to_string()]);
+    let o = run(VERIFY, &v.iter().map(String::as_str).collect::<Vec<_>>());
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    // the wrong prefix, a key the witness does not hold, a dead witness
+    let o = submit(&srv.url(""));
+    assert_eq!(o.status.code(), Some(1));
+    let bad_vk = d.join("bad.vkeys");
+    let other = Vkey::new("witness.example/t", c2sp::COSIG_ED25519, &[7; 32]).unwrap();
+    fs::write(&bad_vk, other.encode() + "\n").unwrap();
+    let o = run(
+        LEDGER,
+        &[
+            "c2sp-witness",
+            "--store",
+            s,
+            "--url",
+            &url,
+            "--witness-vkeys",
+            bad_vk.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(o.status.code(), Some(1));
+    drop(srv);
+    let o = submit(&url);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("NOT COSIGNED"));
+}
+
+#[test]
+fn concurrent_submissions_are_atomic() {
+    let d = tmp("race");
+    witness_dir(&d);
+    let srv = Server::start(&d, "");
+    // 16 clients race to be first with the same checkpoint: exactly one
+    // wins, the others see the size it recorded
+    let c8 = signed(8);
+    let codes: Vec<u16> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..16)
+            .map(|_| sc.spawn(|| srv.add(0, vec![], &c8).status))
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(codes.iter().filter(|&&c| c == 200).count(), 1, "{codes:?}");
+    assert_eq!(codes.iter().filter(|&&c| c == 409).count(), 15, "{codes:?}");
+    // two growths from 8 race: one wins; the loser's old size is stale, so
+    // the witness never moves back to the smaller tree
+    for round in 0..5 {
+        let base = srv.add(0, vec![], &c8).body;
+        let base: u64 = String::from_utf8(base).unwrap().trim().parse().unwrap();
+        let (a, b) = (base as usize + 3 + round, base as usize + 9 + round);
+        let (na, nb) = (signed(a), signed(b));
+        let (pa, pb) = (
+            c2sp::consistency_proof(&leaves(a), base as usize),
+            c2sp::consistency_proof(&leaves(b), base as usize),
+        );
+        let (ra, rb) = std::thread::scope(|sc| {
+            let ha = sc.spawn(|| srv.add(base, pa.clone(), &na).status);
+            let hb = sc.spawn(|| srv.add(base, pb.clone(), &nb).status);
+            (ha.join().unwrap(), hb.join().unwrap())
+        });
+        assert_eq!(
+            [ra, rb].iter().filter(|&&c| c == 200).count(),
+            1,
+            "{ra} {rb}"
+        );
+        let now = srv.add(0, vec![], &c8).body;
+        let won = if ra == 200 { a } else { b };
+        assert_eq!(now, format!("{won}\n").into_bytes());
+    }
+}
+
+#[test]
+fn state_survives_restarts_and_tampering_stops_the_witness() {
+    let d = tmp("restart");
+    witness_dir(&d);
+    {
+        let srv = Server::start(&d, "");
+        assert_eq!(srv.add(0, vec![], &signed(6)).status, 200);
+        // a second server on the same directory is refused
+        let o = run(
+            WITNESS,
+            &[
+                "c2sp-serve",
+                "--dir",
+                d.join("w").to_str().unwrap(),
+                "--listen",
+                "127.0.0.1:0",
+            ],
+        );
+        assert_eq!(o.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&o.stderr).contains("in use"));
+    }
+    {
+        let srv = Server::start(&d, "");
+        assert_eq!(srv.add(0, vec![], &signed(6)).body, b"6\n");
+    }
+    // the state file replaced by the bare log checkpoint (no witness
+    // cosignature): a rollback attempt. The witness refuses to start.
+    let head = d.join("w/c2sp-heads").join(origin_hash(ORIGIN));
+    fs::write(&head, signed(2)).unwrap();
+    let o = run(
+        WITNESS,
+        &[
+            "c2sp-serve",
+            "--dir",
+            d.join("w").to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("cosignature"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+#[test]
+fn witness_cli_refuses_misuse() {
+    let d = tmp("misuse");
+    let w = d.join("w");
+    let w = w.to_str().unwrap();
+    assert_eq!(
+        run(WITNESS, &["c2sp-init", "--dir", w, "--name", "bad name"])
+            .status
+            .code(),
+        Some(1)
+    );
+    ok(WITNESS, &["c2sp-init", "--dir", w, "--name", "w.example/w"]);
+    // keys are never overwritten
+    assert_eq!(
+        run(WITNESS, &["c2sp-init", "--dir", w, "--name", "w.example/w"])
+            .status
+            .code(),
+        Some(1)
+    );
+    // no logs yet: nothing to serve
+    assert_eq!(
+        run(
+            WITNESS,
+            &["c2sp-serve", "--dir", w, "--listen", "127.0.0.1:0"]
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run(WITNESS, &["c2sp-add-log", "--dir", w, "not-a-vkey"])
+            .status
+            .code(),
+        Some(2)
+    );
+    // the witness's own key as a log key
+    let own = ok(WITNESS, &["c2sp-vkeys", "--dir", w]);
+    let own = own.lines().next().unwrap();
+    assert_eq!(
+        run(WITNESS, &["c2sp-add-log", "--dir", w, own])
+            .status
+            .code(),
+        Some(1)
+    );
+    let lk = log().vkeys()[0].encode();
+    ok(WITNESS, &["c2sp-add-log", "--dir", w, &lk]);
+    // the same key twice
+    assert_eq!(
+        run(WITNESS, &["c2sp-add-log", "--dir", w, &lk])
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(
+        run(
+            WITNESS,
+            &[
+                "c2sp-serve",
+                "--dir",
+                w,
+                "--listen",
+                "127.0.0.1:0",
+                "--prefix",
+                "nope"
+            ]
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+}

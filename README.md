@@ -53,6 +53,7 @@ push. Everything else is a design document only.
 | Administration of a running ingest server (register/revoke host, rotate key, checkpoint) over a private local admin socket, no restart | ✅ **MVP** (Unix only) | `shield/ledger-rs` |
 | Log-key rotation: old and new key sign the handover, it is logged, witnesses and `mnz-verify` follow it from the first key; a retired key signing again is proven misuse | ✅ **MVP** (manual, no schedule) | `shield/ledger-rs` |
 | External timestamp anchors (RFC 3161 TSA): tokens over checkpoints in the log and in bundles, checked offline by `mnz-verify` against pinned TSA roots | ✅ **MVP** (manual; no blockchain anchor) | `shield/ledger-rs` |
+| C2SP interop: signed-note checkpoints (Ed25519 + ML-DSA-44) over an RFC 6962 tree, tlog-tiles export, and the tlog-witness protocol both ways (`mnz-ledger c2sp-witness`, `mnz-witness c2sp-serve`); cross-checked in CI against Go `x/mod/sumdb` and torchwood, including its reference `litewitness` | ✅ **MVP** (not yet registered with public witness operators) | `shield/ledger-rs`, [`shield/interop`](shield/interop) |
 | Blockchain anchoring, policy engine, AI analyst, deception grid, dashboard | 📝 Design only | [`shield/docs`](shield/docs) |
 | Honeytokens / deception grid | 📝 Design only | [`shield/docs/DECEPTION.md`](shield/docs/DECEPTION.md) |
 | MNZ-1996-HASH (original hash) | 🔬 Research design only — no code, multi-year | [`crypto/docs`](crypto/docs) |

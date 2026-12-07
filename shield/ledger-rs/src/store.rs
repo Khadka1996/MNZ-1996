@@ -1279,6 +1279,22 @@ impl Store {
         self.c2sp.as_ref().map(LogSigner::vkeys)
     }
 
+    /// RFC 6962 consistency proof between two sizes of this log's C2SP
+    /// tree, for a C2SP witness (`old` <= `new` <= the number of entries).
+    pub fn c2sp_consistency_proof(&self, old: u64, new: u64) -> Result<Vec<Hash>, String> {
+        let leaves = self.ledger.rfc6962_leaves();
+        let (Ok(m), Ok(n)) = (usize::try_from(old), usize::try_from(new)) else {
+            return Err("tree size out of range".into());
+        };
+        if m > n || n > leaves.len() {
+            return Err(format!(
+                "no consistency proof from size {old} to {new}: the log has {} entries",
+                leaves.len()
+            ));
+        }
+        Ok(c2sp::consistency_proof(&leaves[..n], m))
+    }
+
     /// Every C2SP checkpoint, oldest first.
     pub fn c2sp_checkpoints(&self) -> &[StoredC2sp] {
         &self.c2sp_checkpoints

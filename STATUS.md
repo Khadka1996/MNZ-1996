@@ -170,8 +170,11 @@ host-to-auditor pipeline, external time anchors).
    started: signed-note checkpoints (Ed25519 + ML-DSA-44) over a parallel
    RFC 6962 SHA-256 tree, cosignature formats, tlog-tiles export and
    `mnz-verify c2sp`, checked against transparency-dev, Go sumdb and
-   torchwood data, with a Go round trip in CI. Next: the tlog-witness
-   protocol, so existing public witnesses can cosign our logs.
+   torchwood data, with a Go round trip in CI. The tlog-witness protocol
+   is done in both directions: `mnz-ledger c2sp-witness` gets checkpoints
+   cosigned, and `mnz-witness c2sp-serve` is a witness. In CI, torchwood's
+   reference litewitness cosigns our log, and Go's client drives our
+   witness. Next: register with public witness operators (operational).
 2. Formal verification, started: the Merkle checks are proved crash-free
    for every size (Kani, in CI). Next: longer proofs, the encoding and
    the checkpoint progression rules.

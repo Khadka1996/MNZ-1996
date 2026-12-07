@@ -27,11 +27,15 @@ pub mod agent;
 pub mod anchor;
 pub mod c2sp;
 #[cfg(feature = "tools")]
+pub mod c2sp_witness;
+#[cfg(feature = "tools")]
 pub mod cli;
 #[cfg(feature = "tools")]
 pub(crate) mod fsutil;
 #[cfg(feature = "net")]
 pub mod gossipnet;
+#[cfg(feature = "tools")]
+pub mod http1;
 #[cfg(feature = "tools")]
 pub mod keys;
 #[cfg(feature = "net")]
@@ -40,6 +44,7 @@ pub mod net;
 mod proofs;
 #[cfg(feature = "tools")]
 pub mod store;
+pub mod tlog_witness;
 #[cfg(feature = "tools")]
 pub mod witness;
 

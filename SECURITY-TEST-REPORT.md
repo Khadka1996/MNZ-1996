@@ -225,6 +225,32 @@ v1 and v2), plus unit tests in `src/anchor.rs` and `src/bundle.rs`.
 | Reply checked by `mnz-anchor add` against the wrong root | **Refused**, nothing stored |
 | Reply larger than 1 MiB | **Refused** unread (exactly 1 MiB is still parsed) |
 
+### 2h. The C2SP witness protocol (c2sp.org/tlog-witness)
+
+Run by `shield/ledger-rs/tests/c2sp_witness.rs` (real HTTP against
+`mnz-witness c2sp-serve`), the unit tests in `src/tlog_witness.rs` and
+`src/http1.rs`, and in CI by Go's `net/http` client and torchwood's
+reference litewitness (`shield/interop/c2sp-interop.sh`).
+
+| Attack | Outcome |
+|---|---|
+| Checkpoint for the witnessed origin signed by an impostor's keys | **Refused** (403), nothing recorded |
+| Checkpoint whose text was changed after the log signed it | **Refused** (403) |
+| Log that is not configured | **Refused** (404) |
+| Fork: history rewritten, with a consistency proof from the witness's size | **Refused** (422) |
+| Rollback: a smaller tree, or `old` above the checkpoint size | **Refused** (409 / 400) |
+| Same size, different root | **Refused** (422) |
+| Tampered or missing consistency proof; a proof sent from size 0 | **Refused** (422) |
+| 16 clients racing to be first with the same checkpoint | **Exactly one** cosigned; 15 get 409 |
+| Two growths racing from the same size | **Exactly one** wins; the witness never moves back |
+| Witness state file replaced by an older log checkpoint (rollback of the witness itself) | **Witness refuses to start**: every recorded head must carry its own cosignature |
+| Second witness process on the same state directory | **Refused** (lock) |
+| Request smuggling shapes: `Transfer-Encoding`, conflicting `Content-Length`, header folding, space before `:`, two `Host` headers, bare LF | **Refused** (501 / 400) |
+| Oversized head (> 8 KiB), too many headers, body > 64 KiB, > 63 proof lines | **Refused** (431 / 413 / 400) |
+| 3,000 random and mutated request bodies | **No panic**, no state change except by valid requests |
+| Witness cosigns with a key the client did not pin, or not with every pinned key | **Client refuses** (`NOT COSIGNED`), prints nothing |
+| Witness claims a larger tree than the client's checkpoint | **Client refuses**, reports it |
+
 ## 3. Bugs found and fixed
 
 Every fix ships with a regression test, so it cannot silently come back.

@@ -93,6 +93,10 @@ jobs:
         working-directory: shield/ledger-rs
         run: cargo test --locked --test trust_cli -- --nocapture
 
+      - name: C2SP witness protocol over HTTP (status codes, atomicity, restarts)
+        working-directory: shield/ledger-rs
+        run: cargo test --locked --test c2sp_witness -- --nocapture
+
       - name: Agent -> ledger -> witness -> verifier, and attacks on each
         working-directory: shield/ledger-rs
         run: cargo test --locked --test tools
@@ -182,7 +186,7 @@ jobs:
           fi
 
   c2sp-interop:
-    name: C2SP interop with the Go reference code (both directions)
+    name: C2SP interop with the Go reference code (tiles, cosignatures, witness protocol)
     runs-on: ubuntu-latest
     steps:
       - name: Check out
@@ -205,7 +209,7 @@ jobs:
         working-directory: shield/interop/c2sp-go
         run: go mod tidy && go mod verify && cat go.sum
 
-      - name: Go reads, verifies and proves MNZ's tiles; MNZ verifies Go's cosignatures
+      - name: Go reads MNZ's tiles; litewitness cosigns MNZ; Go drives mnz-witness; MNZ verifies Go
         run: ./shield/interop/c2sp-interop.sh
 
   formal-proofs:

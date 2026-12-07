@@ -15,13 +15,17 @@
 //!   mnz-ledger c2sp-vkeys    --store DIR
 //!   mnz-ledger c2sp-checkpoint --store DIR
 //!   mnz-ledger c2sp-export   --store DIR --out DIR
+//!   mnz-ledger c2sp-witness  --store DIR --url URL --witness-vkeys FILE [--timeout SECS]
 //!
 //! C2SP interop (c2sp.org): c2sp-init gives the log a C2SP origin and keys
 //! (Ed25519 + ML-DSA-44, in STORE/c2sp.json); from then on every checkpoint
 //! is also signed as a standard C2SP checkpoint over the RFC 6962 tree.
 //! c2sp-vkeys prints the two verifier keys for C2SP clients; c2sp-export
 //! writes the log as static tlog-tiles (checkpoint, tiles, entry bundles)
-//! for any web server to serve.
+//! for any web server to serve. c2sp-witness gets the latest C2SP checkpoint
+//! cosigned by a C2SP witness (c2sp.org/tlog-witness, e.g. `mnz-witness
+//! c2sp-serve` or litewitness) and prints it with the cosignatures; every
+//! key in FILE (one vkey per line) must have cosigned it.
 //!
 //! With the `--pkcs11-*` options the log's Ed25519 key is generated inside a
 //! PKCS#11 token (HSM) and never leaves it; the PIN is read from
@@ -65,6 +69,7 @@ USAGE:
   mnz-ledger c2sp-vkeys    --store DIR
   mnz-ledger c2sp-checkpoint --store DIR
   mnz-ledger c2sp-export   --store DIR --out DIR
+  mnz-ledger c2sp-witness  --store DIR --url URL --witness-vkeys FILE [--timeout SECS]
 ";
 
 fn die(code: i32, msg: impl std::fmt::Display) -> ! {
@@ -94,6 +99,9 @@ fn main() {
             "pkcs11-key",
             "origin",
             "out",
+            "url",
+            "witness-vkeys",
+            "timeout",
         ],
         &["require-auth"],
     )
@@ -278,6 +286,49 @@ fn main() {
                 "published to {}: {w} files written, {u} already up to date",
                 out.display()
             );
+        }
+        "c2sp-witness" => {
+            use mnz1996_ledger::c2sp::Vkey;
+            use mnz1996_ledger::c2sp_witness::submit;
+            use mnz1996_ledger::http1::Endpoint;
+            let ep = Endpoint::parse(a.req("url").unwrap_or_else(|e| die(2, e)))
+                .unwrap_or_else(|e| die(2, format!("--url: {e}")));
+            let vk_file = a.req("witness-vkeys").unwrap_or_else(|e| die(2, e));
+            let text = std::fs::read_to_string(vk_file)
+                .unwrap_or_else(|e| die(2, format!("{vk_file}: {e}")));
+            let wkeys: Vec<Vkey> = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(Vkey::parse)
+                .collect::<Result<_, _>>()
+                .unwrap_or_else(|e| die(2, format!("{vk_file}: {e}")));
+            if wkeys.is_empty() {
+                die(2, format!("{vk_file}: no witness key"));
+            }
+            let timeout = std::time::Duration::from_secs(num("timeout").unwrap_or(30).max(1));
+            let s = Store::open(dir, false).unwrap_or_else(|e| die(2, e));
+            let note = match s.c2sp_checkpoints().last() {
+                Some(c) => c.note.clone(),
+                None => die(1, "no C2SP checkpoint yet (c2sp-init, then checkpoint)"),
+            };
+            let (cosigned, verified) = submit(
+                &ep,
+                &note,
+                |old, new| s.c2sp_consistency_proof(old, new),
+                &wkeys,
+                timeout,
+            )
+            .unwrap_or_else(|e| die(1, format!("NOT COSIGNED: {e}")));
+            print!("{cosigned}");
+            for v in &verified {
+                eprintln!(
+                    "cosigned by {}+{:08x} at {}",
+                    v.vkey.name,
+                    v.vkey.key_id,
+                    v.timestamp.unwrap_or(0)
+                );
+            }
         }
         other => die(2, format!("unknown command '{other}'\n\n{USAGE}")),
     }

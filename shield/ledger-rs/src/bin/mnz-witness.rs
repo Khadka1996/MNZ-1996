@@ -10,6 +10,15 @@
 //!                                            after every accepted checkpoint)
 //!   mnz-witness gossip   --dir DIR --peer HEAD.json [--proof BUNDLE.json]
 //!
+//! C2SP witness (c2sp.org/tlog-witness), for any C2SP log:
+//!   mnz-witness c2sp-init    --dir DIR --name NAME   (prints the witness vkeys)
+//!   mnz-witness c2sp-vkeys   --dir DIR
+//!   mnz-witness c2sp-add-log --dir DIR VKEY [VKEY ...] (a log's verifier keys)
+//!   mnz-witness c2sp-serve   --dir DIR --listen ADDR [--prefix /PATH]
+//!     POST /add-checkpoint and GET /<origin hash>/checkpoint, plain HTTP
+//!     (every response is a signature clients verify; put TLS in front if
+//!     wanted). State in DIR/c2sp-heads, written before each response.
+//!
 //! With `--pkcs11-*` the witness key is generated inside a PKCS#11 token; the
 //! PIN comes from `MNZ_PKCS11_PIN_FILE` (mode 0600) or `MNZ_PKCS11_PIN`.
 //!
@@ -24,6 +33,8 @@ use std::path::Path;
 use std::process::exit;
 
 use mnz1996_ledger::bundle::{hash32, to_hex, Bundle};
+use mnz1996_ledger::c2sp::Vkey;
+use mnz1996_ledger::c2sp_witness::{serve, Service, WitnessDir};
 use mnz1996_ledger::cli::Args;
 use mnz1996_ledger::witness::{
     check_evidence, Evidence, Gossip, ObserveError, Witness, WitnessHead,
@@ -41,6 +52,12 @@ USAGE:
   mnz-witness check-evidence [FILE|-]
   mnz-witness head     --dir DIR
   mnz-witness gossip   --dir DIR --peer HEAD.json [--proof BUNDLE.json]
+
+  C2SP witness (c2sp.org/tlog-witness):
+  mnz-witness c2sp-init    --dir DIR --name NAME
+  mnz-witness c2sp-vkeys   --dir DIR
+  mnz-witness c2sp-add-log --dir DIR VKEY [VKEY ...]
+  mnz-witness c2sp-serve   --dir DIR --listen ADDR [--prefix /PATH]
 ";
 
 fn die(code: i32, msg: impl std::fmt::Display) -> ! {
@@ -85,6 +102,9 @@ fn main() {
             "pkcs11-module",
             "pkcs11-token",
             "pkcs11-key",
+            "name",
+            "listen",
+            "prefix",
         ],
         &[],
     )
@@ -203,6 +223,68 @@ fn main() {
                 }
                 Err(e) => die(1, format!("NOT PROVEN: {e}")),
             }
+        }
+        "c2sp-init" => {
+            let name = a.req("name").unwrap_or_else(|e| die(2, e));
+            let vkeys = WitnessDir::init(&dir(), name).unwrap_or_else(|e| die(1, e));
+            for v in &vkeys {
+                println!("{}", v.encode());
+            }
+            eprintln!(
+                "C2SP witness {name} created (c2sp-witness.json is secret). Give logs and \
+                 their clients the verifier keys above; add logs with c2sp-add-log."
+            );
+        }
+        "c2sp-vkeys" => {
+            let w = WitnessDir::open(&dir()).unwrap_or_else(|e| die(2, e));
+            for v in w.witness().vkeys() {
+                println!("{}", v.encode());
+            }
+        }
+        "c2sp-add-log" => {
+            let keys: Vec<Vkey> = a
+                .positional
+                .iter()
+                .map(|k| Vkey::parse(k).map_err(|e| format!("{k}: {e}")))
+                .collect::<Result<_, _>>()
+                .unwrap_or_else(|e| die(2, e));
+            if keys.is_empty() {
+                die(2, "give the log's verifier keys");
+            }
+            WitnessDir::add_logs(&dir(), &keys).unwrap_or_else(|e| die(1, e));
+            for k in &keys {
+                eprintln!("added log key {}+{:08x}", k.name, k.key_id);
+            }
+        }
+        "c2sp-serve" => {
+            let listen = a.req("listen").unwrap_or_else(|e| die(2, e));
+            let prefix = a.get("prefix").unwrap_or("");
+            if !(prefix.is_empty() || prefix.starts_with('/'))
+                || prefix.bytes().any(|c| c <= 0x20 || c == b'?' || c == b'#')
+            {
+                die(2, "--prefix must be a path starting with '/'");
+            }
+            let w = WitnessDir::open(&dir()).unwrap_or_else(|e| die(2, e));
+            let name = w.witness().name().to_string();
+            let logs: Vec<String> = w.witness().origins().map(str::to_string).collect();
+            if logs.is_empty() {
+                die(2, "no logs configured (c2sp-add-log)");
+            }
+            let l = std::net::TcpListener::bind(listen)
+                .unwrap_or_else(|e| die(2, format!("{listen}: {e}")));
+            let addr = l.local_addr().unwrap_or_else(|e| die(2, e));
+            eprintln!(
+                "mnz-witness: C2SP witness {name} listening on http://{addr}{} for {} log(s): {}",
+                prefix.trim_end_matches('/'),
+                logs.len(),
+                logs.join(", ")
+            );
+            let svc = std::sync::Arc::new(Service::new(
+                w,
+                prefix,
+                Box::new(|m: &str| eprintln!("mnz-witness: {m}")),
+            ));
+            serve(l, svc).unwrap_or_else(|e| die(2, e));
         }
         "" | "help" => {
             eprint!("{USAGE}");

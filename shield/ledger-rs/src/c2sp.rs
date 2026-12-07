@@ -202,7 +202,7 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 /// ASCII decimal, no sign, no leading zeros ("0" is zero).
-fn parse_decimal(s: &str) -> Result<u64, String> {
+pub(crate) fn parse_decimal(s: &str) -> Result<u64, String> {
     let ok =
         !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) && (s == "0" || !s.starts_with('0'));
     if !ok {
@@ -715,7 +715,7 @@ fn verify_sig(
 /// Verify the signatures of an already-parsed note. Unknown keys are
 /// ignored; a signature from a known key that fails is an error; at least
 /// one known key must verify.
-fn verify_note(
+pub(crate) fn verify_note(
     note: &Note,
     known: &[Vkey],
     cp: Option<&Checkpoint>,

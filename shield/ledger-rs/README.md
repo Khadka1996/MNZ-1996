@@ -547,10 +547,75 @@ Checked against other implementations:
 | RFC 6962 inclusion and consistency proofs | 196 transparency-dev/merkle vectors ([`../testvectors/transparency-dev-merkle`](../testvectors/transparency-dev-merkle)) |
 | Signed-note signing and verifying, key IDs, vkeys | Go `golang.org/x/mod/sumdb/note` test vectors (byte-identical signatures) |
 | ML-DSA-44 keys from seeds, ML-DSA-44 cosignatures | torchwood v0.11.0 litewitness data ([`../testvectors/torchwood`](../testvectors/torchwood)) and Wycheproof |
+| Witness protocol, both directions | `shield/interop/c2sp-interop.sh`: torchwood's litewitness cosigns MNZ checkpoints; Go's HTTP client drives `mnz-witness c2sp-serve` (see below) |
 | Tiles, both directions | `shield/interop/c2sp-interop.sh` (CI job `c2sp-interop`): Go reads MNZ's tiles, checks every entry, proves inclusion of every entry and consistency from an older checkpoint, and cosigns; `mnz-verify c2sp` checks Go's Ed25519 and ML-DSA-44 cosignatures; tampered tiles, entries and checkpoints are refused |
 
-Not done yet: the tlog-witness HTTP protocol (submitting checkpoints to public
-witnesses) and tlog-witness cosignature collection by `mnz-witness`.
+#### Witnessing over HTTP: c2sp.org/tlog-witness
+
+Both sides of the witness protocol, so an MNZ-1996 log can be cosigned by
+any C2SP witness and `mnz-witness` can cosign any C2SP log:
+
+```sh
+# the witness (any machine): keys, the logs it accepts, then serve
+mnz-witness c2sp-init    --dir w/ --name witness.example/w > witness.vkeys
+mnz-witness c2sp-add-log --dir w/ $(mnz-ledger c2sp-vkeys --store log/)
+mnz-witness c2sp-serve   --dir w/ --listen 0.0.0.0:7380 [--prefix /PATH]
+
+# the log: get its latest C2SP checkpoint cosigned, check it, publish it
+mnz-ledger c2sp-witness --store log/ --url http://witness.example:7380 \
+    --witness-vkeys witness.vkeys > cosigned
+mnz-verify c2sp cosigned --vkey LOG-VKEY ... --vkey WITNESS-VKEY ... --quorum 4
+```
+
+- **Server** (`POST /add-checkpoint`, `GET /<sha256(origin)>/checkpoint`):
+  every answer the spec assigns. 404 is an unknown log; 403 means no valid
+  signature from the log's keys, or a known key's signature fails. 400 is
+  a malformed request or old size > size. 409 is a stale old size (body:
+  the size held, `text/x.tlog.size`). 422 is a proof that fails, a root
+  that differs at the same size, or a non-empty proof from size 0. 200
+  returns the cosignature lines.
+- **Cosignatures:** the witness cosigns with ML-DSA-44 (as the spec
+  recommends) and Ed25519, both under its name.
+- **Persistence:** the size check, the write of the new tree head
+  (`c2sp-heads/`, written atomically) and the in-memory update happen
+  under one lock, and the write happens before the response, as the spec
+  requires.
+- **Restarts:** on start every recorded head must verify under the log's
+  keys and carry the witness's own cosignature, so a state file swapped
+  for an older checkpoint (a rollback) stops the witness. One process per
+  directory (lock file).
+- **Client:** `c2sp-witness` sends `old 0`. On a 409 it proves
+  consistency from the size the witness holds and sends again. It refuses
+  if the witness holds a larger tree. Every key in `--witness-vkeys` must
+  have cosigned, and the cosignatures are verified before anything is
+  printed.
+- **HTTP:** a small strict HTTP/1.1 subset on the standard library
+  (`src/http1.rs`). Bodies use `Content-Length` only (`Transfer-Encoding`
+  is refused with 501). It also refuses conflicting lengths, header line
+  folding, whitespace before a header's colon, and anything but exactly
+  one `Host`. Heads are capped at 8 KiB and request bodies at 64 KiB.
+  Keep-alive and `Expect: 100-continue` are supported.
+- **No TLS:** plain HTTP, as litewitness uses. The client verifies every
+  cosignature, so integrity does not rest on the transport. Put a TLS
+  proxy in front if wanted.
+- **Not implemented:** the optional `sign-subtree` endpoint (answered 404,
+  which the spec allows).
+- **Extension lines:** a checkpoint with extension lines is refused with
+  400 before anything is recorded, because ML-DSA-44 cosignatures do not
+  cover them.
+
+Checked against the reference: in CI, torchwood v0.11.0's `litewitness`
+(run with `liteagent` and `witnessctl`, pinned in `go.mod`) cosigns an
+MNZ-1996 log twice, at first contact and after a 409 and a consistency
+proof. Go's `net/http` client, with `tlog.ProveTree` proofs, drives
+`mnz-witness c2sp-serve` through 200, 409, 422, 400, 403, 404 and the
+monitoring endpoint, and verifies every cosignature with
+`x/mod/sumdb/note` and torchwood. `tests/c2sp_witness.rs` covers the same
+over real HTTP, plus 16 clients racing (exactly one wins), racing
+growths (never a rollback), restarts and a tampered state file.
+
+Not done: registering MNZ-1996 logs with the operators of public witness
+networks. That is an operational step; the protocol is ready for it.
 
 ### Honest limits of these MVPs
 
