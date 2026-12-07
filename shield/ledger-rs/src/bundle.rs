@@ -1047,7 +1047,7 @@ pub fn sample_bundle(tamper: bool) -> Bundle {
     // inclusion proof for seq#2 (the data export)
     let idx = 2usize;
     let leaves = led.leaves();
-    let proof = crate::inclusion_proof(&leaves, idx);
+    let proof = crate::inclusion_proof(leaves, idx);
 
     let mut wcp = WireCheckpoint::from_checkpoint(&signed.checkpoint);
     if tamper {
@@ -1157,7 +1157,7 @@ mod tests {
                 tree_size: leaves.len(),
                 event: Some(WireEvent::from(&led.events()[2])),
                 leaf: None,
-                proof: crate::inclusion_proof(&leaves, 2)
+                proof: crate::inclusion_proof(leaves, 2)
                     .iter()
                     .map(|h| to_hex(h))
                     .collect(),

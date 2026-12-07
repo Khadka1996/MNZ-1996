@@ -45,10 +45,9 @@ use crate::fsutil::{
 };
 use crate::keys::{generate_pkcs11, new_seed_hex, parse_seed, KeySource, LazyKey, Pkcs11Ref};
 use crate::{
-    agent_signing_bytes, check_progression_with, consistency_proof, inclusion_proof, merkle_root,
-    verify_agent_sig, verify_witness_sig, Checkpoint, Event, Hash, HybridCheckpointSigner,
-    HybridSignedCheckpoint, KeyRotation, KeySchedule, Ledger, SeqAnomalyKind, AGENT_KEY_EVENT,
-    ALG_HYBRID_ED25519_MLDSA65,
+    agent_signing_bytes, check_progression_with, verify_agent_sig, verify_witness_sig, Checkpoint,
+    Event, Hash, HybridCheckpointSigner, HybridSignedCheckpoint, KeyRotation, KeySchedule, Ledger,
+    SeqAnomalyKind, AGENT_KEY_EVENT, ALG_HYBRID_ED25519_MLDSA65,
 };
 
 /// Tenant and host id of events the ledger writes itself. Ids starting
@@ -1230,7 +1229,7 @@ impl Store {
         let c2 = match &self.c2sp {
             Some(log) => {
                 let n = usize::try_from(signed.checkpoint.size).map_err(|_| "size overflow")?;
-                let root = c2sp::merkle_root(&self.ledger.rfc6962_leaves()[..n]);
+                let root = self.ledger.rfc6962_root_at(n);
                 let note = log
                     .sign(signed.checkpoint.size, root, ts)
                     .map_err(|e| format!("signing the C2SP checkpoint failed: {e}"))?;
@@ -1292,7 +1291,7 @@ impl Store {
                 leaves.len()
             ));
         }
-        Ok(c2sp::consistency_proof(&leaves[..n], m))
+        Ok(self.ledger.rfc6962_consistency_proof(m, n))
     }
 
     /// Every C2SP checkpoint, oldest first.
@@ -1331,7 +1330,7 @@ impl Store {
                 format!("{} is not a checkpoint of this log: {e}", cp_path.display())
             })?;
             let n = usize::try_from(cp.size).unwrap_or(usize::MAX);
-            if n > leaves.len() || c2sp::merkle_root(&leaves[..n]) != cp.root {
+            if n > leaves.len() || self.ledger.rfc6962_root_at(n) != cp.root {
                 return Err(format!(
                     "{} holds a tree of size {} that this log does not contain: refusing to overwrite it",
                     cp_path.display(),
@@ -1413,8 +1412,6 @@ impl Store {
         if size > self.ledger.size() {
             return Err("the store is shorter than the checkpoint (truncated?)".into());
         }
-        let leaves = self.ledger.leaves();
-        let leaves = &leaves[..size];
         let inclusion = match index {
             None => None,
             Some(i) => {
@@ -1429,7 +1426,9 @@ impl Store {
                     tree_size: size,
                     event: Some(self.records[i].event.clone()),
                     leaf: None,
-                    proof: inclusion_proof(leaves, i)
+                    proof: self
+                        .ledger
+                        .inclusion_proof_at(i, size)
                         .iter()
                         .map(|h| to_hex(h))
                         .collect(),
@@ -1447,8 +1446,10 @@ impl Store {
                 }
                 Some(WireConsistency {
                     old_size: m as u64,
-                    old_root: to_hex(&merkle_root(&leaves[..m])),
-                    proof: consistency_proof(leaves, m)
+                    old_root: to_hex(&self.ledger.root_at(m)),
+                    proof: self
+                        .ledger
+                        .consistency_proof_between(m, size)
                         .iter()
                         .map(|h| to_hex(h))
                         .collect(),
@@ -1627,7 +1628,7 @@ impl Store {
             }
             match usize::try_from(cp.size) {
                 Ok(n) if n <= leaves.len() => {
-                    if merkle_root(&leaves[..n]) != cp.root {
+                    if self.ledger.root_at(n) != cp.root {
                         r.problems.push(format!(
                             "checkpoint {c}: the first {n} stored events do not match its root (events edited, removed or reordered)"
                         ));
@@ -1645,7 +1646,7 @@ impl Store {
             if let Some(p) = &prev {
                 let proof = match (usize::try_from(p.size), usize::try_from(cp.size)) {
                     (Ok(m), Ok(n)) if m <= n && n <= leaves.len() => {
-                        consistency_proof(&leaves[..n], m)
+                        self.ledger.consistency_proof_between(m, n)
                     }
                     _ => Vec::new(),
                 };
@@ -1765,7 +1766,7 @@ impl Store {
             }
             match usize::try_from(cp.size) {
                 Ok(n) if n <= leaves.len() => {
-                    if c2sp::merkle_root(&leaves[..n]) != cp.root {
+                    if self.ledger.rfc6962_root_at(n) != cp.root {
                         r.problems.push(format!(
                             "C2SP checkpoint {c}: the first {n} stored events do not match its RFC 6962 root"
                         ));

@@ -45,6 +45,7 @@ mod proofs;
 #[cfg(feature = "tools")]
 pub mod store;
 pub mod tlog_witness;
+mod tree;
 #[cfg(feature = "tools")]
 pub mod witness;
 
@@ -379,18 +380,54 @@ pub struct SeqAnomaly {
 }
 
 // ---------------- the append-only ledger ----------------
-#[derive(Default)]
+/// The events, plus everything derived from them kept up to date on
+/// append, so checkpoints and proofs never rehash the log: the SHA3-256
+/// tree, the RFC 6962 SHA-256 tree kept alongside it for C2SP, and the
+/// chain tip after every prefix. Each event is encoded and hashed once.
 pub struct Ledger {
     events: Vec<Event>,
+    sha3: tree::Tree<Sha3Tree>,
+    rfc6962: tree::Tree<c2sp::Rfc6962>,
+    /// `tips[k]` is the chain tip over the first k events.
+    tips: Vec<Hash>,
+}
+
+impl Default for Ledger {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Ledger {
     pub fn new() -> Self {
-        Self { events: Vec::new() }
+        Self {
+            events: Vec::new(),
+            sha3: tree::Tree::default(),
+            rfc6962: tree::Tree::default(),
+            tips: vec![sha3(&[DOMAIN_EVENT])], // genesis
+        }
+    }
+
+    /// A ledger over these events, everything derived recomputed from them.
+    pub fn from_events(events: Vec<Event>) -> Self {
+        let mut l = Self::new();
+        for e in events {
+            l.append(e);
+        }
+        l
     }
 
     pub fn append(&mut self, e: Event) {
+        let c = e.canonical();
+        self.sha3.push(sha3(&[DOMAIN_LEAF, &c])); // = e.leaf_hash()
+        self.rfc6962.push(c2sp::leaf_hash(&c));
+        let tip = sha3(&[DOMAIN_EVENT, self.chain_tip_ref(), &c]);
+        self.tips.push(tip);
         self.events.push(e);
+    }
+
+    fn chain_tip_ref(&self) -> &Hash {
+        self.tips.last().expect("genesis tip")
     }
 
     pub fn events(&self) -> &[Event] {
@@ -401,45 +438,60 @@ impl Ledger {
         self.events.len()
     }
 
-    pub fn leaves(&self) -> Vec<Hash> {
-        self.events.iter().map(Event::leaf_hash).collect()
+    /// SHA3-256 leaf hashes, one per event.
+    pub fn leaves(&self) -> &[Hash] {
+        self.sha3.leaves()
     }
 
     /// Leaves of the standard RFC 6962 SHA-256 tree kept alongside the
     /// SHA3-256 tree for C2SP interoperability: each entry is the event's
     /// canonical encoding, the same bytes the SHA3 leaf hashes.
-    pub fn rfc6962_leaves(&self) -> Vec<Hash> {
-        self.events
-            .iter()
-            .map(|e| c2sp::leaf_hash(&e.canonical()))
-            .collect()
+    pub fn rfc6962_leaves(&self) -> &[Hash] {
+        self.rfc6962.leaves()
     }
 
     pub fn root(&self) -> Hash {
-        merkle_root(&self.leaves())
+        self.sha3.root(self.size())
     }
 
-    /// per-host hash chain tip over events in order.
+    /// Root of the SHA3-256 tree over the first `size` events.
+    /// Panics if `size` is larger than the ledger.
+    pub fn root_at(&self, size: usize) -> Hash {
+        self.sha3.root(size)
+    }
+
+    /// Audit path for event `i` in the tree of the first `size` events.
+    /// Panics unless `i < size <= self.size()`.
+    pub fn inclusion_proof_at(&self, i: usize, size: usize) -> Vec<Hash> {
+        self.sha3.inclusion_proof(i, size)
+    }
+
+    /// Consistency proof from the first `m` to the first `n` events.
+    /// Panics unless `m <= n <= self.size()`.
+    pub fn consistency_proof_between(&self, m: usize, n: usize) -> Vec<Hash> {
+        self.sha3.consistency_proof(m, n)
+    }
+
+    /// Root of the RFC 6962 SHA-256 tree over the first `size` events.
+    pub fn rfc6962_root_at(&self, size: usize) -> Hash {
+        self.rfc6962.root(size)
+    }
+
+    /// RFC 6962 SHA-256 consistency proof from `m` to `n` events.
+    pub fn rfc6962_consistency_proof(&self, m: usize, n: usize) -> Vec<Hash> {
+        self.rfc6962.consistency_proof(m, n)
+    }
+
+    /// Hash chain tip over all events in order.
     pub fn chain_tip(&self) -> Hash {
-        let mut tip = sha3(&[DOMAIN_EVENT]); // genesis
-        for e in &self.events {
-            tip = sha3(&[DOMAIN_EVENT, &tip, &e.canonical()]);
-        }
-        tip
+        *self.chain_tip_ref()
     }
 
     /// Chain tip after each prefix: element k is the tip over the first k
     /// events (element 0 is the genesis tip). Lets a verifier check many
     /// stored checkpoints in one pass.
-    pub fn chain_tips(&self) -> Vec<Hash> {
-        let mut tip = sha3(&[DOMAIN_EVENT]);
-        let mut out = Vec::with_capacity(self.events.len() + 1);
-        out.push(tip);
-        for e in &self.events {
-            tip = sha3(&[DOMAIN_EVENT, &tip, &e.canonical()]);
-            out.push(tip);
-        }
-        out
+    pub fn chain_tips(&self) -> &[Hash] {
+        &self.tips
     }
 
     pub fn seqs(&self) -> Vec<u64> {
@@ -490,7 +542,7 @@ impl Ledger {
 
     /// RFC 6962 proof that the first `old_size` entries are unchanged.
     pub fn consistency_proof(&self, old_size: usize) -> Vec<Hash> {
-        consistency_proof(&self.leaves(), old_size)
+        self.sha3.consistency_proof(old_size, self.size())
     }
 
     /// Append-only check against an auditor's stored `(old_size, old_root)`.
@@ -1410,11 +1462,11 @@ mod tests {
         let leaves = led.leaves();
         // every honest leaf verifies
         for i in 0..leaves.len() {
-            let p = inclusion_proof(&leaves, i);
+            let p = inclusion_proof(leaves, i);
             assert!(verify_inclusion(&leaves[i], i, leaves.len(), &p, &root));
         }
         // a forged proof node fails
-        let mut p = inclusion_proof(&leaves, 2);
+        let mut p = inclusion_proof(leaves, 2);
         p[0][0] ^= 0x01;
         assert!(!verify_inclusion(&leaves[2], 2, leaves.len(), &p, &root));
     }
@@ -1427,10 +1479,10 @@ mod tests {
             led.append(ev(i, "auth.login", "info", "ok"));
         }
         let good = led.root();
-        let mut bad = led.events[3].clone();
-        bad.payload = "tampered".into();
-        led.events[3] = bad;
-        assert_ne!(led.root(), good);
+        // an auditor rebuilds the tree from the stored (edited) events
+        let mut events = led.events().to_vec();
+        events[3].payload = "tampered".into();
+        assert_ne!(Ledger::from_events(events).root(), good);
     }
 
     #[test]
@@ -1440,8 +1492,9 @@ mod tests {
             led.append(ev(i, "auth.login", "info", "ok"));
         }
         let good_tip = led.chain_tip();
-        led.events.swap(2, 4);
-        assert_ne!(led.chain_tip(), good_tip);
+        let mut events = led.events().to_vec();
+        events.swap(2, 4);
+        assert_ne!(Ledger::from_events(events).chain_tip(), good_tip);
     }
 
     // ---- Ed25519 checkpoint signing ----
@@ -1804,7 +1857,7 @@ mod tests {
         }
         let leaves = led.leaves();
         let root = led.root();
-        let p = inclusion_proof(&leaves, 2);
+        let p = inclusion_proof(leaves, 2);
         assert!(verify_inclusion(&leaves[2], 2, 3, &p, &root));
         // the same proof must NOT verify for an index outside the tree
         assert!(!verify_inclusion(&leaves[2], 10, 3, &p, &root));
@@ -1849,7 +1902,7 @@ mod tests {
             assert_eq!(hx(&led.chain_tip()), s(&case["chain_tip"]), "tip n={n}");
             let leaves = led.leaves();
             for i in 0..n {
-                let got: Vec<String> = inclusion_proof(&leaves, i).iter().map(hx).collect();
+                let got: Vec<String> = inclusion_proof(leaves, i).iter().map(hx).collect();
                 let exp: Vec<String> = case["proofs"][i]
                     .as_array()
                     .unwrap()
@@ -1863,7 +1916,7 @@ mod tests {
             for cj in cons {
                 let m = u(&cj["old_size"]) as usize;
                 assert_eq!(hx(&merkle_root(&leaves[..m])), s(&cj["old_root"]));
-                let got: Vec<String> = consistency_proof(&leaves, m).iter().map(hx).collect();
+                let got: Vec<String> = consistency_proof(leaves, m).iter().map(hx).collect();
                 let exp: Vec<String> = cj["proof"].as_array().unwrap().iter().map(s).collect();
                 assert_eq!(got, exp, "consistency proof m={m} n={n}");
                 assert!(led.consistency_ok(m, &merkle_root(&leaves[..m])));

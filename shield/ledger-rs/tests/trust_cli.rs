@@ -75,7 +75,7 @@ fn attacker_bundle(self_pin: bool) -> String {
             tree_size: leaves.len(),
             event: Some(WireEvent::from(&led.events()[2])),
             leaf: None,
-            proof: inclusion_proof(&leaves, 2)
+            proof: inclusion_proof(leaves, 2)
                 .iter()
                 .map(|h| to_hex(h))
                 .collect(),
@@ -83,7 +83,7 @@ fn attacker_bundle(self_pin: bool) -> String {
         consistency: Some(WireConsistency {
             old_size: 2,
             old_root: to_hex(&merkle_root(&leaves[..2])),
-            proof: consistency_proof(&leaves, 2)
+            proof: consistency_proof(leaves, 2)
                 .iter()
                 .map(|h| to_hex(h))
                 .collect(),
