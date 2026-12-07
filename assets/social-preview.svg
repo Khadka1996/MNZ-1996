@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-label="MNZ-1996 — provable security infrastructure">
+  <!-- GitHub social preview (1280x640). Same palette and mountains as
+       banner.svg. Rendered to social-preview.png; text stays inside an
+       80 px margin, so crops on other sites keep it. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1020"/>
+      <stop offset="0.55" stop-color="#101a3a"/>
+      <stop offset="1" stop-color="#0a2540"/>
+    </linearGradient>
+    <linearGradient id="ice" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#e8f4ff"/>
+      <stop offset="1" stop-color="#8fb7e0"/>
+    </linearGradient>
+    <linearGradient id="peak" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5b8bd4"/>
+      <stop offset="1" stop-color="#20345e"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1280" height="640" fill="url(#bg)"/>
+
+  <!-- subtle grid -->
+  <g stroke="#1b2a52" stroke-width="1" opacity="0.5">
+    <line x1="0" y1="160" x2="1280" y2="160"/>
+    <line x1="0" y1="320" x2="1280" y2="320"/>
+    <line x1="0" y1="480" x2="1280" y2="480"/>
+  </g>
+
+  <!-- small Merkle tree, top right -->
+  <g stroke="#3a5a9a" stroke-width="2" fill="none" opacity="0.8">
+    <line x1="1080" y1="110" x2="1020" y2="170"/>
+    <line x1="1080" y1="110" x2="1140" y2="170"/>
+    <line x1="1020" y1="170" x2="990" y2="225"/>
+    <line x1="1020" y1="170" x2="1050" y2="225"/>
+    <line x1="1140" y1="170" x2="1110" y2="225"/>
+    <line x1="1140" y1="170" x2="1170" y2="225"/>
+  </g>
+  <g fill="#13203f" stroke="#5b8bd4" stroke-width="2">
+    <circle cx="1080" cy="110" r="11" fill="#f0b429" stroke="#f0b429"/>
+    <circle cx="1020" cy="170" r="9"/>
+    <circle cx="1140" cy="170" r="9"/>
+    <circle cx="990" cy="225" r="7"/>
+    <circle cx="1050" cy="225" r="7"/>
+    <circle cx="1110" cy="225" r="7"/>
+    <circle cx="1170" cy="225" r="7"/>
+  </g>
+
+  <!-- mountain range -->
+  <polygon points="820,640 960,380 1030,460 1110,300 1280,560 1280,640" fill="url(#peak)" opacity="0.9"/>
+  <polygon points="660,640 830,420 950,530 1040,440 1170,640" fill="url(#peak)"/>
+  <!-- snow caps -->
+  <polygon points="1110,300 1078,346 1100,348 1088,366 1134,366 1110,300" fill="url(#ice)"/>
+  <polygon points="830,420 802,462 821,462 812,479 862,479 830,420" fill="url(#ice)"/>
+
+  <!-- wordmark -->
+  <text x="80" y="250" font-family="Segoe UI, Helvetica, Arial, Liberation Sans, DejaVu Sans, sans-serif" font-size="124" font-weight="700" fill="#f4f8ff" letter-spacing="5">MNZ-1996</text>
+  <text x="86" y="312" font-family="Segoe UI, Helvetica, Arial, Liberation Sans, DejaVu Sans, sans-serif" font-size="36" font-weight="400" fill="#9db7e8">Provable security infrastructure</text>
+
+  <!-- what it is: only things built and tested (see STATUS.md) -->
+  <g font-family="Segoe UI, Helvetica, Arial, Liberation Sans, DejaVu Sans, sans-serif" font-size="22" fill="#cfe0ff">
+    <rect x="86" y="356" width="268" height="44" rx="22" fill="#13203f" stroke="#3a5a9a"/>
+    <text x="110" y="385">Tamper-evident ledger</text>
+    <rect x="368" y="356" width="262" height="44" rx="22" fill="#13203f" stroke="#3a5a9a"/>
+    <text x="392" y="385">Post-quantum signed</text>
+    <rect x="86" y="414" width="268" height="44" rx="22" fill="#13203f" stroke="#3a5a9a"/>
+    <text x="110" y="443">C2SP witness interop</text>
+    <rect x="368" y="414" width="262" height="44" rx="22" fill="#13203f" stroke="#3a5a9a"/>
+    <text x="392" y="443">Proved with Kani</text>
+  </g>
+
+  <!-- status pill -->
+  <rect x="86" y="510" width="420" height="46" rx="23" fill="#13203f" stroke="#3a5a9a"/>
+  <circle cx="114" cy="533" r="8" fill="#f0b429"/>
+  <text x="134" y="541" font-family="Segoe UI, Helvetica, Arial, Liberation Sans, DejaVu Sans, sans-serif" font-size="21" fill="#cfe0ff">EXPERIMENTAL — not for production</text>
+</svg>
