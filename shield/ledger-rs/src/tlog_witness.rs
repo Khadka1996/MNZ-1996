@@ -279,52 +279,19 @@ impl TlogWitness {
         // no signature from a known key, is 403
         let verified: Vec<Verified> =
             verify_note(&note, keys, Some(&cp)).map_err(|e| Reply::text(403, e))?;
-        if req.old_size > cp.size {
-            return Err(Reply::text(
-                400,
-                format!(
-                    "old size {} is larger than the checkpoint size {}",
-                    req.old_size, cp.size
-                ),
-            ));
-        }
-        let empty = c2sp::merkle_root(&[]);
         let (known_size, known_root) = self
             .heads
             .get(&cp.origin)
-            .map_or((0, empty), |h| (h.size, h.root));
-        if req.old_size != known_size {
-            return Err(Reply {
-                status: 409,
-                content_type: SIZE_CONTENT_TYPE,
-                body: format!("{known_size}\n").into_bytes(),
-            });
-        }
-        if cp.size == 0 && cp.root != empty {
-            return Err(Reply::text(
-                422,
-                "a tree of size 0 must have the empty root",
-            ));
-        }
-        if req.old_size == 0 {
-            if !req.proof.is_empty() {
-                return Err(Reply::text(422, "the proof from size 0 must be empty"));
-            }
-        } else {
-            let sizes = (usize::try_from(req.old_size), usize::try_from(cp.size));
-            let (Ok(m), Ok(n)) = sizes else {
-                return Err(Reply::text(422, "tree size out of range"));
-            };
-            if !c2sp::verify_consistency(m, n, &known_root, &cp.root, &req.proof) {
-                return Err(Reply::text(
-                    422,
-                    format!(
-                        "the checkpoint does not extend the tree of size {known_size} this \
-                         witness cosigned: consistency proof invalid"
-                    ),
-                ));
-            }
-        }
+            .map_or((0, c2sp::merkle_root(&[])), |h| (h.size, h.root));
+        check_progression(
+            known_size,
+            &known_root,
+            req.old_size,
+            cp.size,
+            &cp.root,
+            &req.proof,
+        )
+        .map_err(|r| r.reply(known_size, req.old_size, cp.size))?;
         if !cp.extensions.is_empty()
             && self
                 .vkeys()
@@ -394,6 +361,92 @@ impl TlogWitness {
                     body: h.note.clone().into_bytes(),
                 },
             )
+    }
+}
+
+// ============================ the progression rules ============================
+
+/// Why a checkpoint cannot follow the tree head a witness holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// 400: the old size is larger than the checkpoint's size
+    OldAboveSize,
+    /// 409: the old size is not the size the witness holds
+    Stale,
+    /// 422: a tree of size 0 whose root is not the empty-tree hash
+    BadEmptyRoot,
+    /// 422: a non-empty proof from size 0
+    ProofFromZero,
+    /// 422: the consistency proof does not verify
+    Inconsistent,
+}
+
+impl Refusal {
+    fn reply(self, known: u64, old: u64, size: u64) -> Reply {
+        match self {
+            Refusal::OldAboveSize => Reply::text(
+                400,
+                format!("old size {old} is larger than the checkpoint size {size}"),
+            ),
+            Refusal::Stale => Reply {
+                status: 409,
+                content_type: SIZE_CONTENT_TYPE,
+                body: format!("{known}\n").into_bytes(),
+            },
+            Refusal::BadEmptyRoot => Reply::text(422, "a tree of size 0 must have the empty root"),
+            Refusal::ProofFromZero => Reply::text(422, "the proof from size 0 must be empty"),
+            Refusal::Inconsistent => Reply::text(
+                422,
+                format!(
+                    "the checkpoint does not extend the tree of size {known} this witness \
+                     cosigned: consistency proof invalid"
+                ),
+            ),
+        }
+    }
+}
+
+/// The tree-head rules of c2sp.org/tlog-witness, after the signatures:
+/// may a witness holding (`known_size`, `known_root`) cosign a checkpoint
+/// (`size`, `root`) sent with `old` and `proof`? The checks run in the
+/// order the spec lists them.
+///
+/// Proved with Kani for every input (`src/proofs.rs`): an accepted
+/// checkpoint never shrinks the tree, never changes the root at the same
+/// size, and a size-0 tree always has the empty root; each refusal is the
+/// one the spec assigns.
+pub fn check_progression(
+    known_size: u64,
+    known_root: &Hash,
+    old: u64,
+    size: u64,
+    root: &Hash,
+    proof: &[Hash],
+) -> Result<(), Refusal> {
+    if old > size {
+        return Err(Refusal::OldAboveSize);
+    }
+    if old != known_size {
+        return Err(Refusal::Stale);
+    }
+    let empty = c2sp::merkle_root(&[]);
+    if size == 0 && *root != empty {
+        return Err(Refusal::BadEmptyRoot);
+    }
+    if old == 0 {
+        return if proof.is_empty() {
+            Ok(())
+        } else {
+            Err(Refusal::ProofFromZero)
+        };
+    }
+    let (Ok(m), Ok(n)) = (usize::try_from(old), usize::try_from(size)) else {
+        return Err(Refusal::Inconsistent);
+    };
+    if c2sp::verify_consistency(m, n, known_root, root, proof) {
+        Ok(())
+    } else {
+        Err(Refusal::Inconsistent)
     }
 }
 

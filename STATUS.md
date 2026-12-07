@@ -175,9 +175,19 @@ host-to-auditor pipeline, external time anchors).
    cosigned, and `mnz-witness c2sp-serve` is a witness. In CI, torchwood's
    reference litewitness cosigns our log, and Go's client drives our
    witness. Next: register with public witness operators (operational).
-2. Formal verification, started: the Merkle checks are proved crash-free
-   for every size (Kani, in CI). Next: longer proofs, the encoding and
-   the checkpoint progression rules.
+2. Formal verification (Kani, in CI): the Merkle checks are proved
+   crash-free for every size, and the following are proved for every
+   input:
+   - the checkpoint chain rules (no rollback, no fork, equivocation
+     always named);
+   - the offline-evidence rule (exact);
+   - the C2SP witness's size and root rules;
+   - canonical size encoding;
+   - the building blocks of the signed encodings read back exactly
+     (that the encoders are these blocks in order is tested, not proved).
+
+   The chain proof found and closed a gap (bug 24). Next: proofs over
+   longer Merkle paths and a refinement proof of the tree against a model.
 3. Reproducible release builds with signed SLSA provenance.
 4. Scale: tile storage benchmarks at millions of events per day.
 5. ML-DSA in the HSM once a PKCS#11 3.2 token runs in CI, agent keys in a

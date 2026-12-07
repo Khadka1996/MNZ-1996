@@ -96,10 +96,22 @@ inputs:
 | The split point of the tree is a power of two, below *n* and at least *n*/2 | every tree size *n* > 1 (all of `usize`) |
 | `verify_inclusion` never panics, overflows or loops; an index outside the tree is always refused | every index, every tree size, every proof of up to 3 hashes |
 | `verify_consistency` never panics, overflows or loops; truncation (*m* > *n*), a non-empty proof for the empty tree and two roots for one size are always refused | every *m*, every *n*, every proof of up to 3 hashes |
+| **Checkpoint chain** (`check_progression`): an accepted successor has the same key, a larger counter, a tree at least as large, a time no earlier and, over the same tree, the same root and chain tip; one counter with two contents is always equivocation | every pair of checkpoints (all counters, sizes, times; every equality pattern of key, root and tip), every proof of up to 3 hashes |
+| **Offline evidence** (`contradiction`): names a contradiction **exactly** when the signed fields of two same-key checkpoints cannot both come from one honest append-only log, whichever order they are given in | every pair of checkpoints |
+| **C2SP witness** (`tlog_witness::check_progression`): an accepted checkpoint builds on the size the witness holds, never shrinks the tree, never changes the root at the same size, keeps the empty root at size 0; each refusal is the status code the spec assigns (400, 409, 422) in its order | every known size, old size and new size (all of `u64`), every equality pattern of the roots, every proof of up to 3 hashes |
+| **Sizes as text** (`c2sp::decimal`): accepts only canonical decimal (1 to 20 digits, no sign, space or leading zero), never panics or overflows, so no size has two encodings | every input |
+| **Signed encodings are injective** (building blocks): an 8-byte number, a length-prefixed string and a 32-byte hash, appended after existing bytes, leave those bytes unchanged and are read back exactly by one reader, so two different values never share an encoding. That `Event::canonical` and `signing_bytes` are these blocks in field order is **tested, not proved** (`encodings_decode_field_by_field`: all 243 text-length combinations, algorithm names of 0 to 40 bytes); the one-piece proof needs over 3 GB | every number and hash (all 32 bytes free), strings of 0, 1, 2 and 4 bytes after 0 or 3 bytes |
 
-The path these functions take depends only on indices, sizes and proof
-lengths, never on hash values, so the proofs replace SHA3-256 with a cheap
-stand-in. That the proofs the log produces verify (completeness) is
+The path these functions take depends only on indices, sizes, proof
+lengths and whether two hashes are equal, never on hash contents, so the
+proofs replace SHA3-256 and SHA-256 with a cheap stand-in and let each
+hash field range over three distinct values (every equality pattern).
+
+The checkpoint-chain proof found a real gap: `check_progression` accepted
+a successor over the same tree with a different chain tip (the tip hashes
+the same events as the root, so it cannot honestly differ). The witness
+already caught this through `contradiction`, which it runs first; the rule
+itself is now fixed (security report, bug 24). That the proofs the log produces verify (completeness) is
 covered by exhaustive tests with the real hash instead: inclusion for every
 tree up to 40 entries, consistency up to 48.
 
@@ -113,7 +125,8 @@ cargo kani --no-default-features --lib -Z stubbing -Z unstable-options \
   --cbmc-args --unwindset memcmp.0:33
 ```
 
-The proofs run in CI on every push. They need about 2 GB of memory.
+The proofs run in CI on every push (about 6 minutes). The largest needs
+about 2 GB of memory.
 
 ## Dependency policy
 

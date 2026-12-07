@@ -34,7 +34,7 @@ pub mod cli;
 pub(crate) mod fsutil;
 #[cfg(feature = "net")]
 pub mod gossipnet;
-#[cfg(feature = "tools")]
+#[cfg(any(feature = "tools", kani))]
 pub mod http1;
 #[cfg(feature = "tools")]
 pub mod keys;
@@ -93,7 +93,15 @@ pub struct Event {
 
 impl Event {
     pub fn canonical(&self) -> Vec<u8> {
-        let mut b = Vec::new();
+        // sized once: no reallocation (also keeps the Kani proof small)
+        let text = [
+            &self.tenant_id,
+            &self.host_id,
+            &self.event_type,
+            &self.severity,
+            &self.payload,
+        ];
+        let mut b = Vec::with_capacity(4 * 8 + text.iter().map(|t| 8 + t.len()).sum::<usize>());
         put_u64(&mut b, self.version);
         put_lp(&mut b, self.tenant_id.as_bytes());
         put_lp(&mut b, self.host_id.as_bytes());
@@ -544,7 +552,8 @@ impl Checkpoint {
     /// Canonical, length-prefixed encoding — the exact bytes that get signed
     /// (prefixed with the domain tag).
     pub fn signing_bytes(&self) -> Vec<u8> {
-        let mut b = Vec::new();
+        // sized once: no reallocation (also keeps the Kani proof small)
+        let mut b = Vec::with_capacity(DOMAIN_CKPT.len() + 5 * 8 + self.alg.len() + 3 * 32);
         b.extend_from_slice(DOMAIN_CKPT);
         put_u64(&mut b, self.version);
         put_lp(&mut b, self.alg.as_bytes());
@@ -1065,7 +1074,8 @@ pub enum ProgressionError {
     /// Not signed by the key in force at that counter (a different key with
     /// no rotation to it, or a retired key after its handover).
     KeyChanged,
-    /// The consistency proof does not show the old tree is a prefix.
+    /// The consistency proof does not show the old tree is a prefix, or
+    /// a checkpoint over the same tree commits to a different chain tip.
     NotAppendOnly,
 }
 
@@ -1109,6 +1119,11 @@ pub fn check_progression_with(
     if next.timestamp < prev.timestamp {
         return Err(ProgressionError::TimeWentBackwards);
     }
+    // the chain tip is a hash over the same events as the root: over the
+    // same tree it cannot differ (found by the Kani proof in src/proofs.rs)
+    if next.size == prev.size && next.chain_tip != prev.chain_tip {
+        return Err(ProgressionError::NotAppendOnly);
+    }
     let (Ok(m), Ok(n)) = (usize::try_from(prev.size), usize::try_from(next.size)) else {
         return Err(ProgressionError::NotAppendOnly);
     };
@@ -1116,6 +1131,35 @@ pub fn check_progression_with(
         return Err(ProgressionError::NotAppendOnly);
     }
     Ok(())
+}
+
+/// If two checkpoints signed by the same key contradict each other, name the
+/// contradiction. Order does not matter. Proved with Kani (`src/proofs.rs`):
+/// it names a contradiction exactly when the signed fields alone show the
+/// two cannot both come from one honest append-only log, and gives the
+/// same answer in either order.
+pub fn contradiction(a: &Checkpoint, b: &Checkpoint) -> Option<&'static str> {
+    if a.key_id != b.key_id {
+        return None;
+    }
+    let (lo, hi) = if a.counter <= b.counter {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    if lo.counter == hi.counter && lo != hi {
+        return Some("equivocation"); // two different checkpoints with one number
+    }
+    if lo.size == hi.size && (lo.root != hi.root || lo.chain_tip != hi.chain_tip) {
+        return Some("fork"); // two different trees of the same size
+    }
+    if hi.size < lo.size {
+        return Some("truncation"); // a later checkpoint over a smaller tree
+    }
+    if hi.timestamp < lo.timestamp {
+        return Some("time-reversal");
+    }
+    None
 }
 
 // ================== agent event signatures (forward-secure epochs) ==================
@@ -1206,6 +1250,78 @@ pub fn verify_witness_sig(public_key: &[u8], cp: &Checkpoint, sig: &[u8]) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The step of the encoding proof that Kani does not cover (see the
+    /// signed-encodings section of src/proofs.rs): both encoders are their
+    /// building blocks in field order. An independent reader recovers every
+    /// field, for every combination of text lengths 0 to 2 in the five
+    /// event fields (243) and algorithm names of 0 to 40 bytes.
+    #[test]
+    fn encodings_decode_field_by_field() {
+        fn take<'a>(b: &mut &'a [u8], n: usize) -> &'a [u8] {
+            let (x, rest) = b.split_at(n);
+            *b = rest;
+            x
+        }
+        fn num(b: &mut &[u8]) -> u64 {
+            u64::from_be_bytes(take(b, 8).try_into().unwrap())
+        }
+        fn text<'a>(b: &mut &'a [u8]) -> &'a [u8] {
+            let n = usize::try_from(num(b)).unwrap();
+            take(b, n)
+        }
+        let s = |n: usize, c: u8| String::from_utf8(vec![c; n]).unwrap();
+        for pattern in 0..243usize {
+            let len = |i: u32| pattern / 3usize.pow(i) % 3;
+            let e = Event {
+                version: 1 + pattern as u64,
+                tenant_id: s(len(0), b't'),
+                host_id: s(len(1), b'h'),
+                seq_no: u64::MAX - pattern as u64,
+                agent_time: 7,
+                ingest_time: 1 << 40,
+                event_type: s(len(2), b'e'),
+                severity: s(len(3), b's'),
+                payload: s(len(4), b'p'),
+            };
+            let bytes = e.canonical();
+            let b = &mut &bytes[..];
+            assert_eq!(num(b), e.version);
+            assert_eq!(text(b), e.tenant_id.as_bytes());
+            assert_eq!(text(b), e.host_id.as_bytes());
+            assert_eq!(num(b), e.seq_no);
+            assert_eq!(num(b), e.agent_time);
+            assert_eq!(num(b), e.ingest_time);
+            assert_eq!(text(b), e.event_type.as_bytes());
+            assert_eq!(text(b), e.severity.as_bytes());
+            assert_eq!(text(b), e.payload.as_bytes());
+            assert!(b.is_empty(), "pattern {pattern}");
+        }
+        for n in 0..=40 {
+            let c = Checkpoint {
+                version: n as u64,
+                alg: s(n, b'a'),
+                key_id: [1; 32],
+                counter: 2,
+                size: u64::MAX,
+                root: [3; 32],
+                chain_tip: [4; 32],
+                timestamp: 5,
+            };
+            let bytes = c.signing_bytes();
+            let b = &mut &bytes[..];
+            assert_eq!(take(b, DOMAIN_CKPT.len()), DOMAIN_CKPT);
+            assert_eq!(num(b), c.version);
+            assert_eq!(text(b), c.alg.as_bytes());
+            assert_eq!(take(b, 32), c.key_id);
+            assert_eq!(num(b), c.counter);
+            assert_eq!(num(b), c.size);
+            assert_eq!(take(b, 32), c.root);
+            assert_eq!(take(b, 32), c.chain_tip);
+            assert_eq!(num(b), c.timestamp);
+            assert!(b.is_empty(), "alg length {n}");
+        }
+    }
 
     fn ev(i: u64, typ: &str, sev: &str, pl: &str) -> Event {
         Event {
@@ -1519,6 +1635,14 @@ mod tests {
         // no new events but a new checkpoint (e.g. hourly): fine
         let c3 = signer.sign(led.checkpoint_hybrid(3, 300)).checkpoint;
         assert_eq!(check_progression(&c2, &c3, &[]), Ok(()));
+        // same tree, same root, a different chain tip: two histories
+        let mut tip = c3.clone();
+        tip.counter += 1;
+        tip.chain_tip[0] ^= 1;
+        assert_eq!(
+            check_progression(&c3, &tip, &[]),
+            Err(ProgressionError::NotAppendOnly)
+        );
 
         // rollback: presenting the older checkpoint as the newer one
         assert_eq!(

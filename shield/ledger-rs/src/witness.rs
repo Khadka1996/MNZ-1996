@@ -92,31 +92,7 @@ pub enum ObserveError {
     Misbehaviour(Box<Evidence>),
 }
 
-/// If two checkpoints signed by the same key contradict each other, name the
-/// contradiction. Order does not matter.
-pub fn contradiction(a: &Checkpoint, b: &Checkpoint) -> Option<&'static str> {
-    if a.key_id != b.key_id {
-        return None;
-    }
-    let (lo, hi) = if a.counter <= b.counter {
-        (a, b)
-    } else {
-        (b, a)
-    };
-    if lo.counter == hi.counter && lo != hi {
-        return Some("equivocation"); // two different checkpoints with one number
-    }
-    if lo.size == hi.size && (lo.root != hi.root || lo.chain_tip != hi.chain_tip) {
-        return Some("fork"); // two different trees of the same size
-    }
-    if hi.size < lo.size {
-        return Some("truncation"); // a later checkpoint over a smaller tree
-    }
-    if hi.timestamp < lo.timestamp {
-        return Some("time-reversal");
-    }
-    None
-}
+pub use crate::contradiction;
 
 /// Check evidence offline: every statement carries valid signatures by the
 /// named log key, and they contradict each other. Returns the kind.

@@ -201,14 +201,26 @@ pub fn valid_name(name: &str) -> bool {
             .any(|c| c.is_whitespace() || c == '+' || (c as u32) < 0x20)
 }
 
-/// ASCII decimal, no sign, no leading zeros ("0" is zero).
+/// ASCII decimal, no sign, no leading zeros ("0" is zero). At most 20
+/// digits (u64::MAX has 20), checked first, so every size has exactly one
+/// accepted encoding (proved for every input in `src/proofs.rs`).
 pub(crate) fn parse_decimal(s: &str) -> Result<u64, String> {
-    let ok =
-        !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) && (s == "0" || !s.starts_with('0'));
-    if !ok {
-        return Err(format!("not a canonical decimal: {s:?}"));
+    decimal(s.as_bytes()).ok_or_else(|| format!("not a canonical decimal below 2^64: {s:?}"))
+}
+
+/// [`parse_decimal`] on bytes: the digits folded with overflow checks.
+pub(crate) fn decimal(b: &[u8]) -> Option<u64> {
+    if b.is_empty() || b.len() > 20 || (b.len() > 1 && b[0] == b'0') {
+        return None;
     }
-    s.parse().map_err(|_| format!("number out of range: {s}"))
+    let mut v: u64 = 0;
+    for &c in b {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add(u64::from(c - b'0'))?;
+    }
+    Some(v)
 }
 
 // =============================== signed notes ===============================
@@ -777,6 +789,34 @@ pub fn open_checkpoint(b: &[u8], known: &[Vkey]) -> Result<(Checkpoint, Vec<Veri
 mod tests {
     use super::*;
     use crate::SeedSigner;
+
+    #[test]
+    fn decimal_values_match_the_standard_parser() {
+        let mut values = vec![0, 1, 9, 10, 99, 100, u64::MAX / 10, u64::MAX - 1, u64::MAX];
+        values.extend((0..64).map(|i| 1u64 << i));
+        values.extend((0..20).map(|i| 10u64.pow(i)));
+        for v in values {
+            let s = v.to_string();
+            assert_eq!(decimal(s.as_bytes()), Some(v), "{s}");
+            assert_eq!(s.parse::<u64>().ok(), Some(v));
+        }
+        for bad in [
+            "",
+            "00",
+            "01",
+            "-1",
+            "+1",
+            " 1",
+            "1 ",
+            "1a",
+            "18446744073709551616",
+            "99999999999999999999",
+            "000000000000000000001",
+            "١",
+        ] {
+            assert_eq!(decimal(bad.as_bytes()), None, "{bad:?}");
+        }
+    }
 
     fn h(s: &str) -> Vec<u8> {
         (0..s.len())
