@@ -23,7 +23,6 @@
 
 use std::path::Path;
 
-use base64ct::{Base64Unpadded, Encoding};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
 
@@ -233,7 +232,8 @@ pub fn forms(text: &str) -> Vec<String> {
     out
 }
 
-/// `%41`, `\\x41`, `\\u0041` and `\\/` decoded once; None if there are none.
+/// Escapes such as `%41`, `\x41`, `\u0041`, `\n` and `\/` decoded once; None
+/// if there are none.
 fn unescape(text: &str) -> Option<String> {
     let b = text.as_bytes();
     let hex = |from: usize, n: usize| {
@@ -250,6 +250,11 @@ fn unescape(text: &str) -> Option<String> {
             (b'\\', Some(b'x')) => (hex(i + 2, 2), 4),
             (b'\\', Some(b'u')) => (hex(i + 2, 4), 6),
             (b'\\', Some(&c @ (b'/' | b'"' | b'\\'))) => (Some(u32::from(c)), 2),
+            (b'\\', Some(b'n')) => (Some(0x0a), 2),
+            (b'\\', Some(b't')) => (Some(0x09), 2),
+            (b'\\', Some(b'r')) => (Some(0x0d), 2),
+            (b'\\', Some(b'b')) => (Some(0x08), 2),
+            (b'\\', Some(b'f')) => (Some(0x0c), 2),
             _ => (None, 1),
         };
         match code {
@@ -271,19 +276,41 @@ fn unescape(text: &str) -> Option<String> {
     changed.then(|| String::from_utf8_lossy(&out).into_owned())
 }
 
-/// What follows each `Basic ` in `text`, decoded.
+/// What follows each `Basic` in `text`, decoded.
 fn basic_logins(text: &str) -> Vec<String> {
     let lower = text.to_ascii_lowercase();
     lower
-        .match_indices("basic ")
+        .match_indices("basic")
         .filter_map(|(i, m)| {
             let rest = &text[i + m.len()..];
-            let is_base64 = |c: char| c.is_ascii_alphanumeric() || c == '+' || c == '/';
-            let end = rest.find(|c| !is_base64(c)).unwrap_or(rest.len());
-            let raw = Base64Unpadded::decode_vec(&rest[..end]).ok()?;
-            Some(String::from_utf8_lossy(&raw).into_owned())
+            let login = rest.trim_start_matches([' ', '\t']);
+            (login.len() < rest.len()).then(|| loose_base64(login))
         })
         .collect()
+}
+
+/// The base64 at the start of `text`, read as generously as any server does:
+/// either alphabet, with or without padding, leftover bits ignored. (The
+/// strict decoder used for signatures would let a login through unread.)
+fn loose_base64(text: &str) -> String {
+    let (mut out, mut bits, mut n) = (Vec::new(), 0u32, 0);
+    for c in text.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => break,
+        };
+        bits = bits << 6 | u32::from(v);
+        n += 6;
+        if n >= 8 {
+            n -= 8;
+            out.push((bits >> n) as u8);
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The decoys of a store (`decoys.json`, mode 0600).
@@ -387,8 +414,27 @@ mod tests {
         let user = Decoy::new(Kind::AdminUser, "x", Some("svc-root1"))
             .unwrap()
             .0;
+        for c in ["n", "t", "r", "b", "f"] {
+            let line = format!(r#"{{"log":"failed for\{c}svc-root1\{c}"}}"#);
+            assert!(user.found_in(&line), "{line}");
+        }
         assert!(user.found_in("user=%20svc-root1%20"));
         assert!(!user.found_in("user=%61svc-root1"));
+    }
+
+    /// What servers accept as a basic login, though it is not canonical.
+    #[test]
+    fn loose_basic_logins_are_read() {
+        let key = Decoy::new(Kind::ApiKey, "x", Some("key_ab+/9")).unwrap().0;
+        for hit in [
+            "Authorization: Basic   YXBwOmtleV9hYisvOQ==",
+            "Authorization: Basic\tYXBwOmtleV9hYisvOQ==",
+            "Authorization: Basic YXBwOmtleV9hYisvOR==", // stray last bits
+            "Basic Pj4_OmtleV9hYisvOQ",                  // URL-safe alphabet
+            "Basic Basic YXBwOmtleV9hYisvOQ",
+        ] {
+            assert!(key.found_in(hit), "{hit}");
+        }
     }
 
     proptest::proptest! {

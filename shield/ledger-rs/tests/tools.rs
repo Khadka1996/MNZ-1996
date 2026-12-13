@@ -742,7 +742,29 @@ fn a_bot_walking_the_decoys_is_always_seen() {
         assert_eq!((code(&o), out.lines().count()), (1, 5), "{out}{err}");
         assert_eq!(err.matches("not watched").count(), 5, "{err}");
     }
-    // nor does a list emptied before anything was touched
+    // an alert owed from a crash reaches whoever opens the store next,
+    // whatever the command
+    let owed = World::new("decoys-owed");
+    let new = ["decoy-new", "--store", p(&owed.store), "--kind", "api-key"];
+    let bait = ok(LEDGER, &[&new[..], &["--label", "x"]].concat(), None);
+    owed.log_lines(&[bait.trim()]);
+    assert!(owed.ship().contains("DECOY TOUCHED"));
+    let log = fs::read_to_string(owed.events_file()).unwrap();
+    let keep: String = log
+        .split_inclusive('\n')
+        .take_while(|l| !l.contains("ledger.decoy-touched"))
+        .collect();
+    assert!(keep.len() < log.len());
+    fs::write(owed.events_file(), keep).unwrap();
+    fs::write(owed.store.join("checkpoints.jsonl"), "").unwrap();
+    for told in [true, false] {
+        let o = run(LEDGER, &["checkpoint", "--store", p(&owed.store)], None);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(err.contains("DECOY TOUCHED"), told, "{err}");
+    }
+    let _ = fs::remove_dir_all(&owed.base);
+
+    // a list emptied before anything was touched is noticed as well
     let quiet = World::new("decoys-quiet");
     let new = ["decoy-new", "--store", p(&quiet.store), "--kind", "api-key"];
     ok(LEDGER, &[&new[..], &["--label", "x"]].concat(), None);

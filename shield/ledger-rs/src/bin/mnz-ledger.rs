@@ -421,6 +421,17 @@ fn warn_decoys(s: &Store) -> bool {
     !s.decoy_notes().is_empty()
 }
 
+/// Open the store for writing. That also logs decoy alerts owed from a
+/// crash, which the operator must hear about whatever the command is.
+fn open_to_write(dir: &Path) -> Store {
+    let mut s = Store::open(dir, true).unwrap_or_else(|e| die(2, e));
+    warn_decoys(&s);
+    for a in s.take_alerts() {
+        eprintln!("mnz-ledger: {a}");
+    }
+    s
+}
+
 fn print_pubkey(s: &Store) {
     let v = admin::pubkey_json(s);
     println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -438,7 +449,7 @@ fn run_admin(dir: &Path, req: AdminRequest) {
         Ok(None) => {}
         Err(e) => die(2, e),
     }
-    let mut s = Store::open(dir, true).unwrap_or_else(|e| die(2, e));
+    let mut s = open_to_write(dir);
     finish(admin::apply(&mut s, &req));
 }
 
@@ -471,11 +482,7 @@ fn read_all(src: &str) -> String {
 /// Stream JSON lines from stdin into the store. Each accepted event is on
 /// disk (fsync) before the next line is read.
 fn append(dir: &Path, require_auth: bool, every: u64) {
-    let mut s = Store::open(dir, true).unwrap_or_else(|e| die(2, e));
-    warn_decoys(&s);
-    for a in s.take_alerts() {
-        eprintln!("{a}");
-    }
+    let mut s = open_to_write(dir);
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
     let (mut ok, mut dup, mut rej, mut gaps, mut since) = (0u64, 0u64, 0u64, 0u64, 0u64);
