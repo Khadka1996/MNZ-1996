@@ -141,5 +141,6 @@ name = "scale"
 required-features = ["tools"]
 
 [lints.rust]
+unsafe_code = "forbid"
 # `cargo kani` sets cfg(kani) for the formal proofs in src/proofs.rs.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

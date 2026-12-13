@@ -1,0 +1,34 @@
+name: Bug
+description: Something does not work, or does not do what the documentation says
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **If this could let someone change a log unnoticed, forge a signature or proof, or read a key, stop here** and follow the [security policy](https://github.com/Khadka1996/MNZ-1996/security/policy) instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The exact commands and their output. Remove keys, host names and log contents you do not want to be public.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Release or commit (`git rev-parse HEAD`)
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: Linux distribution, processor, `rustc --version` if you built it

@@ -1,0 +1,17 @@
+name: A claim that does not hold
+description: The documentation promises something the code or the tests do not support
+labels: [documentation]
+body:
+  - type: input
+    id: where
+    attributes:
+      label: Where is the claim?
+      description: File and line, or a link
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why does it not hold?
+    validations:
+      required: true

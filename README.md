@@ -201,6 +201,11 @@ snapshot) with no server and no network.
 
 ---
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Security flaws go through
+[SECURITY.md](SECURITY.md), never a public issue.
+
 ## License
 
 Dual-licensed under **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE)) **or MIT**
