@@ -12,6 +12,9 @@
 //!   mnz-ledger verify-store  --store DIR
 //!   mnz-ledger silence       --store DIR --max-silence SECS [--now UNIX]
 //!   mnz-ledger clock         --store DIR [--max-skew SECS] [--max-delay SECS]
+//!   mnz-ledger decoy-new     --store DIR --kind KIND --label TEXT [--value TEXT]
+//!   mnz-ledger decoys        --store DIR
+//!   mnz-ledger decoy-touches --store DIR
 //!   mnz-ledger c2sp-init     --store DIR --origin NAME [--pkcs11-module LIB --pkcs11-token LABEL --pkcs11-key LABEL]
 //!   mnz-ledger c2sp-vkeys    --store DIR
 //!   mnz-ledger c2sp-checkpoint --store DIR
@@ -50,6 +53,7 @@ use std::process::exit;
 
 use mnz1996_ledger::admin::{self, AdminPkcs11, AdminReply, AdminRequest};
 use mnz1996_ledger::cli::Args;
+use mnz1996_ledger::decoy::Kind;
 use mnz1996_ledger::store::{ClockFault, Outcome, Store, StoredCosig, MAX_LINE};
 
 const USAGE: &str = "mnz-ledger — persistent tamper-evident log
@@ -67,6 +71,10 @@ USAGE:
   mnz-ledger verify-store  --store DIR
   mnz-ledger silence       --store DIR --max-silence SECS [--now UNIX]
   mnz-ledger clock         --store DIR [--max-skew SECS] [--max-delay SECS]
+  mnz-ledger decoy-new     --store DIR --kind KIND --label TEXT [--value TEXT]
+                           (KIND: api-key, cloud-key, db-record, admin-user, config-file)
+  mnz-ledger decoys        --store DIR
+  mnz-ledger decoy-touches --store DIR
   mnz-ledger c2sp-init     --store DIR --origin NAME [--pkcs11-module LIB --pkcs11-token LABEL --pkcs11-key LABEL]
   mnz-ledger c2sp-vkeys    --store DIR
   mnz-ledger c2sp-checkpoint --store DIR
@@ -96,6 +104,9 @@ fn main() {
             "max-silence",
             "max-skew",
             "max-delay",
+            "kind",
+            "label",
+            "value",
             "now",
             "reason",
             "pkcs11-module",
@@ -265,6 +276,37 @@ fn main() {
             }
             eprintln!("every clock within {skew}s, every event within {delay}s");
         }
+        "decoy-new" => {
+            let get = |n: &str| a.req(n).unwrap_or_else(|e| die(2, e));
+            run_admin(
+                dir,
+                AdminRequest::NewDecoy {
+                    kind: Kind::parse(get("kind")).unwrap_or_else(|e| die(2, e)),
+                    label: get("label").into(),
+                    value: a.get("value").map(String::from),
+                },
+            )
+        }
+        "decoys" => {
+            let s = Store::open(dir, false).unwrap_or_else(|e| die(2, e));
+            for d in s.decoys() {
+                println!("{d}");
+            }
+        }
+        "decoy-touches" => {
+            let s = Store::open(dir, false).unwrap_or_else(|e| die(2, e));
+            let found = s.decoy_touches().unwrap_or_else(|e| die(2, e));
+            for t in &found {
+                println!(
+                    "TOUCHED {} by {}/{}: {} event(s), first {}",
+                    t.decoy, t.tenant_id, t.host_id, t.events, t.first
+                );
+            }
+            if !found.is_empty() {
+                exit(1);
+            }
+            eprintln!("none of the {} decoys was touched", s.decoys().len());
+        }
         "c2sp-init" => {
             let hsm = match (
                 a.get("pkcs11-module"),
@@ -393,7 +435,9 @@ fn finish(r: AdminReply) {
     if !r.ok {
         die(1, r.message);
     }
-    if let Some(out) = &r.output {
+    if let Some(serde_json::Value::String(text)) = &r.output {
+        print!("{text}");
+    } else if let Some(out) = &r.output {
         println!("{}", serde_json::to_string_pretty(out).unwrap_or_default());
     }
     eprintln!("{}", r.message);
@@ -443,7 +487,11 @@ fn append(dir: &Path, require_auth: bool, every: u64) {
         if line.trim().is_empty() {
             continue;
         }
-        match s.submit(line, require_auth).unwrap_or_else(|e| die(2, e)) {
+        let outcome = s.submit(line, require_auth).unwrap_or_else(|e| die(2, e));
+        for a in s.take_alerts() {
+            eprintln!("line {lineno}: {a}");
+        }
+        match outcome {
             Outcome::Accepted { gap } => {
                 ok += 1;
                 since += 1;

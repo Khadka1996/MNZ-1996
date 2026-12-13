@@ -17,7 +17,7 @@ signing (`mnz-agent`), network ingest over mutual TLS (`mnz-ingest`,
 that gossip with each other (`mnz-witness`), log/witness keys in a
 PKCS#11 HSM, and log-key rotation that witnesses and verifiers follow.
 RFC 3161 timestamp anchors are built too. Everything else in the design
-(blockchain anchoring, policy engine, deception grid, AI analyst, dashboard, and the whole crypto pillar)
+(blockchain anchoring, policy engine, most of the deception grid, AI analyst, dashboard, and the whole crypto pillar)
 does not exist as code yet.
 
 ## MNZ-1996-SHIELD
@@ -53,7 +53,7 @@ does not exist as code yet.
 | Policy engine with tiers 0–3, OPA/Rego or Cedar (ARCHITECTURE) | ❌ |
 | Executor, ~10 allowlisted actions, auto-revert (ARCHITECTURE) | ❌ |
 | Human approvals with hardware keys, two-person rule | ❌ |
-| Deception grid, 5 honeytoken types, beacons, tarpits, PoW challenges (DECEPTION) | ❌ |
+| Deception grid, 5 honeytoken types, beacons, tarpits, PoW challenges (DECEPTION) | 🟡 **honeytokens** of all five types (`mnz-ledger decoy-new`): matched where the log is kept, committed to in the log when made, every touch logged and reported; found only where their text reaches the log; ❌ beacons, tarpits, PoW challenges |
 | Behavioral fingerprinting (JA4) against IP spoofing (DECEPTION, G2) | ❌ |
 | Dashboard, Next.js, display-only | ❌ |
 | Key management: HSM/KMS, rotation, revocation list, key-transparency log, FROST 3-of-5 root (KEY-MANAGEMENT) | 🟡 log and witness Ed25519 keys in a PKCS#11 HSM (tested with SoftHSM2; ML-DSA half still a file); agent epoch-key rotation; host enrolment and client-certificate (CRL) revocation; **log-key rotation** (`rotate-key`: old + new key sign the handover, logged and sealed by the old key's last checkpoint, followed by witnesses and `mnz-verify`, retired-key use and conflicting rotations provable); ❌ scheduled rotation, key-transparency log, FROST root |
@@ -90,7 +90,8 @@ does not exist as code yet.
 | Goal | Status |
 |---|---|
 | G1 Tamper-evident | 🟡 ledger, agent signatures, several witnesses with gossip, RFC 3161 timestamp anchors done; no blockchain anchor |
-| G2 Anti-spoofing · G3 Deception · G4 AI-resistant · G5 Containment | ❌ |
+| G3 Deception | 🟡 honeytokens: 100% of touches found, no false alarm, on simulated traffic |
+| G2 Anti-spoofing · G4 AI-resistant · G5 Containment | ❌ |
 | G6 Shield survives attacks on itself | 🟡 ledger, verifier, agent-impersonation, split-view and rollback rows |
 | G7 Crypto correctness | 🟡 Wycheproof and dudect done; no independent audit |
 | G8 Supply chain | 🟡 pinned + audited; reproducible builds; signed SLSA provenance (built to meet Level 3, not assessed); CycloneDX SBOM |
@@ -197,6 +198,6 @@ host-to-auditor pipeline, external time anchors).
    memory beyond ~10 million events.
 5. ML-DSA in the HSM once a PKCS#11 3.2 token runs in CI, agent keys in a
    TPM.
-6. Then Month 2 onward: honeytokens, detection, policy engine. An
-   independent security audit needs an outside firm; it cannot be done
-   in-house.
+6. Then Month 2 onward: honeytokens (done as an MVP), detection, policy
+   engine. An independent security audit needs an outside firm; it cannot
+   be done in-house.

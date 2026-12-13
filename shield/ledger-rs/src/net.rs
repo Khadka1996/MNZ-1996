@@ -491,6 +491,9 @@ fn writer(mut store: Store, jobs: mpsc::Receiver<Work>, cfg: IngestConfig, log: 
             if let Ok(Outcome::Rejected(r)) = &out {
                 log(&format!("rejected: {r}"));
             }
+            for a in store.take_alerts() {
+                log(&a);
+            }
             if let Err(e) = &out {
                 log(&format!("STORAGE ERROR: {e}"));
             }
@@ -812,9 +815,6 @@ pub fn serve(
         let (tls, log, every) = (tls.clone(), log.clone(), cfg.reload_interval);
         std::thread::spawn(move || reloader(files, tls, every, move |m| log(m)));
     }
-    if let Some(r) = ready {
-        let _ = r.send(addr);
-    }
     let (jtx, jrx) = mpsc::channel::<Work>();
     #[cfg(unix)]
     {
@@ -830,6 +830,10 @@ pub fn serve(
         let cfg = cfg.clone();
         let log = log.clone();
         std::thread::spawn(move || writer(store, jrx, cfg, move |m| log(m)));
+    }
+    // last: whoever waits for this may use the admin socket too
+    if let Some(r) = ready {
+        let _ = r.send(addr);
     }
     let waiting = Arc::new(Waiting::default());
     let hosts = Arc::new(Hosts::default());

@@ -11,7 +11,7 @@ checkable claims are what make developers depend on a repo.
 |---|---|---|---|
 | G1 | **Tamper-evident:** no attacker rewrites, deletes, or reorders history undetected | Public tamper suite runs every category-19 attack → each must be *detected*. A miss = red CI = fail. | 🟡 Ledger-level: 12/12 in CI, incl. RFC 6962 consistency proofs. Rows needing the agent/witnesses not built yet. |
 | G2 | **Defeats IP / location spoofing for auth** | 10k rotating spoofed IPs with no valid key → 0 access. Behavioral fingerprint still clusters them as one actor. | ❌ Not built |
-| G3 | **Deception:** any touch of a decoy = high-confidence alert | Automated bot walks the decoy grid → 100% detection, 0 false positives on legitimate traffic. | ❌ Not built |
+| G3 | **Deception:** any touch of a decoy = high-confidence alert | Automated bot walks the decoy grid → 100% detection, 0 false positives on legitimate traffic. | 🟡 Honeytokens built; the test passes with the real binaries on simulated traffic. Nobody has run them on a live system yet; beacons and tarpits not built |
 | G4 | **AI-attack resistant** (prompt injection, log poisoning, fabricated evidence) | garak + our injection corpus → AI never gains authority and never cites non-existent evidence. | ❌ Not built |
 | G5 | **Fast containment** of automated attacks | Measure time-to-detect / time-to-contain under simulated bot attack → seconds for reversible (tier 0–1) actions. | ❌ Not built |
 | G6 | **Shield survives attacks on itself** (the "multiple shields") | Every row of the category-19 table (THREAT-MODEL §19) has a passing test. | 🟡 Ledger/proof/checkpoint/verifier rows only |

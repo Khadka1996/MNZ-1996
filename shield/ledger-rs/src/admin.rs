@@ -2,7 +2,7 @@
 //!
 //! The ingest server holds the store's write lock. Instead of stopping it,
 //! `mnz-ledger` sends its write commands (register or revoke a host, rotate
-//! the log key, sign a checkpoint) over a local Unix socket,
+//! the log key, make a decoy, sign a checkpoint) over a local Unix socket,
 //! `STORE/admin/admin.sock`, and the server's single writer applies them
 //! between events, so admin changes and events never interleave.
 //!
@@ -19,6 +19,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::bundle::to_hex;
+use crate::decoy::Kind;
 use crate::store::Store;
 
 /// Longest accepted request line.
@@ -41,6 +42,12 @@ pub enum AdminRequest {
     RotateKey {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pkcs11: Option<AdminPkcs11>,
+    },
+    NewDecoy {
+        kind: Kind,
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
     },
     // a struct variant: serde ignores deny_unknown_fields on unit variants
     Checkpoint {},
@@ -142,6 +149,12 @@ pub fn apply(s: &mut Store, req: &AdminRequest) -> AdminReply {
                     ),
                     Some(pubkey_json(s)),
                 ),
+                Err(e) => AdminReply::fail(e),
+            }
+        }
+        AdminRequest::NewDecoy { kind, label, value } => {
+            match s.new_decoy(*kind, label, value.as_deref()) {
+                Ok((d, plant)) => AdminReply::ok(format!("watching decoy {d}"), Some(plant.into())),
                 Err(e) => AdminReply::fail(e),
             }
         }

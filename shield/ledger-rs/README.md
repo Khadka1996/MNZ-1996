@@ -358,6 +358,40 @@ The witness keeps **every** checkpoint it accepted (`history.jsonl`, checked
 on start), so the log cannot later re-sign an old counter with different
 content without being caught.
 
+#### Honeytokens: fake credentials that report their use
+
+`mnz-ledger decoy-new` makes a credential or record that opens nothing and
+belongs to nobody, and prints the text to plant. Nobody has a reason to use
+it, so whoever does found it where they had no business looking.
+
+```bash
+mnz-ledger decoy-new --store log/ --kind config-file --label "web-1:/srv/old/.env" > bait.env
+mnz-ledger decoys    --store log/          # what is watched, without the values
+mnz-ledger decoy-touches --store log/      # every use in the whole log; exit 1 if any
+```
+
+Kinds: `api-key`, `cloud-key`, `db-record` (the id of a customer who does not
+exist), `admin-user`, `config-file` (a database login and an API key).
+`--value` uses a text of yours for the kinds with one value, for example a key
+in your own format.
+
+- The ledger compares every event it accepts with the decoys. A match is
+  printed for the operator (`DECOY TOUCHED`, in the log of `mnz-ingest`) and
+  logged as a `ledger.decoy-touched` event, once an hour per host and decoy.
+- **The list stays with the log** (`decoys.json`, mode 0600): a thief on a
+  host cannot look up what to avoid, and the sender is not told of a match.
+- **Made before it was touched, provably:** the log holds a commitment to
+  each decoy from when it was made, without giving it away.
+  `verify-store` warns if the list was changed or emptied afterwards.
+- It works on a running server, like `register-host`.
+
+Limits: a decoy is noticed only where its text reaches the log. A fake cloud
+key tried at the cloud provider, a password your service does not log, or a
+text that was encoded on the way leaves nothing to find. Somebody who already
+controls a sending host may be able to tell a match from the slower answer,
+but by then the alert is logged. Your own searches for a decoy in logged
+shells count as touches too. Plant the text by redirecting it to a file.
+
 #### Gossip: several witnesses comparing views
 
 A log could show different witnesses different histories (a *split view*):

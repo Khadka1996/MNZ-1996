@@ -636,6 +636,97 @@ fn forged_heartbeats_do_not_hide_silence() {
     let _ = fs::remove_dir_all(&w.base);
 }
 
+/// Goal G3: a bot that tries everything it finds touches every decoy, and
+/// normal traffic touches none.
+#[test]
+fn a_bot_walking_the_decoys_is_always_seen() {
+    let w = World::new("decoys");
+    let made: Vec<(&str, String)> = [
+        "api-key",
+        "cloud-key",
+        "db-record",
+        "admin-user",
+        "config-file",
+    ]
+    .map(|kind| {
+        let args = ["--kind", kind, "--label", "planted on web-1"];
+        let cmd = ["decoy-new", "--store", p(&w.store)];
+        (kind, ok(LEDGER, &[&cmd[..], &args].concat(), None))
+    })
+    .into();
+    // everything in the planted texts that could be used somewhere
+    let mut loot: Vec<(&str, String)> = Vec::new();
+    for (kind, text) in &made {
+        for l in text.lines().filter(|l| !l.starts_with("DB_HOST")) {
+            let v = l.rsplit('=').next().unwrap().trim();
+            loot.push((kind, v.to_string()));
+        }
+    }
+    assert_eq!(loot.len(), 8, "{made:?}");
+    // the list is for the operator's eyes only, and the log names no value
+    let private = |f: &str| {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(w.store.join(f)).unwrap().permissions().mode() & 0o777
+    };
+    assert_eq!(private("decoys.json"), 0o600);
+    let log = fs::read_to_string(w.events_file()).unwrap();
+    assert!(loot.iter().all(|(_, v)| !log.contains(v.as_str())));
+    assert_eq!(log.matches("ledger.decoy-registered").count(), 5);
+
+    let touches = || {
+        let o = run(LEDGER, &["decoy-touches", "--store", p(&w.store)], None);
+        (code(&o), String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    // normal traffic, some of it as close to the decoys as it can get
+    let mut normal: Vec<String> = (0..20u64)
+        .map(|i| {
+            let k = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            match i % 5 {
+                0 => format!("GET /v1/items?key=key_live_{k:040x} 200"),
+                1 => format!("accepted publickey for svc-backup-{:06x}", k >> 40),
+                2 => format!("SELECT * FROM customers WHERE id='cus_{k:016x}'"),
+                3 => format!("assumed role with AKIA{:016X}", k),
+                _ => format!("DB_HOST=127.0.0.1 DB_USER=app_{:010x} connected", k >> 24),
+            }
+        })
+        .collect();
+    normal.extend(loot.iter().map(|(_, v)| format!("GET /{}", &v[1..])));
+    normal.extend(
+        loot.iter()
+            .map(|(_, v)| format!("GET /{}", &v[..v.len() - 1])),
+    );
+    w.log_lines(&normal.iter().map(String::as_str).collect::<Vec<_>>());
+    let report = w.ship();
+    assert!(!report.contains("DECOY"), "{report}");
+    assert_eq!(touches(), (0, String::new()));
+
+    // the bot tries each thing it found, one at a time
+    for (kind, v) in &loot {
+        w.log_lines(&[&format!(
+            r#"192.0.2.66 - - "POST /login HTTP/1.1" 401 token="{v}" ua="curl""#
+        )]);
+        let report = w.ship();
+        // each `ship` starts the ledger anew, so the second value of one
+        // decoy is reported too
+        assert_eq!(report.matches("DECOY TOUCHED").count(), 1, "{report}");
+        assert!(report.contains(&format!("({kind}, planted on web-1)")));
+    }
+    let (c, out) = touches();
+    assert_eq!((c, out.lines().count()), (1, 5), "{out}");
+    let count = |kind: &str| {
+        let l = out.lines().find(|l| l.contains(&format!("({kind},")));
+        l.unwrap().split(": ").nth(1).unwrap().to_string()
+    };
+    assert!(count("api-key").starts_with("1 event(s)"), "{out}");
+    assert!(count("cloud-key").starts_with("2 event(s)"), "{out}");
+    assert!(count("config-file").starts_with("3 event(s)"), "{out}");
+    // each alert is in the log, sealed, and the log is in order
+    let log = fs::read_to_string(w.events_file()).unwrap();
+    assert_eq!(log.matches("ledger.decoy-touched").count(), 8);
+    assert!(w.verify_store().status.success());
+    let _ = fs::remove_dir_all(&w.base);
+}
+
 #[test]
 fn clocks_that_disagree_are_reported() {
     let w = World::new("clock");

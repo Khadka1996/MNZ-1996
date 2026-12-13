@@ -31,6 +31,8 @@ pub mod c2sp_witness;
 #[cfg(feature = "tools")]
 pub mod cli;
 #[cfg(feature = "tools")]
+pub mod decoy;
+#[cfg(feature = "tools")]
 pub(crate) mod fsutil;
 #[cfg(feature = "net")]
 pub mod gossipnet;

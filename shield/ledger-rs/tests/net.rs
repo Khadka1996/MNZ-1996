@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mnz1996_ledger::agent::Agent;
@@ -137,6 +137,7 @@ struct Env {
     rogue: (PathBuf, PathBuf),
     expired: (PathBuf, PathBuf),
     agent: PathBuf,
+    log: Arc<Mutex<Vec<String>>>,
 }
 
 /// Poll `cond` until it holds (10 s at most), instead of a fixed sleep that
@@ -195,7 +196,10 @@ fn start_with(name: &str, cfg: IngestConfig, with_crl: bool) -> Env {
     };
     let st = reopen(&store);
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || serve(st, "127.0.0.1:0", files, cfg, Some(tx), |_| {}));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let said = log.clone();
+    let say = move |m: &str| said.lock().unwrap().push(m.to_string());
+    std::thread::spawn(move || serve(st, "127.0.0.1:0", files, cfg, Some(tx), say));
     let addr = rx.recv_timeout(Duration::from_secs(10)).unwrap();
     Env {
         d,
@@ -209,6 +213,7 @@ fn start_with(name: &str, cfg: IngestConfig, with_crl: bool) -> Env {
         rogue,
         expired,
         agent,
+        log,
     }
 }
 
@@ -478,6 +483,46 @@ fn events_survive_a_refused_connection() {
     let last = err.map(Result::unwrap).last().unwrap();
     assert!(last.contains("accepted 1"), "{last}");
     assert!(send.wait().unwrap().success());
+    let _ = fs::remove_dir_all(&e.d);
+}
+
+/// A decoy made while the server runs is watched at once. The operator is
+/// told; the sender, who may be the thief, gets the usual answer.
+#[test]
+fn a_touched_decoy_is_reported_but_not_to_the_sender() {
+    use mnz1996_ledger::admin::{send, AdminRequest};
+    use mnz1996_ledger::decoy::Kind;
+    let e = start("decoy", IngestConfig::default());
+    let ask = |label: &str| {
+        let req = AdminRequest::NewDecoy {
+            kind: Kind::ApiKey,
+            label: label.into(),
+            value: None,
+        };
+        send(&e.store, &req, Duration::from_secs(10))
+            .unwrap()
+            .unwrap()
+    };
+    assert!(!ask("").ok);
+    let r = ask("in the wiki");
+    assert!(r.ok, "{r:?}");
+    let bait = r.output.unwrap().as_str().unwrap().trim().to_string();
+    let mut a = Agent::open(&e.agent).unwrap();
+    let mut c = client(&e, &e.good);
+    let mut replies = Vec::new();
+    for text in ["GET /", &format!("GET /?key={bait}")] {
+        for l in a.event("log.line", "info", text, 1, 100).unwrap() {
+            replies.push(c.send(&l).unwrap());
+        }
+    }
+    assert_eq!(replies[0], replies[1]);
+    let log = e.log.lock().unwrap().join("\n");
+    assert_eq!(log.matches("DECOY TOUCHED").count(), 1, "{log}");
+    assert!(log.contains("in the wiki") && log.contains("acme/web-1"));
+    assert!(!log.contains(&bait), "the server's log must not name it");
+    let s = Store::open(&e.store, false).unwrap();
+    assert_eq!(s.decoy_touches().unwrap().len(), 1);
+    assert_eq!(s.verify().problems, Vec::<String>::new());
     let _ = fs::remove_dir_all(&e.d);
 }
 

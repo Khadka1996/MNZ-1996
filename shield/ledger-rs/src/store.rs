@@ -41,6 +41,7 @@ use crate::bundle::{
     WireTrustedKeys,
 };
 use crate::c2sp::{self, LogSigner, Vkey};
+use crate::decoy::{self, Decoy, Kind, MAX_DECOYS};
 use crate::fsutil::{
     append_line, atomic_write, create_secret, for_each_line, now_secs, read_line_at, read_lines,
     read_secret, truncate_to, Lock,
@@ -74,6 +75,42 @@ pub const EV_TORN_WRITE: &str = "ledger.recovered-torn-write";
 /// The log key handed over to a successor; the payload is a
 /// [`WireKeyRotation`] signed by both keys.
 pub const EV_KEY_ROTATED: &str = "ledger.key-rotated";
+/// A decoy was made ([`crate::decoy`]); the payload commits to it.
+pub const EV_DECOY_REGISTERED: &str = "ledger.decoy-registered";
+/// An event mentions a decoy: somebody used what nobody should know.
+pub const EV_DECOY_TOUCHED: &str = "ledger.decoy-touched";
+/// After a touch, the same host touching the same decoy is not logged again
+/// for this long. (Its own events are, all of them.)
+const TOUCH_QUIET_SECS: u64 = 3600;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DecoyRegisteredPayload {
+    decoy: String,
+    commitment: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DecoyTouchedPayload {
+    decoy: String,
+    /// the event that mentions it
+    event: usize,
+    tenant: String,
+    host: String,
+    seq: u64,
+}
+
+/// The touches of one decoy from one host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecoyTouches {
+    /// the decoy, as the operator named it
+    pub decoy: String,
+    pub tenant_id: String,
+    pub host_id: String,
+    pub events: u64,
+    pub first: usize,
+}
 
 // ------------------------------- wire formats -------------------------------
 
@@ -474,6 +511,8 @@ struct Tracker {
     ledger_seq: u64,
     /// the log-key schedule from the logged rotations (None: never rotated)
     schedule: Option<KeySchedule>,
+    /// the commitment to each decoy, by its id
+    decoys: HashMap<String, Hash>,
     /// logged key rotations and the index of the event that carries each
     rotations: Vec<(usize, WireKeyRotation)>,
 }
@@ -736,6 +775,25 @@ impl Tracker {
                 s.push(&r)?;
                 self.rotations.push((index, w));
             }
+            EV_DECOY_REGISTERED => {
+                let p: DecoyRegisteredPayload = serde_json::from_str(&e.payload)
+                    .map_err(|err| format!("bad decoy registration: {err}"))?;
+                let c = hash32(&p.commitment)?;
+                if self.decoys.contains_key(&p.decoy) {
+                    return Err(format!("decoy {} registered twice", p.decoy));
+                }
+                self.decoys.insert(p.decoy, c);
+            }
+            EV_DECOY_TOUCHED => {
+                let p: DecoyTouchedPayload = serde_json::from_str(&e.payload)
+                    .map_err(|err| format!("bad decoy alert: {err}"))?;
+                if !self.decoys.contains_key(&p.decoy) || p.event >= index {
+                    return Err(format!(
+                        "alert for decoy {} and event {}, which were not there",
+                        p.decoy, p.event
+                    ));
+                }
+            }
             EV_REJECTED | EV_TORN_WRITE => {}
             other => return Err(format!("unknown ledger event type '{other}'")),
         }
@@ -880,6 +938,14 @@ pub struct Store {
     c2sp: Option<LogSigner>,
     c2sp_checkpoints: Vec<StoredC2sp>,
     tracker: Tracker,
+    /// the decoys every event is compared with
+    decoys: Vec<Decoy>,
+    /// what is wrong with decoys.json, compared with the log
+    decoy_notes: Vec<String>,
+    /// when a (decoy, host) was last reported
+    touched: HashMap<(String, HostId), u64>,
+    /// touches nobody has been told about yet
+    alerts: Vec<String>,
     /// what the admission rules said when the store was opened
     replay_problems: Vec<String>,
     /// agent signatures of the first events not checked at opening, because
@@ -909,6 +975,7 @@ impl Store {
     const COSIGS: &'static str = "cosigs.jsonl";
     const ANCHORS: &'static str = "anchors.jsonl";
     const REPLAYED: &'static str = "replayed.json";
+    const DECOYS: &'static str = "decoys.json";
     const C2SP_KEYS: &'static str = "c2sp.json";
     const C2SP_CHECKPOINTS: &'static str = "c2sp-checkpoints.jsonl";
 
@@ -1000,6 +1067,10 @@ impl Store {
             },
             c2sp_checkpoints: Vec::new(),
             tracker: Tracker::default(),
+            decoys: Vec::new(),
+            decoy_notes: Vec::new(),
+            touched: HashMap::new(),
+            alerts: Vec::new(),
             replay_problems: Vec::new(),
             unchecked: 0,
             torn,
@@ -1062,6 +1133,7 @@ impl Store {
                 if write { " removed" } else { "" }
             ));
         }
+        s.load_decoys()?;
         for (i, l) in cs_lines.iter().enumerate() {
             s.cosigs
                 .push(serde_json::from_str(l).map_err(|e| parse(Self::COSIGS, i, e))?);
@@ -1365,6 +1437,7 @@ impl Store {
                         event: WireEvent::from(&e),
                         auth: sub.auth.clone(),
                     })?;
+                    self.watch_decoys(&e)?;
                 }
                 (
                     v,
@@ -1395,6 +1468,148 @@ impl Store {
                 Outcome::Rejected(reason)
             }
         })
+    }
+
+    /// Read decoys.json. Only decoys the log has a commitment to are
+    /// watched: an alert for any other would prove nothing.
+    fn load_decoys(&mut self) -> Result<(), String> {
+        let logged = &self.tracker.decoys;
+        for d in decoy::load(&self.dir.join(Self::DECOYS))? {
+            match logged.get(&d.id) {
+                Some(c) if d.commitment().as_ref() == Ok(c) => self.decoys.push(d),
+                Some(_) => self.decoy_notes.push(format!(
+                    "decoy {} was changed after it was logged; not watched",
+                    d.id
+                )),
+                // a crash between writing the file and the log
+                None => self.decoy_notes.push(format!(
+                    "decoy {} is not in the log; not watched, make a new one",
+                    d.id
+                )),
+            }
+        }
+        for id in logged.keys() {
+            if !self.decoys.iter().any(|d| d.id == *id) {
+                self.decoy_notes.push(format!(
+                    "decoy {id} is in the log but not watched: {} has been changed",
+                    Self::DECOYS
+                ));
+            }
+        }
+        self.decoy_notes.sort();
+        Ok(())
+    }
+
+    /// The decoys being watched.
+    pub fn decoys(&self) -> &[Decoy] {
+        &self.decoys
+    }
+
+    /// Make a decoy and watch it from now on. Returns it and the text to
+    /// plant, which is not shown again.
+    pub fn new_decoy(
+        &mut self,
+        kind: Kind,
+        label: &str,
+        value: Option<&str>,
+    ) -> Result<(Decoy, String), String> {
+        if self.decoys.len() >= MAX_DECOYS {
+            return Err(format!("there are {MAX_DECOYS} decoys already"));
+        }
+        let (d, plant) = Decoy::new(kind, label, value)?;
+        let p = serde_json::to_string(&DecoyRegisteredPayload {
+            decoy: d.id.clone(),
+            commitment: to_hex(&d.commitment()?),
+        })
+        .map_err(|e| e.to_string())?;
+        // the file first: a commitment nobody can open would be no use
+        let mut all = self.decoys.clone();
+        all.push(d.clone());
+        decoy::save(&self.dir.join(Self::DECOYS), &all)?;
+        self.append_ledger_event(EV_DECOY_REGISTERED, "info", &p)?;
+        self.decoys = all;
+        Ok((d, plant))
+    }
+
+    /// Log an alert if the event just written mentions a decoy.
+    fn watch_decoys(&mut self, e: &Event) -> Result<(), String> {
+        let event = self.ledger.size() - 1;
+        let hits: Vec<(String, String)> = self
+            .decoys
+            .iter()
+            .filter(|d| d.found_in(&e.payload))
+            .map(|d| (d.id.clone(), d.to_string()))
+            .collect();
+        for (decoy, name) in hits {
+            let key = (decoy.clone(), (e.tenant_id.clone(), e.host_id.clone()));
+            let now = e.ingest_time;
+            let last = self.touched.get(&key);
+            if last.is_some_and(|t| now.abs_diff(*t) < TOUCH_QUIET_SECS) {
+                continue;
+            }
+            let p = serde_json::to_string(&DecoyTouchedPayload {
+                decoy,
+                event,
+                tenant: e.tenant_id.clone(),
+                host: e.host_id.clone(),
+                seq: e.seq_no,
+            })
+            .map_err(|e| e.to_string())?;
+            self.append_ledger_event(EV_DECOY_TOUCHED, "critical", &p)?;
+            self.touched.insert(key, now);
+            self.alerts.push(format!(
+                "DECOY TOUCHED: {name}: event {event} from {}/{}",
+                e.tenant_id, e.host_id
+            ));
+        }
+        Ok(())
+    }
+
+    /// Touches since the last call, for the operator (never for the sender).
+    pub fn take_alerts(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.alerts)
+    }
+
+    /// Every mention of a watched decoy in the whole log, by decoy and host.
+    pub fn decoy_touches(&self) -> Result<Vec<DecoyTouches>, String> {
+        let mut found = std::collections::BTreeMap::<(usize, HostId), DecoyTouches>::new();
+        self.for_each_event(|i, e| {
+            if e.tenant_id == LEDGER_ID {
+                return;
+            }
+            for (n, d) in self.decoys.iter().enumerate() {
+                if d.found_in(&e.payload) {
+                    let host = (e.tenant_id.clone(), e.host_id.clone());
+                    found
+                        .entry((n, host))
+                        .or_insert_with(|| DecoyTouches {
+                            decoy: d.to_string(),
+                            tenant_id: e.tenant_id.clone(),
+                            host_id: e.host_id.clone(),
+                            events: 0,
+                            first: i,
+                        })
+                        .events += 1;
+                }
+            }
+        })?;
+        Ok(found.into_values().collect())
+    }
+
+    /// Read the events from disk, up to the size this store was opened at.
+    fn for_each_event(&self, mut f: impl FnMut(usize, &Event)) -> Result<(), String> {
+        let mut i = 0;
+        for_each_line(&self.dir.join(Self::EVENTS), MAX_LINE, |_, l| {
+            if i == self.ledger.size() {
+                return Ok(()); // written since this store was opened
+            }
+            let rec: Record =
+                serde_json::from_str(l).map_err(|e| format!("{} event {i}: {e}", Self::EVENTS))?;
+            f(i, &(&rec.event).into());
+            i += 1;
+            Ok(())
+        })?;
+        Ok(())
     }
 
     /// Enrol a host and its epoch-0 public key (from `mnz-agent init`).
@@ -1945,17 +2160,7 @@ impl Store {
             max_delay,
             ..Default::default()
         };
-        let mut i = 0;
-        for_each_line(&self.dir.join(Self::EVENTS), MAX_LINE, |_, l| {
-            if i == self.ledger.size() {
-                return Ok(()); // written since this store was opened
-            }
-            let rec: Record =
-                serde_json::from_str(l).map_err(|e| format!("{} event {i}: {e}", Self::EVENTS))?;
-            c.event(i, &(&rec.event).into());
-            i += 1;
-            Ok(())
-        })?;
+        self.for_each_event(|i, e| c.event(i, e))?;
         Ok(c.faults.into_values().collect())
     }
 
@@ -2010,6 +2215,7 @@ impl Store {
         };
         r.problems.extend(self.admission_problems());
         r.warnings.extend(self.torn.iter().cloned());
+        r.warnings.extend(self.decoy_notes.iter().cloned());
         let leaves = self.ledger.leaves();
         let schedule = self.schedule();
         let mut prev: Option<Checkpoint> = None;
@@ -3165,6 +3371,143 @@ mod tests {
         let beat = signed_line(&k, 0, 1, crate::AGENT_HEARTBEAT_EVENT, "{}");
         s.submit(&beat, true).unwrap();
         assert!(s.tracker.last_seen[&host] > 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn touched_decoys_are_logged_once_an_hour_per_host() {
+        let d = tmpdir("decoy");
+        Store::init(&d).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        let (a, b) = ([5u8; 32], [6u8; 32]);
+        for (h, k) in [("web-1", &a), ("web-2", &b)] {
+            s.register_host("acme", h, &to_hex(&agent_public_key(k)))
+                .unwrap();
+        }
+        let line = |h: &str, k: &[u8; 32], seq, text: &str| {
+            let e = Event {
+                version: 1,
+                tenant_id: "acme".into(),
+                host_id: h.into(),
+                seq_no: seq,
+                agent_time: 7,
+                ingest_time: 0,
+                event_type: "log.line".into(),
+                severity: "info".into(),
+                payload: text.into(),
+            };
+            let auth = WireAuth {
+                epoch: 0,
+                sig: to_hex(&crate::agent_sign(k, &e, 0)),
+            };
+            serde_json::to_string(&Submission::from_event(&e, Some(auth))).unwrap()
+        };
+        // mentioned before it existed: no alert, but the scan finds it
+        s.submit(&line("web-1", &a, 0, "bait-000001"), true)
+            .unwrap();
+        let (decoy, plant) = s
+            .new_decoy(Kind::ApiKey, "wiki", Some("bait-000001"))
+            .unwrap();
+        assert_eq!(plant, "bait-000001\n");
+        let alerts = |s: &mut Store| s.take_alerts().len();
+        for (h, k, seq, text, want) in [
+            ("web-1", &a, 1, "GET /?k=bait-000002", 0),
+            ("web-1", &a, 2, "GET /?k=bait-000001", 1),
+            ("web-1", &a, 3, "GET /?k=bait-000001", 0), // again, same host
+            ("web-2", &b, 0, "GET /?k=bait-000001", 1),
+        ] {
+            let o = s.submit(&line(h, k, seq, text), true).unwrap();
+            assert_eq!(o, Outcome::Accepted { gap: None }); // nothing told
+            assert_eq!(alerts(&mut s), want, "{h} {seq}");
+        }
+        // an hour later it is news again
+        for t in s.touched.values_mut() {
+            *t -= TOUCH_QUIET_SECS;
+        }
+        s.submit(&line("web-1", &a, 4, "bait-000001"), true)
+            .unwrap();
+        assert_eq!(alerts(&mut s), 1);
+        // a refused line is not an event, and touches nothing
+        s.submit(&line("web-1", &b, 5, "bait-000001"), true)
+            .unwrap();
+        assert_eq!(alerts(&mut s), 0);
+
+        // after a restart it is still watched; alerts are part of the log
+        drop(s);
+        let mut s = Store::open(&d, true).unwrap();
+        assert!(s.decoys() == [decoy.clone()]);
+        let t = s.decoy_touches().unwrap();
+        let got: Vec<_> = t
+            .iter()
+            .map(|t| (t.host_id.as_str(), t.events, t.first))
+            .collect();
+        assert_eq!(got, [("web-1", 4, 2), ("web-2", 1, 8)]);
+        s.checkpoint().unwrap();
+        let r = s.verify();
+        assert_eq!((r.problems, r.warnings), (vec![], vec![]));
+        drop(s);
+
+        // quietly changing or removing decoys shows
+        let f = d.join(Store::DECOYS);
+        let was = std::fs::read_to_string(&f).unwrap();
+        for (now, note) in [
+            (was.replace("bait-000001", "bait-000009"), "was changed"),
+            (was.replace("wiki", "blog"), "was changed"),
+            (was.replace(&decoy.id, "d-0"), "is not in the log"),
+            ("[]".into(), "but not watched"),
+        ] {
+            decoy::save(&f, &serde_json::from_str::<Vec<Decoy>>(&now).unwrap()).unwrap();
+            let s = Store::open(&d, false).unwrap();
+            assert!(s.decoys().is_empty());
+            let w = s.verify().warnings;
+            assert!(w.iter().any(|w| w.contains(note)), "{note}: {w:?}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn decoy_events_in_the_log_must_make_sense() {
+        let mut t = Tracker::default();
+        let mut seq = 0;
+        let mut ev = |typ: &str, p: String, index| {
+            let e = Event {
+                version: 1,
+                tenant_id: LEDGER_ID.into(),
+                host_id: LEDGER_ID.into(),
+                seq_no: seq,
+                agent_time: 1,
+                ingest_time: 1,
+                event_type: typ.into(),
+                severity: "info".into(),
+                payload: p,
+            };
+            seq += 1;
+            t.apply_ledger_event(&e, index).is_ok()
+        };
+        let made = |id: &str| format!(r#"{{"decoy":"{id}","commitment":"{}"}}"#, "11".repeat(32));
+        let touch = |id: &str, n: usize| {
+            format!(r#"{{"decoy":"{id}","event":{n},"tenant":"a","host":"b","seq":0}}"#)
+        };
+        assert!(!ev(EV_DECOY_TOUCHED, touch("d-1", 0), 3));
+        assert!(ev(EV_DECOY_REGISTERED, made("d-1"), 4));
+        assert!(!ev(EV_DECOY_REGISTERED, made("d-1"), 5));
+        assert!(ev(EV_DECOY_TOUCHED, touch("d-1", 5), 6));
+        assert!(!ev(EV_DECOY_TOUCHED, touch("d-1", 7), 7));
+        assert!(!ev(EV_DECOY_TOUCHED, touch("d-2", 5), 8));
+        assert!(!ev(EV_DECOY_REGISTERED, "{}".into(), 9));
+    }
+
+    #[test]
+    fn a_store_holds_a_hundred_decoys() {
+        let d = tmpdir("many-decoys");
+        Store::init(&d).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        for _ in 0..MAX_DECOYS {
+            s.new_decoy(Kind::DbRecord, "x", None).unwrap();
+        }
+        assert!(s.new_decoy(Kind::DbRecord, "x", None).is_err());
+        drop(s);
+        assert_eq!(Store::open(&d, false).unwrap().decoys().len(), MAX_DECOYS);
         let _ = std::fs::remove_dir_all(&d);
     }
 

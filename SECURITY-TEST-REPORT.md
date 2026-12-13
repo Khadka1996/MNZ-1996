@@ -6,9 +6,9 @@
 (`mnz-ledger`), host agent (`mnz-agent`), witness (`mnz-witness`, with
 gossip between witnesses), mTLS network ingest (`mnz-ingest`, `mnz-send`),
 revocation, log/witness keys in a PKCS#11 HSM, log-key rotation, and
-RFC 3161 timestamp anchors: §2b–§2g. All of it is `main`; nothing is published as a release yet.
+RFC 3161 timestamp anchors: §2b–§2g. All of it is `main`, which is ahead of the v0.1.1 pre-release.
 **Not in scope:** components that are still design documents (blockchain
-anchoring, policy engine, deception grid, MNZ-1996-HASH). They cannot be tested until
+anchoring, policy engine, deception grid apart from honeytokens, MNZ-1996-HASH). They cannot be tested until
 they exist.
 
 > **Status: experimental, not production-ready.** Every result below is
@@ -34,6 +34,7 @@ they exist.
 | Supply-chain policy (`cargo-deny`) | advisories, bans, licenses, sources: **all ok** |
 | Secrets in git history (`gitleaks`) | **0** |
 | Static analysis (`semgrep`, 248 rules; `bandit`; `clippy -D warnings`) | **0 findings** |
+| CodeQL (security-extended; Rust, Python, workflows) | first run 16 findings: 6 real (CI jobs did not limit their token; fixed), 10 false alarms (public certificates and user numbers in error messages, taken for secrets) |
 
 All of this runs in CI on every push except the long runs (mutation testing,
 100k-entry trees), which are run by hand. The commands are in
