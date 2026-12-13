@@ -35,6 +35,7 @@ use serde_json::Value;
 use crate::net::{
     current, lifetime_ok, load_server_tls, read_line_bounded, reloader, SharedTls, TlsFiles,
 };
+use crate::timed::Timed;
 
 /// Largest request line accepted by a server.
 pub const MAX_REQUEST: usize = 4 * 1024;
@@ -116,9 +117,7 @@ fn answer(
     cfg: &ServeConfig,
     handler: &(dyn Fn(&Request) -> Result<Value, String> + Send + Sync),
 ) -> Result<String, String> {
-    tcp.set_read_timeout(Some(cfg.timeout))
-        .and_then(|_| tcp.set_write_timeout(Some(cfg.timeout)))
-        .map_err(|e| e.to_string())?;
+    let tcp = Timed::new(tcp, cfg.timeout);
     let st = current(tls);
     let conn = ServerConnection::new(st.config.clone()).map_err(|e| e.to_string())?;
     let mut s = StreamOwned::new(conn, tcp);
@@ -253,9 +252,7 @@ pub fn fetch(
         .next()
         .ok_or_else(|| format!("{addr}: no address"))?;
     let tcp = TcpStream::connect_timeout(&sa, timeout).map_err(|e| format!("{addr}: {e}"))?;
-    tcp.set_read_timeout(Some(timeout))
-        .and_then(|_| tcp.set_write_timeout(Some(timeout)))
-        .map_err(|e| e.to_string())?;
+    let tcp = Timed::new(tcp, timeout);
     let conn = ClientConnection::new(tls, name).map_err(|e| e.to_string())?;
     let mut s = StreamOwned::new(conn, tcp);
     while s.conn.is_handshaking() {

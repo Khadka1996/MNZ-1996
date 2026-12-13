@@ -28,6 +28,7 @@ use crate::c2sp::{self, Checkpoint, Cosigner, CosignerKey, MlDsa44Key, Note, Ver
 use crate::fsutil::{atomic_write, create_secret, now_secs, read_secret, Lock};
 use crate::http1::{self, Endpoint, Request};
 use crate::keys::{new_seed_hex, parse_seed};
+use crate::timed::Timed;
 use crate::tlog_witness::{
     cosigned_note, origin_hash, parse_size_conflict, AddCheckpoint, Reply, TlogWitness,
     MAX_REQUEST, TEXT,
@@ -218,6 +219,7 @@ impl WitnessDir {
 pub const MAX_CONNECTIONS: usize = 256;
 /// Most requests on one keep-alive connection.
 const MAX_REQUESTS_PER_CONNECTION: usize = 1000;
+/// To receive a whole request, and again to send a whole response.
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Routes requests under `prefix` (no trailing slash) to a witness.
@@ -291,18 +293,20 @@ impl Service {
     }
 
     fn connection(&self, s: TcpStream) {
-        let _ = s.set_read_timeout(Some(IO_TIMEOUT));
-        let _ = s.set_write_timeout(Some(IO_TIMEOUT));
         let _ = s.set_nodelay(true);
-        let Ok(mut w) = s.try_clone() else { return };
-        let mut r = BufReader::new(s);
+        let Ok(w) = s.try_clone() else { return };
+        let mut w = Timed::new(w, IO_TIMEOUT);
+        let mut r = BufReader::new(Timed::new(s, IO_TIMEOUT));
         for _ in 0..MAX_REQUESTS_PER_CONNECTION {
+            r.get_mut().restart(IO_TIMEOUT);
+            w.restart(IO_TIMEOUT);
             let req = match http1::read_request(&mut r, &mut w, MAX_REQUEST) {
                 Ok(Some(req)) => req,
                 Ok(None) => return,
                 Err(e) => {
                     if e.status != 0 {
                         let body = format!("{}\n", e.msg);
+                        w.restart(IO_TIMEOUT);
                         let _ = http1::write_response(
                             &mut w,
                             e.status,
@@ -316,6 +320,7 @@ impl Service {
                 }
             };
             let (reply, allow) = self.handle(&req);
+            w.restart(IO_TIMEOUT);
             let extra: Vec<(&str, &str)> = allow.map(|a| ("Allow", a)).into_iter().collect();
             if http1::write_response(
                 &mut w,

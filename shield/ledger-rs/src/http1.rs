@@ -21,6 +21,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
+use crate::timed::Timed;
+
 /// Largest request or response head (request line / status line + headers).
 pub const MAX_HEAD: usize = 8 * 1024;
 /// Most header lines in a head.
@@ -355,6 +357,7 @@ impl Endpoint {
     }
 
     /// One request on a fresh connection; `path` is appended to the prefix.
+    /// Sending it and reading the whole response may take `timeout`.
     pub fn request(
         &self,
         method: &str,
@@ -377,11 +380,7 @@ impl Endpoint {
                 Err(e) => last = format!("{a}: {e}"),
             }
         }
-        let s = stream.ok_or(last)?;
-        s.set_read_timeout(Some(timeout))
-            .map_err(|e| e.to_string())?;
-        s.set_write_timeout(Some(timeout))
-            .map_err(|e| e.to_string())?;
+        let mut s = Timed::new(stream.ok_or(last)?, timeout);
         let mut head = format!(
             "{method} {}{path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: mnz1996\r\nConnection: close\r\n",
             self.prefix, self.host_header
@@ -395,7 +394,7 @@ impl Endpoint {
         head.push_str("\r\n");
         let mut out = head.into_bytes();
         out.extend_from_slice(body.unwrap_or_default());
-        (&s).write_all(&out).map_err(|e| format!("sending: {e}"))?;
+        s.write_all(&out).map_err(|e| format!("sending: {e}"))?;
         read_response(&mut BufReader::new(s))
     }
 }

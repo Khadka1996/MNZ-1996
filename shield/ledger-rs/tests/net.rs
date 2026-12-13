@@ -149,6 +149,18 @@ fn eventually(what: &str, cond: impl Fn() -> bool) {
     }
 }
 
+/// Open a store that was just closed. Another test starting a program can
+/// hold a copy of its lock for a moment (between fork and exec).
+fn reopen(store: &Path) -> Store {
+    for _ in 0..100 {
+        match Store::open(store, true) {
+            Err(e) if e.contains("in use") => std::thread::sleep(Duration::from_millis(20)),
+            r => return r.unwrap(),
+        }
+    }
+    panic!("{} stays locked", store.display())
+}
+
 fn start(name: &str, cfg: IngestConfig) -> Env {
     start_with(name, cfg, false)
 }
@@ -181,7 +193,7 @@ fn start_with(name: &str, cfg: IngestConfig, with_crl: bool) -> Env {
         key: server.1.clone(),
         crl: with_crl.then(|| crl.clone()),
     };
-    let st = Store::open(&store, true).unwrap();
+    let st = reopen(&store);
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || serve(st, "127.0.0.1:0", files, cfg, Some(tx), |_| {}));
     let addr = rx.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -345,11 +357,8 @@ fn a_flooding_host_is_limited_as_a_whole() {
     for c in &mut flood {
         assert_eq!(c.send(&lines[0]).unwrap().result, "already_logged");
     }
-    // a fourth connection is told why it is refused, and the refusal is
-    // about this host only
-    let r = client(&e, &e.good).send(&lines[0]);
-    let refused = r.is_err() || r.unwrap().reason.unwrap().contains("3 connections");
-    assert!(refused);
+    // a fourth connection is refused; another host is not (below)
+    assert!(client(&e, &e.good).send(&lines[0]).is_err());
     let t = Instant::now();
     std::thread::scope(|s| {
         for c in &mut flood {
@@ -381,6 +390,94 @@ fn a_flooding_host_is_limited_as_a_whole() {
             .send(&lines[0])
             .is_ok_and(|r| r.result == "already_logged")
     });
+    let _ = fs::remove_dir_all(&e.d);
+}
+
+/// A client that sends its handshake one byte at a time is cut off when the
+/// time for the whole handshake is up, and cannot lock the others out.
+#[test]
+fn slow_handshakes_do_not_hold_places() {
+    let e = start(
+        "slow",
+        IngestConfig {
+            max_conns: 4,
+            handshake_timeout: Duration::from_secs(1),
+            ..Default::default()
+        },
+    );
+    let lines = agent_lines(&e, 1);
+    let mut inside = client(&e, &e.good);
+    assert_eq!(inside.send(&lines[0]).unwrap().result, "accepted");
+    let t = Instant::now();
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                let mut tcp = std::net::TcpStream::connect(e.addr).unwrap();
+                tcp.set_read_timeout(Some(Duration::from_millis(1)))
+                    .unwrap();
+                // a TLS record header announcing more than ever comes
+                let mut bytes = [0x16, 3, 1, 1, 0, 1].iter().chain(std::iter::repeat(&0));
+                loop {
+                    let sent = tcp.write_all(&[*bytes.next().unwrap()]);
+                    let closed = match std::io::Read::read(&mut tcp, &mut [0; 64]) {
+                        Ok(n) => n == 0,
+                        Err(e) => !matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ),
+                    };
+                    if sent.is_err() || closed {
+                        break;
+                    }
+                    assert!(t.elapsed() < Duration::from_secs(6), "still connected");
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            });
+        }
+        // hosts that are in stay in
+        for _ in 0..10 {
+            assert_eq!(inside.send(&lines[0]).unwrap().result, "already_logged");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    // and new ones get in again
+    let r = client(&e, &e.good).send(&lines[0]).unwrap();
+    assert_eq!(r.result, "already_logged");
+    let _ = fs::remove_dir_all(&e.d);
+}
+
+/// A refused connection is not a refused event: `mnz-send` must keep the
+/// event and try again, or it would be lost.
+#[test]
+fn events_survive_a_refused_connection() {
+    let e = start(
+        "refused",
+        IngestConfig {
+            max_conns_per_host: 1,
+            ..Default::default()
+        },
+    );
+    let lines = agent_lines(&e, 2);
+    let mut first = client(&e, &e.good);
+    assert_eq!(first.send(&lines[0]).unwrap().result, "accepted");
+    let mut send = Command::new(env!("CARGO_BIN_EXE_mnz-send"))
+        .args(["--connect", &e.addr.to_string()])
+        .args(["--server-name", "localhost"])
+        .args(["--ca", e.ca.to_str().unwrap()])
+        .args(["--cert", e.good.0.to_str().unwrap()])
+        .args(["--key", e.good.1.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(send.stdin.take().unwrap(), "{}", lines[1]).unwrap();
+    let mut err = BufReader::new(send.stderr.take().unwrap()).lines();
+    let refused = err.next().unwrap().unwrap();
+    assert!(refused.contains("retrying"), "{refused}");
+    drop(first);
+    let last = err.map(Result::unwrap).last().unwrap();
+    assert!(last.contains("accepted 1"), "{last}");
+    assert!(send.wait().unwrap().success());
     let _ = fs::remove_dir_all(&e.d);
 }
 
@@ -736,12 +833,9 @@ fn revoked_certificates_are_cut_off_without_a_restart() {
     loop {
         match a.send(&lines[0]) {
             Ok(r) if r.result == "already_logged" => {} // reload not seen yet
-            Ok(r) => {
-                assert_eq!(r.result, "rejected");
-                assert!(r.reason.unwrap().contains("no longer valid"));
-                break;
-            }
-            Err(_) => break, // already disconnected and refused on reconnect
+            Ok(r) => panic!("{r:?}"),
+            // told why, or already disconnected and refused on reconnect
+            Err(_) => break,
         }
         assert!(Instant::now() < deadline, "revocation never took effect");
         std::thread::sleep(Duration::from_millis(20));
@@ -819,15 +913,8 @@ fn a_certificate_that_expires_mid_connection_is_cut_off() {
     assert_eq!(a.send(&lines[0]).unwrap().result, "accepted");
     std::thread::sleep(Duration::from_secs(4));
     // same connection, no reload: the periodic re-check catches the expiry
-    let r = a.send(&lines[0]);
-    assert!(
-        r.as_ref().map_or(true, |r| r.result == "rejected"
-            && r.reason
-                .as_deref()
-                .unwrap_or("")
-                .contains("no longer valid")),
-        "{r:?}"
-    );
+    let r = a.send(&lines[0]).unwrap_err();
+    assert!(r.contains("no longer valid"), "{r}");
     let _ = fs::remove_dir_all(&e.d);
 }
 
@@ -856,11 +943,7 @@ fn long_lived_client_certificates_are_refused() {
     // a stolen 30-day certificate would work for a month: refused
     let long = client_cert_valid_for(&e, "long", time::Duration::days(30));
     let r = client(&e, &long).send(&lines[0]);
-    assert!(
-        r.as_ref().map_or(true, |r| r.result == "rejected"
-            && r.reason.as_deref().unwrap_or("").contains("expire sooner")),
-        "{r:?}"
-    );
+    assert!(r.is_err(), "{r:?}");
     // nothing from it reached the log
     assert_eq!(Store::open(&e.store, false).unwrap().ledger.size(), 1);
     // 6 days is within the default 7
@@ -881,7 +964,7 @@ fn long_lived_client_certificates_are_refused() {
     );
     let two = client_cert_valid_for(&e, "two", time::Duration::days(2));
     let r = client(&e, &two).send(&agent_lines(&e, 1)[0]);
-    assert!(r.as_ref().map_or(true, |r| r.result == "rejected"), "{r:?}");
+    assert!(r.is_err(), "{r:?}");
     let _ = fs::remove_dir_all(&e.d);
     let e = start(
         "lifetime-off",

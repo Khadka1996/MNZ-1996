@@ -22,8 +22,9 @@
 //! * Abuse limits: a cap on concurrent connections, in all and per host, and
 //!   a rate per host, however many connections it opens (the server slows the
 //!   sender down rather than dropping events), so one compromised host cannot
-//!   crowd out the others; a cap on rejections per connection, handshake and
-//!   idle timeouts, and the store's line-length limit.
+//!   crowd out the others; a cap on rejections per connection, a
+//!   deadline for the handshake, an idle timeout, and the store's line-length
+//!   limit. Connections without a certificate yet have a pool of their own.
 //!
 //! * **Administration without a restart:** `mnz-ledger register-host`,
 //!   `revoke-host`, `rotate-key` and `checkpoint` reach the running server
@@ -37,9 +38,8 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -55,6 +55,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::fsutil::read_secret;
 use crate::store::{Outcome, Store, Submission, MAX_LINE};
+use crate::timed::Timed;
 
 // ------------------------------ configuration ------------------------------
 
@@ -277,7 +278,9 @@ pub fn cert_allows(cert: &CertificateDer<'_>, tenant: &str, host: &str) -> Resul
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Reply {
-    /// "accepted", "already_logged", "rejected" or "error"
+    /// "accepted", "already_logged" or "rejected": what became of the
+    /// event. "error" (the server could not store it) and "closed" (the
+    /// connection is refused) say nothing about it: send it again.
     pub result: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -337,11 +340,14 @@ pub struct IngestConfig {
     pub require_auth: bool,
     /// lines per second per host, over all its connections (0 = unlimited)
     pub rate: u64,
+    /// concurrent connections of all hosts; as many again may be waiting to
+    /// identify themselves, a quarter of them from one address
     pub max_conns: usize,
     /// concurrent connections per host
     pub max_conns_per_host: usize,
     /// close a connection after this many rejected lines
     pub max_rejects: u64,
+    /// for the whole TLS handshake
     pub handshake_timeout: Duration,
     pub idle_timeout: Duration,
     /// sign a checkpoint after this many accepted events (0 = never)
@@ -568,13 +574,18 @@ impl Hosts {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Count a new connection from `name`, unless it has `max` already.
-    fn enter(self: &Arc<Self>, name: &str, max: usize, rate: u64) -> Result<HostSlot, String> {
+    /// Count a new connection from `name`, unless it has as many as a host
+    /// may have, or all hosts together do.
+    fn enter(self: &Arc<Self>, name: &str, cfg: &IngestConfig) -> Result<HostSlot, String> {
+        let (max, rate) = (cfg.max_conns_per_host, cfg.rate);
         let now = Instant::now();
         let mut m = self.lock();
         // a host that left is forgotten only once its bucket would be full
         // again, so reconnecting does not buy a new burst
         m.retain(|_, h| h.conns > 0 || now < h.bucket.at + Duration::from_secs(1));
+        if m.values().map(|h| h.conns).sum::<usize>() >= cfg.max_conns {
+            return Err(format!("the server has {} connections open", cfg.max_conns));
+        }
         let h = m.entry(name.into()).or_insert_with(|| HostUse {
             conns: 0,
             bucket: Bucket::new(rate, now),
@@ -607,6 +618,53 @@ impl Drop for HostSlot {
     }
 }
 
+/// Connections that have not shown a certificate yet, per address. They are
+/// counted apart from the hosts', so strangers cannot take a host's place.
+#[derive(Default)]
+struct Waiting(Mutex<HashMap<IpAddr, usize>>);
+
+struct WaitingSlot {
+    waiting: Arc<Waiting>,
+    ip: IpAddr,
+}
+
+impl Waiting {
+    fn lock(&self) -> MutexGuard<'_, HashMap<IpAddr, usize>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// At most `max` in all, and a quarter of that from one address.
+    fn enter(self: &Arc<Self>, ip: IpAddr, max: usize) -> Result<WaitingSlot, String> {
+        // one IPv6 customer has a whole /64
+        let ip = match ip.to_canonical() {
+            IpAddr::V6(a) => IpAddr::V6((a.to_bits() >> 64 << 64).into()),
+            v4 => v4,
+        };
+        let mut m = self.lock();
+        let here = m.get(&ip).copied().unwrap_or(0);
+        if here >= max.div_ceil(4) || m.values().sum::<usize>() >= max {
+            return Err(format!("refused, {here} connections waiting from {ip}"));
+        }
+        m.insert(ip, here + 1);
+        Ok(WaitingSlot {
+            waiting: self.clone(),
+            ip,
+        })
+    }
+}
+
+impl Drop for WaitingSlot {
+    fn drop(&mut self) {
+        let mut m = self.waiting.lock();
+        if let Some(n) = m.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.ip);
+            }
+        }
+    }
+}
+
 /// The names a client certificate speaks for, as one key.
 fn cert_names(cert: &CertificateDer<'_>) -> Result<String, String> {
     let ee =
@@ -625,9 +683,15 @@ fn write_reply(w: &mut impl Write, reply: &Reply) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// Tell the client why its connection is being closed.
+/// Tell the client why its connection is being closed. Not "rejected": the
+/// event it sent has not been looked at, and must not be given up.
 fn hang_up(w: &mut impl Write, why: String) -> Result<(), String> {
-    let _ = write_reply(w, &Reply::from_outcome(Ok(Outcome::Rejected(why.clone()))));
+    let closed = Reply {
+        result: "closed".into(),
+        reason: Some(why.clone()),
+        gap: None,
+    };
+    let _ = write_reply(w, &closed);
     Err(format!("closed: {why}"))
 }
 
@@ -642,14 +706,13 @@ pub(crate) fn current(tls: &SharedTls) -> Arc<TlsState> {
 
 fn handle(
     tcp: TcpStream,
+    waiting: WaitingSlot,
     tls: SharedTls,
     jobs: mpsc::Sender<Work>,
     hosts: &Arc<Hosts>,
     cfg: &IngestConfig,
 ) -> Result<(), String> {
-    tcp.set_read_timeout(Some(cfg.handshake_timeout))
-        .and_then(|_| tcp.set_write_timeout(Some(cfg.handshake_timeout)))
-        .map_err(|e| e.to_string())?;
+    let tcp = Timed::new(tcp, cfg.handshake_timeout);
     let at_start = current(&tls);
     let mut checked = (at_start.generation, Instant::now());
     let conn = ServerConnection::new(at_start.config.clone()).map_err(|e| e.to_string())?;
@@ -668,19 +731,17 @@ fn handle(
         .map(|c| c.clone().into_owned())
         .collect();
     let peer = chain.first().ok_or("no client certificate")?.clone();
-    s.sock
-        .set_read_timeout(Some(cfg.idle_timeout))
-        .and_then(|_| s.sock.set_write_timeout(Some(cfg.idle_timeout)))
-        .map_err(|e| e.to_string())?;
     if let Some(max) = cfg.max_cert_validity {
         if let Err(e) = lifetime_ok(&*current(&tls).lifetime, &chain, UnixTime::now(), max) {
             return hang_up(&mut s, e);
         }
     }
-    let slot = match hosts.enter(&cert_names(&peer)?, cfg.max_conns_per_host, cfg.rate) {
+    let slot = match hosts.enter(&cert_names(&peer)?, cfg) {
         Ok(slot) => slot,
         Err(e) => return hang_up(&mut s, e),
     };
+    drop(waiting);
+    s.sock.idle(cfg.idle_timeout).map_err(|e| e.to_string())?;
     let mut r = BufReader::new(s);
     let mut rejects = 0u64;
     loop {
@@ -770,32 +831,31 @@ pub fn serve(
         let log = log.clone();
         std::thread::spawn(move || writer(store, jrx, cfg, move |m| log(m)));
     }
-    let active = Arc::new(AtomicUsize::new(0));
+    let waiting = Arc::new(Waiting::default());
     let hosts = Arc::new(Hosts::default());
     for stream in listener.incoming() {
         let Ok(tcp) = stream else { continue };
-        let peer_addr = tcp.peer_addr().map(|a| a.to_string()).unwrap_or_default();
-        if active.fetch_add(1, Ordering::SeqCst) >= cfg.max_conns {
-            active.fetch_sub(1, Ordering::SeqCst);
-            log(&format!(
-                "{peer_addr}: refused, {} connections open",
-                cfg.max_conns
-            ));
-            continue; // dropping the socket closes it
-        }
-        let (tls, jobs, hosts, cfg, active, log) = (
+        let Ok(peer_addr) = tcp.peer_addr() else {
+            continue; // gone already
+        };
+        let slot = match waiting.enter(peer_addr.ip(), cfg.max_conns) {
+            Ok(slot) => slot,
+            Err(e) => {
+                log(&format!("{peer_addr}: {e}"));
+                continue; // dropping the socket closes it
+            }
+        };
+        let (tls, jobs, hosts, cfg, log) = (
             tls.clone(),
             jtx.clone(),
             hosts.clone(),
             cfg.clone(),
-            active.clone(),
             log.clone(),
         );
         std::thread::spawn(move || {
-            if let Err(e) = handle(tcp, tls, jobs, &hosts, &cfg) {
+            if let Err(e) = handle(tcp, slot, tls, jobs, &hosts, &cfg) {
                 log(&format!("{peer_addr}: {e}"));
             }
-            active.fetch_sub(1, Ordering::SeqCst);
         });
     }
     Ok(())
@@ -933,9 +993,10 @@ impl Client {
         Ok(self.conn.as_mut().expect("connected above"))
     }
 
-    /// Send one line and wait for the server's reply. On any I/O error the
-    /// connection is dropped; the caller may retry (the ledger treats an
-    /// exact re-send as a no-op).
+    /// Send one line and wait for what became of it. On an error (of the
+    /// network, or the server could not take the line) the connection is
+    /// dropped and the caller should send the line again: it may or may not
+    /// be in the ledger, which treats an exact re-send as a no-op.
     pub fn send(&mut self, line: &str) -> Result<Reply, String> {
         let res = (|| {
             let c = self.connect()?;
@@ -947,7 +1008,14 @@ impl Client {
             let text = read_line_bounded(c, MAX_LINE)
                 .map_err(|e| format!("receive: {e}"))?
                 .ok_or("server closed the connection")?;
-            serde_json::from_str::<Reply>(&text).map_err(|e| format!("bad reply: {e}"))
+            let r: Reply = serde_json::from_str(&text).map_err(|e| format!("bad reply: {e}"))?;
+            match r.result.as_str() {
+                "accepted" | "already_logged" | "rejected" => Ok(r),
+                other => Err(format!(
+                    "server: {other}: {}",
+                    r.reason.as_deref().unwrap_or("no reason given")
+                )),
+            }
         })();
         if res.is_err() {
             self.conn = None;
@@ -1172,10 +1240,16 @@ mod tests {
     #[test]
     fn a_hosts_connections_share_one_limit() {
         let hosts = Arc::new(Hosts::default());
-        let a1 = hosts.enter("a", 2, 10).unwrap();
-        let a2 = hosts.enter("a", 2, 10).unwrap();
-        assert!(hosts.enter("a", 2, 10).is_err());
-        let b = hosts.enter("b", 2, 10).unwrap(); // another host is free
+        let cfg = IngestConfig {
+            max_conns: 4,
+            max_conns_per_host: 2,
+            rate: 10,
+            ..Default::default()
+        };
+        let a1 = hosts.enter("a", &cfg).unwrap();
+        let a2 = hosts.enter("a", &cfg).unwrap();
+        assert!(hosts.enter("a", &cfg).is_err());
+        let b = hosts.enter("b", &cfg).unwrap(); // another host is free
         for _ in 0..5 {
             assert_eq!(a1.take() + a2.take(), Duration::ZERO);
         }
@@ -1184,14 +1258,49 @@ mod tests {
         assert_eq!(b.take(), Duration::ZERO);
         // leaving and coming back frees the place, not a new burst
         drop((a1, a2));
-        let again = hosts.enter("a", 2, 10).unwrap();
+        let again = hosts.enter("a", &cfg).unwrap();
         assert!(again.take() > Duration::ZERO);
         // a host that left is forgotten once its bucket would be full again
         drop(b);
         hosts.lock().get_mut("b").unwrap().bucket.at -= Duration::from_secs(1);
-        drop(hosts.enter("c", 2, 10).unwrap());
+        drop(hosts.enter("c", &cfg).unwrap());
         assert!(!hosts.lock().contains_key("b"));
         assert!(hosts.lock().contains_key("a"));
+        // four connections in all: `again` and three more
+        let more: Vec<_> = ["b", "c", "d"]
+            .iter()
+            .map(|h| hosts.enter(h, &cfg).unwrap())
+            .collect();
+        assert!(hosts.enter("e", &cfg).is_err());
+        drop(more);
+        assert!(hosts.enter("e", &cfg).is_ok());
+    }
+
+    #[test]
+    fn strangers_share_a_pool_of_their_own() {
+        let w = Arc::new(Waiting::default());
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        // 8 in all, 2 from one address
+        let a = w.enter(ip("192.0.2.1"), 8).unwrap();
+        let _a2 = w.enter(ip("::ffff:192.0.2.1"), 8).unwrap();
+        assert!(w.enter(ip("192.0.2.1"), 8).is_err());
+        drop(a);
+        let _a = w.enter(ip("192.0.2.1"), 8).unwrap();
+        // an IPv6 customer is its /64
+        let _b = w.enter(ip("2001:db8:0:1::1"), 8).unwrap();
+        let _b2 = w.enter(ip("2001:db8:0:1:ffff::2"), 8).unwrap();
+        assert!(w.enter(ip("2001:db8:0:1::3"), 8).is_err());
+        let _c: Vec<_> = ["2001:db8:0:2::1", "192.0.2.2", "192.0.2.3"]
+            .iter()
+            .map(|s| w.enter(ip(s), 8).unwrap())
+            .collect();
+        let d = w.enter(ip("192.0.2.4"), 8).unwrap();
+        assert!(w.enter(ip("192.0.2.5"), 8).is_err(), "9 waiting");
+        drop(d);
+        assert!(w.enter(ip("192.0.2.5"), 8).is_ok());
+        assert_eq!(w.lock().len(), 5, "addresses with nothing open are gone");
+        // even the smallest server lets one in
+        assert!(Arc::new(Waiting::default()).enter(ip("::1"), 1).is_ok());
     }
 
     /// (CA verifier without CRLs, [leaf]) with fixed validity dates.

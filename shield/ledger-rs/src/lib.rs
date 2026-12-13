@@ -44,6 +44,8 @@ pub mod net;
 mod proofs;
 #[cfg(feature = "tools")]
 pub mod store;
+#[cfg(any(feature = "tools", kani))]
+mod timed;
 pub mod tlog_witness;
 mod tree;
 #[cfg(feature = "tools")]
