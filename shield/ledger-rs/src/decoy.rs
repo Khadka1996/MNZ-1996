@@ -15,12 +15,15 @@
 //!   not chosen afterwards to fit somebody.
 //! * A decoy is noticed when its text appears in an event, so it works where
 //!   the thing it imitates would leave a trace in a log that an agent sends.
+//!   URL and JSON escapes and HTTP basic logins are decoded first; a text
+//!   that was hashed, encrypted or encoded in another way is not found.
 //!
 //! Only our own log is read. A decoy does not call home and runs nothing on
 //! anybody's machine (shield/docs/DECEPTION.md, RULES.md).
 
 use std::path::Path;
 
+use base64ct::{Base64Unpadded, Encoding};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
 
@@ -184,9 +187,19 @@ impl Decoy {
         Ok(Sha3_256::digest(&b).into())
     }
 
-    /// Whether `text` mentions this decoy. A user name counts only as a
-    /// whole word, in any case: `svc-backup-1` is not in `svc-backup-12`.
+    /// Whether an event with this text mentions the decoy, plainly or encoded.
     pub fn found_in(&self, text: &str) -> bool {
+        self.found_in_any(&forms(text))
+    }
+
+    /// The same for an event's [`forms`], made once for all decoys.
+    pub fn found_in_any(&self, forms: &[String]) -> bool {
+        forms.iter().any(|t| self.in_form(t))
+    }
+
+    /// A user name counts only as a whole word, in any case: `svc-backup-1`
+    /// is not in `svc-backup-12`.
+    fn in_form(&self, text: &str) -> bool {
         if self.kind != Kind::AdminUser {
             return self.values.iter().any(|v| text.contains(v.as_str()));
         }
@@ -201,6 +214,78 @@ impl Decoy {
     }
 }
 
+/// Most times a text is decoded: encoded by the client, the proxy, the log.
+const MAX_DECODE: usize = 3;
+
+/// The ways to read a logged text: as it is, with URL and JSON escapes
+/// decoded up to [`MAX_DECODE`] times, and the login of HTTP basic
+/// authentication.
+pub fn forms(text: &str) -> Vec<String> {
+    let mut out = vec![text.to_string()];
+    for i in 0..MAX_DECODE {
+        match unescape(&out[i]) {
+            Some(t) => out.push(t),
+            None => break,
+        }
+    }
+    let logins: Vec<String> = out.iter().flat_map(|t| basic_logins(t)).collect();
+    out.extend(logins);
+    out
+}
+
+/// `%41`, `\\x41`, `\\u0041` and `\\/` decoded once; None if there are none.
+fn unescape(text: &str) -> Option<String> {
+    let b = text.as_bytes();
+    let hex = |from: usize, n: usize| {
+        let d = b.get(from..from + n)?;
+        let s = std::str::from_utf8(d).ok()?;
+        let all = d.iter().all(u8::is_ascii_hexdigit);
+        all.then(|| u32::from_str_radix(s, 16).ok()).flatten()
+    };
+    let mut out = Vec::with_capacity(b.len());
+    let (mut i, mut changed) = (0, false);
+    while i < b.len() {
+        let (code, len) = match (b[i], b.get(i + 1)) {
+            (b'%', _) => (hex(i + 1, 2), 3),
+            (b'\\', Some(b'x')) => (hex(i + 2, 2), 4),
+            (b'\\', Some(b'u')) => (hex(i + 2, 4), 6),
+            (b'\\', Some(&c @ (b'/' | b'"' | b'\\'))) => (Some(u32::from(c)), 2),
+            _ => (None, 1),
+        };
+        match code {
+            // %C3%A9 is one character: keep the bytes, join them later
+            Some(c) if c < 256 && b[i + 1] != b'u' => out.push(c as u8),
+            Some(c) => {
+                let c = char::from_u32(c).unwrap_or(char::REPLACEMENT_CHARACTER);
+                out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+            None => {
+                out.push(b[i]);
+                i += 1;
+                continue;
+            }
+        }
+        changed = true;
+        i += len;
+    }
+    changed.then(|| String::from_utf8_lossy(&out).into_owned())
+}
+
+/// What follows each `Basic ` in `text`, decoded.
+fn basic_logins(text: &str) -> Vec<String> {
+    let lower = text.to_ascii_lowercase();
+    lower
+        .match_indices("basic ")
+        .filter_map(|(i, m)| {
+            let rest = &text[i + m.len()..];
+            let is_base64 = |c: char| c.is_ascii_alphanumeric() || c == '+' || c == '/';
+            let end = rest.find(|c| !is_base64(c)).unwrap_or(rest.len());
+            let raw = Base64Unpadded::decode_vec(&rest[..end]).ok()?;
+            Some(String::from_utf8_lossy(&raw).into_owned())
+        })
+        .collect()
+}
+
 /// The decoys of a store (`decoys.json`, mode 0600).
 pub fn load(path: &Path) -> Result<Vec<Decoy>, String> {
     if !path.exists() {
@@ -209,7 +294,7 @@ pub fn load(path: &Path) -> Result<Vec<Decoy>, String> {
     serde_json::from_str(&read_secret(path)?).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-pub fn save(path: &Path, decoys: &[Decoy]) -> Result<(), String> {
+pub fn save(path: &Path, decoys: &[&Decoy]) -> Result<(), String> {
     let text = serde_json::to_string(decoys).map_err(|e| e.to_string())?;
     atomic_write(path, text.as_bytes(), true)
 }
@@ -264,6 +349,80 @@ mod tests {
             "ésvc-root1",
         ] {
             assert!(!d.found_in(miss), "{miss}");
+        }
+    }
+
+    #[test]
+    fn encoded_mentions_are_found() {
+        let key = Decoy::new(Kind::ApiKey, "x", Some("key_ab+/9")).unwrap().0;
+        for hit in [
+            "/?k=key_ab%2B%2f9",
+            "/?k=%6b%65y_ab%2B/9",
+            "/?k=key_ab%252B%252F9",     // encoded twice
+            "/?k=key_ab%25252B%25252F9", // three times
+            r#"{\"k\":\"key_ab+\/9\"}"#,
+            r"\x6bey_ab\u002b/9",
+            r"key_ab\\u002b/9",                          // JSON within JSON
+            "authorization: basic YXBwOmtleV9hYisvOQ==", // app:key_ab+/9
+            "Authorization: Basic YXBwOmtleV9hYisvOQ",   // without padding
+        ] {
+            assert!(key.found_in(hit), "{hit}");
+        }
+        for miss in [
+            "",
+            "%",
+            "%%%2",
+            "\\",
+            "\\x6",
+            "\\u00",
+            "\\ud800",
+            "100% basic",
+            "Basic !!",
+            "Basic YXBw",
+            "key_ab%2B%2",
+            "é%é\\é",
+        ] {
+            assert!(!key.found_in(miss), "{miss}");
+        }
+        let user = Decoy::new(Kind::AdminUser, "x", Some("svc-root1"))
+            .unwrap()
+            .0;
+        assert!(user.found_in("user=%20svc-root1%20"));
+        assert!(!user.found_in("user=%61svc-root1"));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn any_text_can_be_read(text in r#"([%\\xu/"0-9a-f=+ ]|Basic |\\PC){0,60}"#) {
+            let f = forms(&text);
+            proptest::prop_assert_eq!(&f[0], &text);
+            // decoding only ever shortens, so the work is bounded
+            let total: usize = f.iter().map(String::len).sum();
+            proptest::prop_assert!(total <= 3 * 8 * (text.len() + 1), "{total}");
+        }
+
+        #[test]
+        fn any_mix_of_escapes_is_found(
+            how in proptest::collection::vec(proptest::collection::vec(0..4u8, 80), 0..=3),
+        ) {
+            let d = Decoy::new(Kind::ApiKey, "x", Some("key_ab+/9")).unwrap().0;
+            let mut text = "key_ab+/9".to_string();
+            for round in &how {
+                text = text
+                    .bytes()
+                    .enumerate()
+                    .map(|(i, b)| match round[i % round.len()] {
+                        1 => format!("%{b:02x}"),
+                        2 => format!("\\x{b:02X}"),
+                        3 => format!("\\u{b:04x}"),
+                        // an encoder that escapes anything escapes these
+                        _ if b == b'%' => "%25".into(),
+                        _ if b == b'\\' => "\\\\".into(),
+                        _ => char::from(b).to_string(),
+                    })
+                    .collect();
+            }
+            proptest::prop_assert!(d.found_in(&format!("k={text}&x")), "{text}");
         }
     }
 
@@ -336,7 +495,7 @@ mod tests {
                 Decoy::new(Kind::ApiKey, &t, Some(&t)).unwrap().0
             })
             .collect();
-        save(&f, &all).unwrap();
+        save(&f, &all.iter().collect::<Vec<_>>()).unwrap();
         assert!(load(&f).unwrap() == all);
         let _ = std::fs::remove_dir_all(&d);
     }

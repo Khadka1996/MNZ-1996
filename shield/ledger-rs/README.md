@@ -378,16 +378,22 @@ in your own format.
 - The ledger compares every event it accepts with the decoys. A match is
   printed for the operator (`DECOY TOUCHED`, in the log of `mnz-ingest`) and
   logged as a `ledger.decoy-touched` event, once an hour per host and decoy.
+  An alert that could not be written (crash, full disk) is made up for.
+- URL and JSON escapes (up to three deep) and HTTP basic logins are decoded
+  before comparing.
 - **The list stays with the log** (`decoys.json`, mode 0600): a thief on a
   host cannot look up what to avoid, and the sender is not told of a match.
 - **Made before it was touched, provably:** the log holds a commitment to
   each decoy from when it was made, without giving it away.
-  `verify-store` warns if the list was changed or emptied afterwards.
+  If the list is changed or emptied afterwards, `decoys` and `decoy-touches`
+  say so and exit 1, `mnz-ingest` says so when it starts, and `verify-store`
+  warns; alerts already in the log are still shown.
 - It works on a running server, like `register-host`.
 
 Limits: a decoy is noticed only where its text reaches the log. A fake cloud
 key tried at the cloud provider, a password your service does not log, or a
-text that was encoded on the way leaves nothing to find. Somebody who already
+text that was hashed, encrypted or encoded in some other way leaves nothing
+to find. Somebody who already
 controls a sending host may be able to tell a match from the slower answer,
 but by then the alert is logged. Your own searches for a decoy in logged
 shells count as touches too. Plant the text by redirecting it to a file.

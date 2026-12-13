@@ -706,10 +706,11 @@ fn a_bot_walking_the_decoys_is_always_seen() {
             r#"192.0.2.66 - - "POST /login HTTP/1.1" 401 token="{v}" ua="curl""#
         )]);
         let report = w.ship();
-        // each `ship` starts the ledger anew, so the second value of one
-        // decoy is reported too
-        assert_eq!(report.matches("DECOY TOUCHED").count(), 1, "{report}");
-        assert!(report.contains(&format!("({kind}, planted on web-1)")));
+        // the second value of one decoy, from the same host, is no news
+        let first = loot.iter().find(|(k, _)| k == kind).unwrap().1 == *v;
+        let alerts = report.matches("DECOY TOUCHED").count();
+        assert_eq!(alerts, usize::from(first), "{report}");
+        assert!(!first || report.contains(&format!("({kind}, planted on web-1)")));
     }
     let (c, out) = touches();
     assert_eq!((c, out.lines().count()), (1, 5), "{out}");
@@ -720,10 +721,39 @@ fn a_bot_walking_the_decoys_is_always_seen() {
     assert!(count("api-key").starts_with("1 event(s)"), "{out}");
     assert!(count("cloud-key").starts_with("2 event(s)"), "{out}");
     assert!(count("config-file").starts_with("3 event(s)"), "{out}");
-    // each alert is in the log, sealed, and the log is in order
+    // each alert is in the log, and the log is in order
     let log = fs::read_to_string(w.events_file()).unwrap();
-    assert_eq!(log.matches("ledger.decoy-touched").count(), 8);
+    assert_eq!(log.matches("ledger.decoy-touched").count(), 5);
     assert!(w.verify_store().status.success());
+
+    // emptying the list does not make it look as if nothing had happened
+    let list = w.store.join("decoys.json");
+    for empty in [true, false] {
+        if empty {
+            fs::write(&list, "[]").unwrap();
+        } else {
+            fs::remove_file(&list).unwrap();
+        }
+        let o = run(LEDGER, &["decoy-touches", "--store", p(&w.store)], None);
+        let (out, err) = (
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr),
+        );
+        assert_eq!((code(&o), out.lines().count()), (1, 5), "{out}{err}");
+        assert_eq!(err.matches("not watched").count(), 5, "{err}");
+    }
+    // nor does a list emptied before anything was touched
+    let quiet = World::new("decoys-quiet");
+    let new = ["decoy-new", "--store", p(&quiet.store), "--kind", "api-key"];
+    ok(LEDGER, &[&new[..], &["--label", "x"]].concat(), None);
+    fs::write(quiet.store.join("decoys.json"), "[]").unwrap();
+    for cmd in ["decoy-touches", "decoys"] {
+        let o = run(LEDGER, &[cmd, "--store", p(&quiet.store)], None);
+        assert_eq!(code(&o), 1, "{cmd}");
+    }
+    let o = run(LEDGER, &["append", "--store", p(&quiet.store)], Some(""));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not watched"));
+    let _ = fs::remove_dir_all(&quiet.base);
     let _ = fs::remove_dir_all(&w.base);
 }
 

@@ -463,6 +463,12 @@ fn checkpoint_due(cfg: &IngestConfig, since: u64, elapsed: Duration, closing: bo
 /// The single writer: owns the store, applies jobs in arrival order, signs
 /// checkpoints on count or time.
 fn writer(mut store: Store, jobs: mpsc::Receiver<Work>, cfg: IngestConfig, log: impl Fn(&str)) {
+    for m in store.decoy_notes() {
+        log(&format!("WARNING: {m}"));
+    }
+    for a in store.take_alerts() {
+        log(&a);
+    }
     let mut since = 0u64;
     let mut last_cp = Instant::now();
     let tick = if cfg.checkpoint_interval.is_zero() {

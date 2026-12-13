@@ -101,6 +101,14 @@ struct DecoyTouchedPayload {
     seq: u64,
 }
 
+struct OwedAlert {
+    log: DecoyTouchedPayload,
+    /// the decoy, as the operator named it
+    name: String,
+    /// whether the operator has heard
+    told: bool,
+}
+
 /// The touches of one decoy from one host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecoyTouches {
@@ -938,12 +946,14 @@ pub struct Store {
     c2sp: Option<LogSigner>,
     c2sp_checkpoints: Vec<StoredC2sp>,
     tracker: Tracker,
-    /// the decoys every event is compared with
-    decoys: Vec<Decoy>,
+    /// the decoys every event is compared with, each with its commitment
+    decoys: Vec<(Hash, Decoy)>,
     /// what is wrong with decoys.json, compared with the log
     decoy_notes: Vec<String>,
     /// when a (decoy, host) was last reported
     touched: HashMap<(String, HostId), u64>,
+    /// touches whose alert is not logged yet
+    owed: std::collections::BTreeMap<(String, HostId), OwedAlert>,
     /// touches nobody has been told about yet
     alerts: Vec<String>,
     /// what the admission rules said when the store was opened
@@ -1070,6 +1080,7 @@ impl Store {
             decoys: Vec::new(),
             decoy_notes: Vec::new(),
             touched: HashMap::new(),
+            owed: Default::default(),
             alerts: Vec::new(),
             replay_problems: Vec::new(),
             unchecked: 0,
@@ -1089,6 +1100,9 @@ impl Store {
             .collect();
         if want.contains(&0) {
             s.tips_at.insert(0, genesis_tip());
+        }
+        for d in decoy::load(&dir.join(Self::DECOYS))? {
+            s.decoys.push((d.commitment()?, d));
         }
         let ev_path = dir.join(Self::EVENTS);
         let mut note = s.replayed();
@@ -1117,6 +1131,8 @@ impl Store {
                 s.seq_anomalies.clear();
                 s.tracker = Tracker::default();
                 s.replay_problems.clear();
+                s.touched.clear();
+                s.owed.clear();
                 continue;
             }
             s.unchecked = covered;
@@ -1133,7 +1149,7 @@ impl Store {
                 if write { " removed" } else { "" }
             ));
         }
-        s.load_decoys()?;
+        s.check_decoys();
         for (i, l) in cs_lines.iter().enumerate() {
             s.cosigs
                 .push(serde_json::from_str(l).map_err(|e| parse(Self::COSIGS, i, e))?);
@@ -1154,6 +1170,7 @@ impl Store {
                     &serde_json::json!({ "detail": t }).to_string(),
                 )?;
             }
+            s.log_owed_alerts()?;
             s.finish_rotation()?;
         }
         Ok(s)
@@ -1348,6 +1365,7 @@ impl Store {
         }
         self.ledger.append(e);
         self.offsets.push(offset);
+        self.watch_decoys(i, e);
     }
 
     /// Logged event `i`, read back from events.jsonl.
@@ -1421,6 +1439,8 @@ impl Store {
             serde_json::from_str::<Submission>(line)
                 .map_err(|e| format!("malformed submission: {e}"))
         };
+        // from a touch whose alert could not be written
+        self.log_owed_alerts()?;
         let (verdict, who) = match &parsed {
             Ok(sub) => {
                 let e = sub.event(now_secs());
@@ -1437,7 +1457,7 @@ impl Store {
                         event: WireEvent::from(&e),
                         auth: sub.auth.clone(),
                     })?;
-                    self.watch_decoys(&e)?;
+                    self.log_owed_alerts()?;
                 }
                 (
                     v,
@@ -1470,39 +1490,39 @@ impl Store {
         })
     }
 
-    /// Read decoys.json. Only decoys the log has a commitment to are
-    /// watched: an alert for any other would prove nothing.
-    fn load_decoys(&mut self) -> Result<(), String> {
-        let logged = &self.tracker.decoys;
-        for d in decoy::load(&self.dir.join(Self::DECOYS))? {
-            match logged.get(&d.id) {
-                Some(c) if d.commitment().as_ref() == Ok(c) => self.decoys.push(d),
-                Some(_) => self.decoy_notes.push(format!(
-                    "decoy {} was changed after it was logged; not watched",
-                    d.id
-                )),
+    /// Compare decoys.json with the log. Only decoys the log has a
+    /// commitment to are watched: an alert for any other proves nothing.
+    fn check_decoys(&mut self) {
+        let (logged, notes) = (&self.tracker.decoys, &mut self.decoy_notes);
+        self.decoys.retain(|(c, d)| {
+            let why = match logged.get(&d.id) {
+                Some(l) if l == c => return true,
+                Some(_) => "was changed after it was logged",
                 // a crash between writing the file and the log
-                None => self.decoy_notes.push(format!(
-                    "decoy {} is not in the log; not watched, make a new one",
-                    d.id
-                )),
-            }
-        }
+                None => "is not in the log",
+            };
+            notes.push(format!("decoy {} {why}: not watched", d.id));
+            false
+        });
         for id in logged.keys() {
-            if !self.decoys.iter().any(|d| d.id == *id) {
-                self.decoy_notes.push(format!(
-                    "decoy {id} is in the log but not watched: {} has been changed",
+            if !self.decoys.iter().any(|(_, d)| d.id == *id) {
+                notes.push(format!(
+                    "decoy {id} is in the log but not watched: {} was changed",
                     Self::DECOYS
                 ));
             }
         }
-        self.decoy_notes.sort();
-        Ok(())
+        notes.sort();
     }
 
     /// The decoys being watched.
-    pub fn decoys(&self) -> &[Decoy] {
-        &self.decoys
+    pub fn decoys(&self) -> Vec<&Decoy> {
+        self.decoys.iter().map(|(_, d)| d).collect()
+    }
+
+    /// Decoys that should be watched but are not, and why.
+    pub fn decoy_notes(&self) -> &[String] {
+        &self.decoy_notes
     }
 
     /// Make a decoy and watch it from now on. Returns it and the text to
@@ -1517,50 +1537,77 @@ impl Store {
             return Err(format!("there are {MAX_DECOYS} decoys already"));
         }
         let (d, plant) = Decoy::new(kind, label, value)?;
+        let c = d.commitment()?;
         let p = serde_json::to_string(&DecoyRegisteredPayload {
             decoy: d.id.clone(),
-            commitment: to_hex(&d.commitment()?),
+            commitment: to_hex(&c),
         })
         .map_err(|e| e.to_string())?;
         // the file first: a commitment nobody can open would be no use
-        let mut all = self.decoys.clone();
-        all.push(d.clone());
+        let mut all = self.decoys();
+        all.push(&d);
         decoy::save(&self.dir.join(Self::DECOYS), &all)?;
         self.append_ledger_event(EV_DECOY_REGISTERED, "info", &p)?;
-        self.decoys = all;
+        self.decoys.push((c, d.clone()));
         Ok((d, plant))
     }
 
-    /// Log an alert if the event just written mentions a decoy.
-    fn watch_decoys(&mut self, e: &Event) -> Result<(), String> {
-        let event = self.ledger.size() - 1;
-        let hits: Vec<(String, String)> = self
-            .decoys
-            .iter()
-            .filter(|d| d.found_in(&e.payload))
-            .map(|d| (d.id.clone(), d.to_string()))
-            .collect();
-        for (decoy, name) in hits {
-            let key = (decoy.clone(), (e.tenant_id.clone(), e.host_id.clone()));
-            let now = e.ingest_time;
-            let last = self.touched.get(&key);
-            if last.is_some_and(|t| now.abs_diff(*t) < TOUCH_QUIET_SECS) {
+    /// Take event `i` into account, when it is written and when the log is
+    /// read again: a mention of a decoy is owed an alert, unless the last one
+    /// for this decoy and host is recent; an alert settles it.
+    fn watch_decoys(&mut self, i: usize, e: &Event) {
+        if e.tenant_id == LEDGER_ID {
+            if e.event_type == EV_DECOY_TOUCHED {
+                if let Ok(p) = serde_json::from_str::<DecoyTouchedPayload>(&e.payload) {
+                    let key = (p.decoy, (p.tenant, p.host));
+                    self.owed.remove(&key);
+                    self.touched.insert(key, e.ingest_time);
+                }
+            }
+            return;
+        }
+        if self.decoys.is_empty() {
+            return;
+        }
+        let forms = decoy::forms(&e.payload);
+        for (c, d) in &self.decoys {
+            // only from when it was made
+            if self.tracker.decoys.get(&d.id) != Some(c) || !d.found_in_any(&forms) {
                 continue;
             }
-            let p = serde_json::to_string(&DecoyTouchedPayload {
-                decoy,
-                event,
-                tenant: e.tenant_id.clone(),
-                host: e.host_id.clone(),
-                seq: e.seq_no,
-            })
-            .map_err(|e| e.to_string())?;
-            self.append_ledger_event(EV_DECOY_TOUCHED, "critical", &p)?;
-            self.touched.insert(key, now);
+            let key = (d.id.clone(), (e.tenant_id.clone(), e.host_id.clone()));
+            let last = self.touched.get(&key);
+            if last.is_some_and(|t| e.ingest_time.abs_diff(*t) < TOUCH_QUIET_SECS) {
+                continue;
+            }
+            self.owed.entry(key).or_insert_with(|| OwedAlert {
+                log: DecoyTouchedPayload {
+                    decoy: d.id.clone(),
+                    event: i,
+                    tenant: e.tenant_id.clone(),
+                    host: e.host_id.clone(),
+                    seq: e.seq_no,
+                },
+                name: d.to_string(),
+                told: false,
+            });
+        }
+    }
+
+    /// Tell the operator and log the alerts still owed. One that cannot be
+    /// written stays owed, also across a restart.
+    fn log_owed_alerts(&mut self) -> Result<(), String> {
+        for a in self.owed.values_mut().filter(|a| !a.told) {
+            a.told = true;
             self.alerts.push(format!(
-                "DECOY TOUCHED: {name}: event {event} from {}/{}",
-                e.tenant_id, e.host_id
+                "DECOY TOUCHED: {}: event {} from {}/{}",
+                a.name, a.log.event, a.log.tenant, a.log.host
             ));
+        }
+        while let Some(a) = self.owed.values().next() {
+            let p = serde_json::to_string(&a.log).map_err(|e| e.to_string())?;
+            // settles it, through `watch_decoys`
+            self.append_ledger_event(EV_DECOY_TOUCHED, "critical", &p)?;
         }
         Ok(())
     }
@@ -1570,26 +1617,38 @@ impl Store {
         std::mem::take(&mut self.alerts)
     }
 
-    /// Every mention of a watched decoy in the whole log, by decoy and host.
+    /// Every mention of a watched decoy in the whole log, by decoy and host;
+    /// for decoys no longer watched, the alerts the log holds.
     pub fn decoy_touches(&self) -> Result<Vec<DecoyTouches>, String> {
-        let mut found = std::collections::BTreeMap::<(usize, HostId), DecoyTouches>::new();
+        let mut found = std::collections::BTreeMap::<(String, HostId), DecoyTouches>::new();
+        let mut add = |id: &str, name: String, tenant: &str, host: &str, event: usize| {
+            found
+                .entry((id.into(), (tenant.into(), host.into())))
+                .or_insert_with(|| DecoyTouches {
+                    decoy: name,
+                    tenant_id: tenant.into(),
+                    host_id: host.into(),
+                    events: 0,
+                    first: event,
+                })
+                .events += 1;
+        };
         self.for_each_event(|i, e| {
             if e.tenant_id == LEDGER_ID {
+                if e.event_type == EV_DECOY_TOUCHED {
+                    if let Ok(p) = serde_json::from_str::<DecoyTouchedPayload>(&e.payload) {
+                        if !self.decoys.iter().any(|(_, d)| d.id == p.decoy) {
+                            let name = format!("{} (not watched any more)", p.decoy);
+                            add(&p.decoy, name, &p.tenant, &p.host, p.event);
+                        }
+                    }
+                }
                 return;
             }
-            for (n, d) in self.decoys.iter().enumerate() {
-                if d.found_in(&e.payload) {
-                    let host = (e.tenant_id.clone(), e.host_id.clone());
-                    found
-                        .entry((n, host))
-                        .or_insert_with(|| DecoyTouches {
-                            decoy: d.to_string(),
-                            tenant_id: e.tenant_id.clone(),
-                            host_id: e.host_id.clone(),
-                            events: 0,
-                            first: i,
-                        })
-                        .events += 1;
+            let forms = decoy::forms(&e.payload);
+            for (_, d) in &self.decoys {
+                if d.found_in_any(&forms) {
+                    add(&d.id, d.to_string(), &e.tenant_id, &e.host_id, i);
                 }
             }
         })?;
@@ -2216,6 +2275,12 @@ impl Store {
         r.problems.extend(self.admission_problems());
         r.warnings.extend(self.torn.iter().cloned());
         r.warnings.extend(self.decoy_notes.iter().cloned());
+        r.warnings.extend(self.owed.values().map(|a| {
+            format!(
+                "event {} touches a decoy ({}) and no alert was logged",
+                a.log.event, a.name
+            )
+        }));
         let leaves = self.ledger.leaves();
         let schedule = self.schedule();
         let mut prev: Option<Checkpoint> = None;
@@ -3435,7 +3500,7 @@ mod tests {
         // after a restart it is still watched; alerts are part of the log
         drop(s);
         let mut s = Store::open(&d, true).unwrap();
-        assert!(s.decoys() == [decoy.clone()]);
+        assert!(s.decoys() == [&decoy]);
         let t = s.decoy_touches().unwrap();
         let got: Vec<_> = t
             .iter()
@@ -3456,11 +3521,67 @@ mod tests {
             (was.replace(&decoy.id, "d-0"), "is not in the log"),
             ("[]".into(), "but not watched"),
         ] {
-            decoy::save(&f, &serde_json::from_str::<Vec<Decoy>>(&now).unwrap()).unwrap();
+            atomic_write(&f, now.as_bytes(), true).unwrap();
             let s = Store::open(&d, false).unwrap();
             assert!(s.decoys().is_empty());
             let w = s.verify().warnings;
             assert!(w.iter().any(|w| w.contains(note)), "{note}: {w:?}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mentions_from_before_a_decoy_was_made_stay_quiet() {
+        let (d, k) = (tmpdir("decoy-early"), [5u8; 32]);
+        Store::init(&d).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        s.register_host("acme", "web-1", &to_hex(&agent_public_key(&k)))
+            .unwrap();
+        s.submit(&signed_line(&k, 0, 0, "t", "early-bait"), true)
+            .unwrap();
+        s.new_decoy(Kind::ApiKey, "x", Some("early-bait")).unwrap();
+        drop(s);
+        let mut s = Store::open(&d, true).unwrap();
+        assert_eq!((s.take_alerts().len(), s.ledger.size()), (0, 3));
+        // the operator can still find it
+        assert_eq!(s.decoy_touches().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The program died between logging an event and logging the alert.
+    #[test]
+    fn an_alert_lost_in_a_crash_is_made_up_for() {
+        let (d, k) = (tmpdir("decoy-crash"), [5u8; 32]);
+        Store::init(&d).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        s.register_host("acme", "web-1", &to_hex(&agent_public_key(&k)))
+            .unwrap();
+        s.new_decoy(Kind::ApiKey, "x", Some("log.line-bait"))
+            .unwrap();
+        let touch = signed_line(&k, 0, 0, "t", "log.line-bait");
+        s.submit(&touch, true).unwrap();
+        drop(s);
+        let f = d.join(Store::EVENTS);
+        let log = std::fs::read_to_string(&f).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert!(lines[3].contains(EV_DECOY_TOUCHED));
+        std::fs::write(&f, lines[..3].join("\n") + "\n").unwrap();
+
+        // whoever only reads the store is told
+        let s = Store::open(&d, false).unwrap();
+        let w = s.verify().warnings.join("\n");
+        assert!(w.contains("event 2 touches a decoy"), "{w}");
+        drop(s);
+        // whoever opens it for writing logs the alert, once
+        for alerts in [1, 0] {
+            let mut s = Store::open(&d, true).unwrap();
+            assert_eq!(s.take_alerts().len(), alerts);
+            // a re-send does not bring another one
+            assert_eq!(s.submit(&touch, true).unwrap(), Outcome::AlreadyLogged);
+            assert_eq!(s.take_alerts().len(), 0);
+            assert_eq!(s.ledger.size(), 4);
+            let w = s.verify().warnings.join("\n");
+            assert!(!w.contains("touches a decoy"), "{w}");
         }
         let _ = std::fs::remove_dir_all(&d);
     }

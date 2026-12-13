@@ -292,6 +292,9 @@ fn main() {
             for d in s.decoys() {
                 println!("{d}");
             }
+            if warn_decoys(&s) {
+                exit(1);
+            }
         }
         "decoy-touches" => {
             let s = Store::open(dir, false).unwrap_or_else(|e| die(2, e));
@@ -302,7 +305,7 @@ fn main() {
                     t.decoy, t.tenant_id, t.host_id, t.events, t.first
                 );
             }
-            if !found.is_empty() {
+            if warn_decoys(&s) || !found.is_empty() {
                 exit(1);
             }
             eprintln!("none of the {} decoys was touched", s.decoys().len());
@@ -410,6 +413,14 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Say which decoys are not watched although they should be.
+fn warn_decoys(s: &Store) -> bool {
+    for n in s.decoy_notes() {
+        eprintln!("mnz-ledger: WARNING: {n}");
+    }
+    !s.decoy_notes().is_empty()
+}
+
 fn print_pubkey(s: &Store) {
     let v = admin::pubkey_json(s);
     println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -461,6 +472,10 @@ fn read_all(src: &str) -> String {
 /// disk (fsync) before the next line is read.
 fn append(dir: &Path, require_auth: bool, every: u64) {
     let mut s = Store::open(dir, true).unwrap_or_else(|e| die(2, e));
+    warn_decoys(&s);
+    for a in s.take_alerts() {
+        eprintln!("{a}");
+    }
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
     let (mut ok, mut dup, mut rej, mut gaps, mut since) = (0u64, 0u64, 0u64, 0u64, 0u64);
