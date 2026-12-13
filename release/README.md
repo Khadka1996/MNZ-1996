@@ -29,13 +29,15 @@ that the two builds agree.
 
 ```sh
 gh attestation verify mnz-verify --repo Khadka1996/MNZ-1996 \
-  --signer-workflow Khadka1996/MNZ-1996/.github/workflows/release.yml
+  --signer-workflow Khadka1996/MNZ-1996/.github/workflows/build-binaries.yml \
+  --source-digest <the release's commit> --deny-self-hosted-runners
 ```
 
 This checks a Sigstore-signed [SLSA v1](https://slsa.dev/spec/v1.0/)
 statement: this exact file (by SHA-256) was built by
-`.github/workflows/release.yml` in this repository, from a named commit,
-on a GitHub-hosted runner. The signature is logged in Sigstore's public
+`.github/workflows/build-binaries.yml` in this repository, from a named
+commit, on a GitHub-hosted runner. (Binaries built before 2026-12-13 were
+signed by `release.yml`.) The signature is logged in Sigstore's public
 transparency log (Rekor).
 
 ## Software bill of materials
@@ -78,11 +80,18 @@ told to use an HSM.
   show the source is free of bugs, or that the dependencies are.
   Dependencies are pinned, audited with `cargo-deny`, and listed in
   [DEPENDENCY-POLICY.md](../DEPENDENCY-POLICY.md).
-- **Provenance:** this is SLSA Build Level 2: the provenance is signed by
-  the hosted build service, not by a maintainer's key. It is not Level 3,
-  which needs the build isolated in a separate reusable workflow so that
-  build steps cannot influence the provenance. Reproducibility
-  covers most of that gap, since anyone can rebuild and compare.
+- **Provenance:** built to meet SLSA Build Level 3, by our own reading of
+  the [requirements](https://slsa.dev/spec/v1.2/build-requirements); nobody
+  has assessed it. The provenance is signed by the hosted build service, not
+  by a maintainer's key. The job that compiles the code has no signing
+  identity and no write access; a separate job signs and runs no project
+  code; each has a fresh machine and no cache. So a malicious build script in
+  a dependency cannot forge a statement about another commit or file.
+- **What Level 3 does not stop:** such a build script could still change the
+  binaries of its own build, and the provenance would honestly say which
+  commit they came from. Whoever can push to this repository can also change
+  the workflows; that shows in the commit the provenance names. Rebuilding
+  elsewhere and reading the source are the checks for both.
 - **Trust in the image:** the build trusts the pinned official Rust image.
   Rebuilding from a different base (e.g. a bootstrapped toolchain) is
   not done yet.

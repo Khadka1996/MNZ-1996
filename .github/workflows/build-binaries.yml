@@ -1,0 +1,122 @@
+name: build-binaries
+
+# The release build, isolated from the signing of its provenance (SLSA Build
+# Level 3; release/README.md). Called by release.yml, never run by itself.
+#
+#   build   runs this project's code (compilers, build scripts of every
+#           dependency). It has no signing identity and no write access, so
+#           nothing it runs can sign, or change, a provenance statement.
+#   attest  has the signing identity and runs no code of this project: it
+#           takes the files, and GitHub's own action states where they came
+#           from. The signer recorded in the provenance is this file.
+#
+# Each job runs on a fresh GitHub-hosted machine, and no cache is used.
+
+on:
+  workflow_call:
+    outputs:
+      artifact:
+        description: Name of the artifact with the binaries, SBOM and checksums
+        value: ${{ jobs.build.outputs.artifact }}
+
+permissions: {}
+
+jobs:
+  build:
+    name: Reproducible build (no signing identity)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      artifact: ${{ steps.names.outputs.artifact }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: This job cannot sign
+        run: |
+          if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+            echo "the build job can ask for a signing identity: it must not" >&2
+            exit 1
+          fi
+
+      - name: Build twice from scratch; every binary must be byte-identical
+        run: KEEP="$PWD/dist" release/check-reproducible.sh
+
+      - name: Software bill of materials (CycloneDX, deterministic)
+        run: |
+          python3 -I release/make-sbom.py > dist/mnz-1996.cdx.json
+          # separate from SHA256SUMS, which must stay the binaries only:
+          # release/check-reproducible.sh diffs it against a fresh build
+          (cd dist && sha256sum mnz-1996.cdx.json > SBOM.SHA256SUMS)
+
+      - name: Name the artifact after the commit
+        id: names
+        run: echo "artifact=mnz-1996-linux-x86_64-$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Hand the files over
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.names.outputs.artifact }}
+          path: dist/
+          if-no-files-found: error
+
+  attest:
+    name: Sign SLSA provenance (runs no project code)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read # gh attestation verify
+      id-token: write # Sigstore signing identity
+      attestations: write # store the attestation
+    steps:
+      - name: Take the files from the build job
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: dist
+          merge-multiple: true
+
+      - name: The checksums are for exactly these files
+        working-directory: dist
+        run: |
+          sha256sum --strict --check SHA256SUMS SBOM.SHA256SUMS
+          diff <(ls mnz-* | sort) <(cut -c67- SHA256SUMS SBOM.SHA256SUMS | sort)
+
+      - name: Sign SLSA build provenance (Sigstore)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+
+      - name: Sign SLSA build provenance for the SBOM
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist/SBOM.SHA256SUMS
+
+      - name: The provenance verifies, and only as it should
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          verify() { # FILE WORKFLOW COMMIT
+            gh attestation verify "$1" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/$2" \
+              --source-digest "$3" --deny-self-hosted-runners
+          }
+          for f in dist/mnz-*; do # binaries and the SBOM
+            verify "$f" build-binaries.yml "$GITHUB_SHA"
+          done
+          refused() { # WHAT, then as verify
+            what="$1"; shift
+            if verify "$@"; then echo "accepted $what" >&2; exit 1; fi
+            echo "refused, as it must be: $what"
+          }
+          refused "another signer" dist/mnz-verify release.yml "$GITHUB_SHA"
+          refused "another commit" dist/mnz-verify build-binaries.yml "$(printf '0%.0s' {1..40})"
+          cp dist/mnz-verify changed && printf x >> changed
+          refused "a changed binary" changed build-binaries.yml "$GITHUB_SHA"

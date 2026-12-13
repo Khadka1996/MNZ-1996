@@ -1,12 +1,12 @@
 name: release
 
-# Reproducible release binaries with signed SLSA build provenance.
+# Reproducible release binaries with signed SLSA Build Level 3 provenance.
 #
-# Builds the binaries twice from scratch (release/check-reproducible.sh)
-# and stops unless both are byte-identical; then signs SLSA v1 provenance
-# for every binary with Sigstore (GitHub artifact attestations) and checks
-# it. Anyone can verify a binary two independent ways (release/README.md):
-# rebuild it and compare bytes, or `gh attestation verify` it.
+# build-binaries.yml builds the binaries twice from scratch, stops unless
+# both builds are byte-identical, and signs provenance for every binary in a
+# separate job that runs no project code. Anyone can verify a binary two
+# independent ways (release/README.md): rebuild it and compare bytes, or
+# `gh attestation verify` it.
 #
 # A tag v* also creates a DRAFT GitHub release with the binaries; nothing
 # is published until a maintainer publishes the draft by hand.
@@ -16,66 +16,43 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
-  build:
-    name: Reproducible build, provenance, draft release
-    runs-on: ubuntu-24.04
+  binaries:
+    name: Binaries
     permissions:
-      contents: write # draft release (tags only)
-      id-token: write # Sigstore signing identity for the attestation
-      attestations: write # store the attestation
+      contents: read
+      id-token: write # used only by the attest job in there
+      attestations: write
+    uses: ./.github/workflows/build-binaries.yml
+
+  draft:
+    name: Draft release (tags only; published by hand)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: binaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # the draft release
     steps:
-      - name: Check out
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Take the attested files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          persist-credentials: false
+          name: ${{ needs.binaries.outputs.artifact }}
+          path: dist
 
-      - name: Build twice from scratch; every binary must be byte-identical
-        run: KEEP="$PWD/dist" release/check-reproducible.sh
-
-      - name: Software bill of materials (CycloneDX, deterministic)
-        run: |
-          python3 -I release/make-sbom.py > dist/mnz-1996.cdx.json
-          # separate from SHA256SUMS, which must stay the binaries only:
-          # release/check-reproducible.sh diffs it against a fresh build
-          (cd dist && sha256sum mnz-1996.cdx.json > SBOM.SHA256SUMS)
-
-      - name: Sign SLSA build provenance (Sigstore)
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-checksums: dist/SHA256SUMS
-
-      - name: Sign SLSA build provenance for the SBOM
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-checksums: dist/SBOM.SHA256SUMS
-
-      - name: The provenance verifies for every binary
+      - name: Create the draft
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          for f in dist/mnz-*; do # binaries and the SBOM
-            gh attestation verify "$f" --repo "$GITHUB_REPOSITORY" \
-              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
-              --source-digest "$GITHUB_SHA"
-          done
-
-      - name: Keep the binaries with this run
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: mnz-1996-linux-x86_64-${{ github.sha }}
-          path: dist/
-          if-no-files-found: error
-
-      - name: Draft release (tags only; published by hand)
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
+          for f in dist/mnz-*; do # the files that were attested, nothing else
+            gh attestation verify "$f" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/build-binaries.yml" \
+              --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          done
           gh release create "$TAG" --draft --verify-tag \
             --title "MNZ-1996 $TAG (research prototype)" \
             --notes "Reproducible build of $GITHUB_SHA with signed SLSA provenance. Verify before use: see release/README.md." \

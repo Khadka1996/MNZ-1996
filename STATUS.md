@@ -59,7 +59,7 @@ does not exist as code yet.
 | Behavioral fingerprinting (JA4) against IP spoofing (DECEPTION, G2) | ❌ |
 | Dashboard, Next.js, display-only | ❌ |
 | Key management: HSM/KMS, rotation, revocation list, key-transparency log, FROST 3-of-5 root (KEY-MANAGEMENT) | 🟡 log and witness Ed25519 keys in a PKCS#11 HSM (tested with SoftHSM2; ML-DSA half still a file); agent epoch-key rotation; host enrolment and client-certificate (CRL) revocation; **log-key rotation** (`rotate-key`: old + new key sign the handover, logged and sealed by the old key's last checkpoint, followed by witnesses and `mnz-verify`, retired-key use and conflicting rotations provable); ❌ scheduled rotation, key-transparency log, FROST root |
-| Self-protection: Sigstore-signed releases, SLSA, SBOM, reproducible builds, anti-rollback updates (ARCHITECTURE, G8) | 🟡 **reproducible builds** (`release/build-dist.sh`: pinned compiler image, locked dependencies, fixed paths and time; two independent builds are byte-identical, checked by `release/check-reproducible.sh` and by the release workflow) and **Sigstore-signed SLSA v1 build provenance** (Build Level 2) for every binary, verifiable with `gh attestation verify` (release/README.md); a deterministic **CycloneDX SBOM** (`release/make-sbom.py`) signed the same way; releases are drafts; ❌ SLSA Build Level 3, anti-rollback updates |
+| Self-protection: Sigstore-signed releases, SLSA, SBOM, reproducible builds, anti-rollback updates (ARCHITECTURE, G8) | 🟡 **reproducible builds** (`release/build-dist.sh`: pinned compiler image, locked dependencies, fixed paths and time; two independent builds are byte-identical, checked by `release/check-reproducible.sh` and by the release workflow) and **Sigstore-signed SLSA v1 build provenance** (built to meet Build Level 3: the job that compiles cannot sign, the job that signs runs no project code; not assessed by anyone) for every binary, verifiable with `gh attestation verify` (release/README.md); a deterministic **CycloneDX SBOM** (`release/make-sbom.py`) signed the same way; releases are drafts; ❌ anti-rollback updates |
 
 ## MNZ-1996-CRYPTO
 
@@ -95,7 +95,7 @@ does not exist as code yet.
 | G2 Anti-spoofing · G3 Deception · G4 AI-resistant · G5 Containment | ❌ |
 | G6 Shield survives attacks on itself | 🟡 ledger, verifier, agent-impersonation, split-view and rollback rows |
 | G7 Crypto correctness | 🟡 Wycheproof and dudect done; no independent audit |
-| G8 Supply chain | 🟡 pinned + audited; reproducible builds; signed SLSA provenance (Level 2); CycloneDX SBOM; no Level 3 |
+| G8 Supply chain | 🟡 pinned + audited; reproducible builds; signed SLSA provenance (built to meet Level 3, not assessed); CycloneDX SBOM |
 | G9 Hash analyzed | ❌ |
 | G10 Independent verification | 🟡 tooling done; no third-party reproduction yet |
 
@@ -189,8 +189,8 @@ host-to-auditor pipeline, external time anchors).
    The chain proof found and closed a gap (bug 24). Next: proofs over
    longer Merkle paths and a refinement proof of the tree against a model.
 3. Reproducible release builds with signed SLSA provenance: built
-   (release/README.md), with a deterministic CycloneDX SBOM. Next: SLSA
-   Build Level 3 (the build in an isolated reusable workflow).
+   (release/README.md), with a deterministic CycloneDX SBOM. The build
+   is isolated from the signing (SLSA Build Level 3 requirements).
 4. Scale: measured and fixed (shield/ledger-rs/README.md, "Scale"): at
    1 million events a checkpoint takes 2.6 ms, a proof 0.1 ms, memory
    185 MB. Next: a snapshot of the trees so opening does not replay the
