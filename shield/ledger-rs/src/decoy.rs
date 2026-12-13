@@ -281,18 +281,36 @@ fn basic_logins(text: &str) -> Vec<String> {
     let lower = text.to_ascii_lowercase();
     lower
         .match_indices("basic")
-        .filter_map(|(i, m)| {
+        .flat_map(|(i, m)| {
             let rest = &text[i + m.len()..];
             let login = rest.trim_start_matches([' ', '\t']);
-            (login.len() < rest.len()).then(|| loose_base64(login))
+            if login.len() == rest.len() {
+                return Vec::new();
+            }
+            let end = login.find(|c: char| c.is_whitespace() || "\"',".contains(c));
+            let login = &login[..end.unwrap_or(login.len())];
+            [Junk::Ends, Junk::Skipped, Junk::PaddingRestarts]
+                .map(|j| loose_base64(login, j))
+                .into()
         })
         .collect()
 }
 
-/// The base64 at the start of `text`, read as generously as any server does:
-/// either alphabet, with or without padding, leftover bits ignored. (The
-/// strict decoder used for signatures would let a login through unread.)
-fn loose_base64(text: &str) -> String {
+/// What a decoder does at a character that is not base64. Servers differ.
+#[derive(Clone, Copy, PartialEq)]
+enum Junk {
+    /// the login ends there
+    Ends,
+    /// it is left out, `=` too
+    Skipped,
+    /// it is left out, but after `=` a new encoding begins
+    PaddingRestarts,
+}
+
+/// Base64 read as generously as servers do: either alphabet, with or without
+/// padding, leftover bits ignored. (The strict decoder used for signatures
+/// would let a login through unread.)
+fn loose_base64(text: &str, junk: Junk) -> String {
     let (mut out, mut bits, mut n) = (Vec::new(), 0u32, 0);
     for c in text.bytes() {
         let v = match c {
@@ -301,7 +319,12 @@ fn loose_base64(text: &str) -> String {
             b'0'..=b'9' => c - b'0' + 52,
             b'+' | b'-' => 62,
             b'/' | b'_' => 63,
-            _ => break,
+            _ if junk == Junk::Ends => break,
+            b'=' if junk == Junk::PaddingRestarts => {
+                n = 0;
+                continue;
+            }
+            _ => continue,
         };
         bits = bits << 6 | u32::from(v);
         n += 6;
@@ -432,6 +455,10 @@ mod tests {
             "Authorization: Basic YXBwOmtleV9hYisvOR==", // stray last bits
             "Basic Pj4_OmtleV9hYisvOQ",                  // URL-safe alphabet
             "Basic Basic YXBwOmtleV9hYisvOQ",
+            "Basic YXBw!Omtl*eV9h.YisvOQ==", // junk that many decoders skip
+            "Basic YXBw=OmtleV=9hYisvOQ==",  // padding skipped
+            "Basic YQ==OmtleV9hYisvOQ==",    // two encodings joined
+            r#"{"auth":"Basic YXBwOmtleV9hYisvOQ==","x":"AAAA"}"#,
         ] {
             assert!(key.found_in(hit), "{hit}");
         }
