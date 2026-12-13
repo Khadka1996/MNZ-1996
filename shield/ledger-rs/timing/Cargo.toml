@@ -1,0 +1,28 @@
+# Timing-leak tests (dudect). See README.md here.
+# A workspace of its own: nothing in it reaches the released crate.
+[package]
+name = "mnz1996-ledger-timing"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+publish = false
+
+[dependencies]
+# (its old clap pulls in the unmaintained atty and ansi_term: only here, on
+# our own command line, never in the released crate)
+dudect-bencher = "0.7"
+# the same ML-DSA as the crate, plus its own constant-time test entry point
+fips204 = { version = "0.4", features = ["dudect"] }
+# random bytes for it
+rand_core = "0.6"
+sha3 = "0.10"
+mnz1996-ledger = { path = "..", default-features = false, features = ["tools"] }
+
+[workspace]
+
+# the same optimisation as published binaries (`dist` in ../Cargo.toml): the
+# compiler can turn constant-time source into a branch, so test what it emits
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

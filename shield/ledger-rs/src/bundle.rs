@@ -15,34 +15,57 @@ use crate::{
 };
 
 // --------------------------- hex helpers (tiny, non-crypto) ---------------------------
+/// Lower-case hex. Secret seeds pass through here on their way to a key
+/// file, so nothing branches or indexes on the data, and the only copy made
+/// is the one returned (checked by `timing/`).
 pub fn to_hex(b: &[u8]) -> String {
+    // 0..=9 -> '0'..='9', 10..=15 -> 'a'..='f': past '9' the subtraction
+    // wraps, and its high byte selects the distance from ':' to 'a'
+    fn digit(n: u8) -> char {
+        let c = u16::from(n) + 0x30;
+        char::from((c + ((0x39u16.wrapping_sub(c) >> 8) & 0x27)) as u8)
+    }
     let mut s = String::with_capacity(b.len() * 2);
     for byte in b {
-        s.push_str(&format!("{:02x}", byte));
+        s.push(digit(byte >> 4));
+        s.push(digit(byte & 0x0f));
     }
     s
 }
 
 /// Strict hex decoder for untrusted input: ASCII hex digits only (no sign,
 /// whitespace or multi-byte chars), even length. Never panics.
+///
+/// It also reads secret seeds, so it does not branch or index on the
+/// characters: the time shows the length and whether the whole string was
+/// valid, nothing else (checked by `timing/`).
 pub fn from_hex(s: &str) -> Result<Vec<u8>, String> {
     let b = s.as_bytes();
     if !b.len().is_multiple_of(2) {
         return Err("hex string has odd length".into());
     }
-    fn nib(c: u8) -> Result<u8, String> {
-        match c {
-            b'0'..=b'9' => Ok(c - b'0'),
-            b'a'..=b'f' => Ok(c - b'a' + 10),
-            b'A'..=b'F' => Ok(c - b'A' + 10),
-            _ => Err("invalid hex character".into()),
-        }
+    /// The digit's value, or -1.
+    fn nib(c: u8) -> i16 {
+        let c = i16::from(c);
+        // all ones if lo < c < hi, else 0: both differences are negative
+        let within = |lo: i16, hi: i16| ((lo - c) & (c - hi)) >> 8;
+        let mut v = -1;
+        v += within(0x2f, 0x3a) & (c - 0x2f); // '0'..='9'
+        v += within(0x60, 0x67) & (c - 0x56); // 'a'..='f'
+        v += within(0x40, 0x47) & (c - 0x36); // 'A'..='F'
+        v
     }
-    b.as_chunks::<2>()
-        .0
-        .iter()
-        .map(|p| Ok((nib(p[0])? << 4) | nib(p[1])?))
-        .collect()
+    let mut out = Vec::with_capacity(b.len() / 2);
+    let mut seen = 0; // negative once any digit was invalid
+    for p in b.as_chunks::<2>().0 {
+        let (hi, lo) = (nib(p[0]), nib(p[1]));
+        seen |= hi | lo;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    if seen < 0 {
+        return Err("invalid hex character".into());
+    }
+    Ok(out)
 }
 
 pub fn hash32(s: &str) -> Result<Hash, String> {
@@ -1426,6 +1449,31 @@ mod tests {
     fn hex_rejects_non_ascii_without_panic() {
         // 4 bytes, but slicing at byte 2 would split the 2-byte 'é'
         assert!(from_hex("aéa").is_err());
+    }
+
+    /// Every byte value is written as the standard library writes it, and
+    /// every pair of ASCII characters (and every other byte a string can
+    /// hold) is read as the standard library reads digits.
+    #[test]
+    fn hex_matches_the_standard_library_everywhere() {
+        for b in 0..=255u8 {
+            assert_eq!(to_hex(&[0xA5, b]), format!("a5{b:02x}"));
+        }
+        for (a, b) in (0..128u8).flat_map(|a| (0..128u8).map(move |b| (a, b))) {
+            let digit = |c: u8| char::from(c).to_digit(16);
+            let want = digit(a)
+                .zip(digit(b))
+                .map(|(a, b)| vec![(a * 16 + b) as u8]);
+            let text = String::from_utf8(vec![a, b]).unwrap();
+            assert_eq!(from_hex(&text).ok(), want, "{text:?}");
+            // one bad digit anywhere spoils the whole string
+            let long = format!("00{text}ff");
+            assert_eq!(from_hex(&long).is_ok(), want.is_some(), "{long:?}");
+        }
+        // two-byte characters: every lead byte and every continuation byte
+        for c in '\u{80}'..='\u{7ff}' {
+            assert!(from_hex(&c.to_string()).is_err(), "{c:?}");
+        }
     }
 
     #[test]

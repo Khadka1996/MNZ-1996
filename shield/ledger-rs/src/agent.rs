@@ -19,7 +19,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::bundle::{from_hex, to_hex};
 use crate::fsutil::{atomic_write, create_secret, now_secs, random32, read_secret};
@@ -38,6 +38,26 @@ struct StateFile {
     offset: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending: Option<String>,
+}
+
+impl Drop for StateFile {
+    fn drop(&mut self) {
+        self.seed.zeroize();
+    }
+}
+
+impl StateFile {
+    /// The file's JSON, wiped on drop. The buffer is made large enough at
+    /// once: growing it would leave copies of the seed in freed memory.
+    fn to_json(&self) -> Result<Zeroizing<Vec<u8>>, String> {
+        // JSON escapes a byte to at most 6 ("\u0000")
+        let text = self.tenant_id.len() + self.host_id.len() + self.seed.len();
+        let size = 6 * (text + self.pending.as_ref().map_or(0, String::len)) + 256;
+        let mut b = Zeroizing::new(Vec::with_capacity(size));
+        serde_json::to_writer(&mut *b, self).map_err(|e| e.to_string())?;
+        debug_assert!(b.len() <= size);
+        Ok(b)
+    }
 }
 
 pub struct Agent {
@@ -75,26 +95,23 @@ impl Agent {
             return Err("tenant and host must be non-empty and must not start with '@'".into());
         }
         let seed = random32()?;
-        let st = Zeroizing::new(
-            serde_json::to_string(&StateFile {
-                version: 1,
-                tenant_id: tenant.into(),
-                host_id: host.into(),
-                epoch: 0,
-                seed: to_hex(&seed[..]),
-                next_seq: 0,
-                offset: 0,
-                pending: None,
-            })
-            .map_err(|e| e.to_string())?,
-        );
-        create_secret(path, st.as_bytes())?;
+        let st = StateFile {
+            version: 1,
+            tenant_id: tenant.into(),
+            host_id: host.into(),
+            epoch: 0,
+            seed: to_hex(&seed[..]),
+            next_seq: 0,
+            offset: 0,
+            pending: None,
+        };
+        create_secret(path, &st.to_json()?)?;
         Ok(agent_public_key(&seed))
     }
 
     pub fn open(path: &Path) -> Result<Agent, String> {
         let text = read_secret(path)?;
-        let st: StateFile =
+        let mut st: StateFile =
             serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         if st.version != 1 {
             return Err("unsupported agent state version".into());
@@ -107,32 +124,29 @@ impl Agent {
         seed.copy_from_slice(&v);
         Ok(Agent {
             path: path.to_path_buf(),
-            tenant_id: st.tenant_id,
-            host_id: st.host_id,
+            tenant_id: std::mem::take(&mut st.tenant_id),
+            host_id: std::mem::take(&mut st.host_id),
             epoch: st.epoch,
             seed,
             next_seq: st.next_seq,
             offset: st.offset,
-            pending: st.pending,
+            pending: st.pending.take(),
             events_in_epoch: 0,
         })
     }
 
     fn save(&self) -> Result<(), String> {
-        let st = Zeroizing::new(
-            serde_json::to_string(&StateFile {
-                version: 1,
-                tenant_id: self.tenant_id.clone(),
-                host_id: self.host_id.clone(),
-                epoch: self.epoch,
-                seed: to_hex(&self.seed[..]),
-                next_seq: self.next_seq,
-                offset: self.offset,
-                pending: self.pending.clone(),
-            })
-            .map_err(|e| e.to_string())?,
-        );
-        atomic_write(&self.path, st.as_bytes(), true)
+        let st = StateFile {
+            version: 1,
+            tenant_id: self.tenant_id.clone(),
+            host_id: self.host_id.clone(),
+            epoch: self.epoch,
+            seed: to_hex(&self.seed[..]),
+            next_seq: self.next_seq,
+            offset: self.offset,
+            pending: self.pending.clone(),
+        };
+        atomic_write(&self.path, &st.to_json()?, true)
     }
 
     /// Current epoch public key.

@@ -83,7 +83,7 @@ does not exist as code yet.
 | Static analysis | ✅ clippy, semgrep, bandit · ❌ CodeQL |
 | Dependencies / secrets | ✅ cargo-audit, cargo-deny, OSV, gitleaks |
 | Property tests (`proptest`) | ✅ every signed encoding reads back through an independent decoder; both Merkle trees and their proofs against the RFC 9162 algorithms; random operation sequences (enrol, revoke, re-send, rotate, crash, reopen) on the store against a model of the admission rules |
-| Side-channel (dudect / ctgrind) | ❌ |
+| Side-channel (dudect / ctgrind) | 🟡 dudect: no timing leak found in signing, the key ratchet or reading and writing seeds (`shield/ledger-rs/timing/`, in CI) · ❌ ctgrind, caches, power |
 | Web/API (ZAP, Burp), attack emulation (Caldera), chaos, AI red team (garak) | ❌ need the components |
 | Independent pentest / audit, bug bounty | ❌ |
 
@@ -94,7 +94,7 @@ does not exist as code yet.
 | G1 Tamper-evident | 🟡 ledger, agent signatures, several witnesses with gossip, RFC 3161 timestamp anchors done; no blockchain anchor |
 | G2 Anti-spoofing · G3 Deception · G4 AI-resistant · G5 Containment | ❌ |
 | G6 Shield survives attacks on itself | 🟡 ledger, verifier, agent-impersonation, split-view and rollback rows |
-| G7 Crypto correctness | 🟡 Wycheproof done; dudect not |
+| G7 Crypto correctness | 🟡 Wycheproof and dudect done; no independent audit |
 | G8 Supply chain | 🟡 pinned + audited; reproducible builds; signed SLSA provenance (Level 2); CycloneDX SBOM; no Level 3 |
 | G9 Hash analyzed | ❌ |
 | G10 Independent verification | 🟡 tooling done; no third-party reproduction yet |
