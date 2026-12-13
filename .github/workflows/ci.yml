@@ -284,6 +284,11 @@ jobs:
         working-directory: shield/ledger-rs
         run: cargo deny --locked check
 
+      - name: SBOM lists exactly the crates cargo builds, and is deterministic
+        run: |
+          python3 -I release/make-sbom.py > "$RUNNER_TEMP/a.json"
+          python3 -I release/make-sbom.py | cmp - "$RUNNER_TEMP/a.json"
+
       - name: Install gitleaks
         run: |
           curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz | tar xz gitleaks

@@ -41,11 +41,11 @@ transparency log (Rekor).
 ## Software bill of materials
 
 Every release includes `mnz-1996.cdx.json`, a
-[CycloneDX 1.5](https://cyclonedx.org/) SBOM: all 93 crates in the
-binaries (normal and build dependencies, not dev-dependencies) with
-version, license, source, the SHA-256 from `Cargo.lock`, and the
+[CycloneDX 1.5](https://cyclonedx.org/) SBOM: every crate built into the
+Linux x86-64 binaries (normal and build dependencies; not dev-dependencies
+or crates for other platforms) with version, license, source, the SHA-256 from `Cargo.lock`, and the
 dependency graph. [`make-sbom.py`](make-sbom.py) writes it from
-`cargo metadata --locked` and has no timestamp, so the same commit gives
+`cargo tree` and `cargo metadata` (`--locked`) and has no timestamp, so the same commit gives
 the same bytes: `python3 -I release/make-sbom.py | sha256sum` should match
 the published file. It carries the same signed provenance as the binaries; its checksum is in
 `SBOM.SHA256SUMS`, kept apart from `SHA256SUMS` (binaries only) so that
