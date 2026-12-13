@@ -8,7 +8,9 @@
 //! `run` turns each new line of LOG into a signed event and writes it to
 //! stdout immediately (pipe it into `mnz-ledger append`). With `--follow` it
 //! keeps watching the file and sends a heartbeat after SECS of silence. If
-//! the file shrinks (truncated or replaced), it reports that as an event.
+//! the file shrinks, or another file takes its name (log rotation), it
+//! reports that as an event and reads from the start. A running agent reads
+//! the old file to its end first.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -87,6 +89,55 @@ fn emit(out: &mut impl Write, lines: &[String]) {
     }
 }
 
+/// What tells one file from another under the same name: device, inode, and
+/// creation time where the system has it (a new file can get a deleted one's
+/// inode). `None` where files have no such numbers.
+fn file_id(m: &std::fs::Metadata) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let born = m
+            .created()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        Some(format!("{}:{}:{born}", m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        None
+    }
+}
+
+/// Hand on the lines after `ag.offset`, one chunk at most; false if there
+/// was nothing to hand on. A last line without its newline waits for the
+/// rest, unless this is the `last` read of the file.
+fn read_on(
+    f: &mut File,
+    ag: &mut Agent,
+    last: bool,
+    each: &mut dyn FnMut(&mut Agent, &str, u64),
+) -> bool {
+    let mut buf = Vec::new();
+    f.seek(SeekFrom::Start(ag.offset))
+        .and_then(|_| f.take(CHUNK).read_to_end(&mut buf))
+        .unwrap_or_else(|e| die(2, e));
+    let complete = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let full_chunk = buf.len() as u64 == CHUNK;
+    let usable = if complete == 0 && (full_chunk || last) {
+        buf.len()
+    } else {
+        complete
+    };
+    for piece in buf[..usable].split_inclusive(|&b| b == b'\n') {
+        let text = String::from_utf8_lossy(piece);
+        let line = text.trim_end_matches(['\n', '\r']);
+        each(ag, line, piece.len() as u64);
+    }
+    usable > 0
+}
+
 fn run(a: &Args, state: &Path) {
     let file = a.req("file").unwrap_or_else(|e| die(2, e));
     let follow = a.flag("follow");
@@ -105,53 +156,51 @@ fn run(a: &Args, state: &Path) {
     let mut out = stdout.lock();
     emit(&mut out, &ag.startup_lines());
 
+    let mut send = |ag: &mut Agent, typ: &str, sev: &str, payload: &str, consumed: u64| {
+        let lines = ag
+            .event(typ, sev, payload, consumed, epoch_events)
+            .unwrap_or_else(|e| die(2, e));
+        emit(&mut out, &lines);
+    };
     let mut last_emit = Instant::now();
+    let mut held: Option<File> = None; // the file `ag.offset` is a position in
     loop {
         let mut progressed = false;
-        match File::open(file) {
-            Ok(mut f) => {
-                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-                if len < ag.offset {
-                    let p = serde_json::json!({ "file": file, "previous_offset": ag.offset, "size": len });
+        match File::open(file).and_then(|f| f.metadata().map(|m| (f, m))) {
+            Ok((f, m)) => {
+                let id = file_id(&m);
+                let same = ag.file_id.is_none() || ag.file_id == id;
+                if !same {
+                    // the old file first, if this agent still has it open
+                    if let Some(old) = &mut held {
+                        while read_on(old, &mut ag, true, &mut |ag, line, n| {
+                            send(ag, &typ, &sev, line, n)
+                        }) {}
+                    }
+                }
+                let (was, len) = (ag.offset, m.len());
+                ag.file_id = id;
+                let p = serde_json::json!({ "file": file, "previous_offset": was, "size": len });
+                if !same {
+                    let mut p = p;
+                    p["old_file_read_to_end"] = held.is_some().into();
                     ag.offset = 0;
-                    let lines = ag
-                        .event(
-                            "agent.log-truncated",
-                            "warn",
-                            &p.to_string(),
-                            0,
-                            epoch_events,
-                        )
-                        .unwrap_or_else(|e| die(2, e));
-                    emit(&mut out, &lines);
+                    send(&mut ag, "agent.log-replaced", "warn", &p.to_string(), 0);
+                    progressed = true;
+                } else if len < was {
+                    ag.offset = 0;
+                    send(&mut ag, "agent.log-truncated", "warn", &p.to_string(), 0);
                     progressed = true;
                 }
-                if len > ag.offset {
-                    let mut buf = Vec::new();
-                    f.seek(SeekFrom::Start(ag.offset))
-                        .and_then(|_| f.take(CHUNK).read_to_end(&mut buf))
-                        .unwrap_or_else(|e| die(2, e));
-                    let complete = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-                    let full_chunk = buf.len() as u64 == CHUNK;
-                    // a line longer than CHUNK is sent in pieces
-                    let usable = if complete == 0 && full_chunk {
-                        buf.len()
-                    } else {
-                        complete
-                    };
-                    for piece in buf[..usable].split_inclusive(|&b| b == b'\n') {
-                        let text = String::from_utf8_lossy(piece);
-                        let line = text.trim_end_matches(['\n', '\r']);
-                        let lines = ag
-                            .event(&typ, &sev, line, piece.len() as u64, epoch_events)
-                            .unwrap_or_else(|e| die(2, e));
-                        emit(&mut out, &lines);
-                    }
-                    progressed |= usable > 0;
-                }
+                held = Some(f);
             }
             Err(e) if !follow => die(2, format!("{file}: {e}")),
-            Err(_) => {} // file may be mid-rotation; try again
+            Err(_) => {} // the file may be mid-rotation; go on with the old one
+        }
+        if let Some(f) = &mut held {
+            progressed |= read_on(f, &mut ag, false, &mut |ag, line, n| {
+                send(ag, &typ, &sev, line, n)
+            });
         }
         if progressed {
             last_emit = Instant::now();
@@ -162,16 +211,7 @@ fn run(a: &Args, state: &Path) {
         }
         if heartbeat > 0 && last_emit.elapsed() >= Duration::from_secs(heartbeat) {
             let p = serde_json::json!({ "offset": ag.offset });
-            let lines = ag
-                .event(
-                    AGENT_HEARTBEAT_EVENT,
-                    "info",
-                    &p.to_string(),
-                    0,
-                    epoch_events,
-                )
-                .unwrap_or_else(|e| die(2, e));
-            emit(&mut out, &lines);
+            send(&mut ag, AGENT_HEARTBEAT_EVENT, "info", &p.to_string(), 0);
             last_emit = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(200));

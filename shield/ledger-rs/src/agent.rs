@@ -38,6 +38,12 @@ struct StateFile {
     offset: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending: Option<String>,
+    /// Events signed with this epoch's key so far.
+    #[serde(default)]
+    events_in_epoch: u64,
+    /// Which file `offset` is a position in (see `Agent::file_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_id: Option<String>,
 }
 
 impl Drop for StateFile {
@@ -52,7 +58,7 @@ impl StateFile {
     fn to_json(&self) -> Result<Zeroizing<Vec<u8>>, String> {
         // JSON escapes a byte to at most 6 ("\u0000")
         let text = self.tenant_id.len() + self.host_id.len() + self.seed.len();
-        let size = 6 * (text + self.pending.as_ref().map_or(0, String::len)) + 256;
+        let size = 6 * (text + self.pending.as_ref().map_or(0, String::len)) + 512;
         let mut b = Zeroizing::new(Vec::with_capacity(size));
         serde_json::to_writer(&mut *b, self).map_err(|e| e.to_string())?;
         debug_assert!(b.len() <= size);
@@ -71,6 +77,10 @@ pub struct Agent {
     pub offset: u64,
     pending: Option<String>,
     events_in_epoch: u64,
+    /// The watched file itself, not its name: another file under the same
+    /// name (log rotation) must be read from its start. Saved with the next
+    /// event.
+    pub file_id: Option<String>,
 }
 
 /// Cut a payload to the ledger's limit at a character boundary.
@@ -104,6 +114,8 @@ impl Agent {
             next_seq: 0,
             offset: 0,
             pending: None,
+            events_in_epoch: 0,
+            file_id: None,
         };
         create_secret(path, &st.to_json()?)?;
         Ok(agent_public_key(&seed))
@@ -131,7 +143,8 @@ impl Agent {
             next_seq: st.next_seq,
             offset: st.offset,
             pending: st.pending.take(),
-            events_in_epoch: 0,
+            events_in_epoch: st.events_in_epoch,
+            file_id: st.file_id.take(),
         })
     }
 
@@ -145,6 +158,8 @@ impl Agent {
             next_seq: self.next_seq,
             offset: self.offset,
             pending: self.pending.clone(),
+            events_in_epoch: self.events_in_epoch,
+            file_id: self.file_id.clone(),
         };
         atomic_write(&self.path, &st.to_json()?, true)
     }
@@ -293,6 +308,21 @@ mod tests {
         ));
         s.checkpoint().unwrap();
         assert!(s.verify().problems.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// An agent run from cron handles a few events per run; its key must still
+    /// move on after `epoch_events` of them.
+    #[test]
+    fn restarts_do_not_postpone_the_key_ratchet() {
+        let base = crate::fsutil::test_dir("agent-epoch");
+        let st = base.join("agent.json");
+        Agent::init(&st, "acme", "web-1").unwrap();
+        for _ in 0..7 {
+            let mut a = Agent::open(&st).unwrap();
+            a.event("log.line", "info", "x", 1, 3).unwrap();
+        }
+        assert_eq!(Agent::open(&st).unwrap().epoch, 2); // after 3 and 6 events
         let _ = std::fs::remove_dir_all(&base);
     }
 

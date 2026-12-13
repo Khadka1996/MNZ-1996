@@ -259,22 +259,54 @@ pub fn truncate_to(path: &Path, len: u64) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Append one line (one write call) and fsync it before returning.
+/// Append one line (one write call) and fsync it before returning. If that
+/// fails (a full disk), the file is cut back to what it held: a half-written
+/// line left behind would swallow the next one.
 pub fn append_line(path: &Path, line: &str) -> Result<(), String> {
+    append_line_at(path, None, line)
+}
+
+/// [`append_line`], refusing if the file is not `expected` bytes long: the
+/// caller's picture of it would no longer be true.
+pub fn append_line_at(path: &Path, expected: Option<u64>, line: &str) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom};
     if line.contains('\n') {
         return Err("internal error: line contains a newline".into());
     }
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
     let mut f = OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+        .map_err(err)?;
+    let len = f.metadata().map_err(err)?.len();
+    if let Some(want) = expected.filter(|&w| w != len) {
+        return Err(format!(
+            "{}: is {len} bytes long where {want} were expected; nothing was written (restart to read it again)",
+            path.display()
+        ));
+    }
+    if len > 0 {
+        let mut last = [0u8];
+        f.seek(SeekFrom::Start(len - 1)).map_err(err)?;
+        f.read_exact(&mut last).map_err(err)?;
+        if last != *b"\n" {
+            return Err(format!(
+                "{}: ends in a half-written line; nothing was written (restart to repair it)",
+                path.display()
+            ));
+        }
+    }
     let mut buf = Vec::with_capacity(line.len() + 1);
     buf.extend_from_slice(line.as_bytes());
     buf.push(b'\n');
-    f.write_all(&buf)
-        .and_then(|_| f.sync_data())
-        .map_err(|e| format!("{}: {e}", path.display()))
+    f.write_all(&buf).and_then(|_| f.sync_data()).map_err(|e| {
+        match f.set_len(len).and_then(|_| f.sync_all()) {
+            Ok(()) => err(e),
+            Err(undo) => format!("{}; undoing the write failed too: {undo}", err(e)),
+        }
+    })
 }
 
 /// Exclusive lock on a directory: an OS advisory lock (`flock`/`LockFileEx`)
@@ -413,5 +445,16 @@ mod tests {
             Ok((0, 0))
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn nothing_is_appended_after_a_half_written_line_or_an_unexpected_one() {
+        let p = test_dir("append").join("f");
+        append_line(&p, "one").unwrap();
+        append_line_at(&p, Some(4), "two").unwrap();
+        assert!(append_line_at(&p, Some(4), "three").is_err());
+        assert_eq!(fs::read(&p).unwrap(), b"one\ntwo\n");
+        fs::write(&p, b"one\nhal").unwrap();
+        assert!(append_line(&p, "two").unwrap_err().contains("half-written"));
+        assert_eq!(fs::read(&p).unwrap(), b"one\nhal");
     }
 }

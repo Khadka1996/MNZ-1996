@@ -43,8 +43,8 @@ use crate::bundle::{
 use crate::c2sp::{self, LogSigner, Vkey};
 use crate::decoy::{self, Decoy, Kind, MAX_DECOYS};
 use crate::fsutil::{
-    append_line, atomic_write, create_secret, for_each_line, now_secs, read_line_at, read_lines,
-    read_secret, truncate_to, Lock,
+    append_line, append_line_at, atomic_write, create_secret, for_each_line, now_secs,
+    read_line_at, read_lines, read_secret, truncate_to, Lock,
 };
 use crate::keys::{generate_pkcs11, new_seed_hex, parse_seed, KeySource, LazyKey, Pkcs11Ref};
 use crate::{
@@ -1380,7 +1380,7 @@ impl Store {
 
     fn write_record(&mut self, rec: Record) -> Result<(), String> {
         let line = serde_json::to_string(&rec).map_err(|e| e.to_string())?;
-        append_line(&self.dir.join(Self::EVENTS), &line)?;
+        append_line_at(&self.dir.join(Self::EVENTS), Some(self.events_len), &line)?;
         let offset = self.events_len;
         self.events_len += line.len() as u64 + 1;
         let e: Event = (&rec.event).into();

@@ -1052,3 +1052,162 @@ fn log_key_rotation_is_followed_by_witnesses_and_auditors() {
     assert_eq!(code(&o), 2);
     let _ = fs::remove_dir_all(&w.base);
 }
+
+/// A write that fails half way (a full disk, a quota) must leave nothing
+/// behind: the half line would swallow the next event and make the whole log
+/// unreadable. The test runs itself again in a process whose files may not
+/// grow past 4 KiB, then lifts that limit, as freeing disk space would.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_disk_leaves_no_half_written_lines() {
+    use mnz1996_ledger::store::{Outcome, Store, Submission};
+    use mnz1996_ledger::Event;
+
+    let Some(store) = std::env::var_os("MNZ_FULL_DISK_STORE") else {
+        let d = tmp("full-disk");
+        let o = Command::new("sh")
+            .args(["-c", "trap '' XFSZ; ulimit -S -f 8; exec \"$@\"", "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "a_full_disk_leaves_no_half_written_lines"])
+            .env("MNZ_FULL_DISK_STORE", d.join("log"))
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        let _ = fs::remove_dir_all(&d);
+        return;
+    };
+    let store = PathBuf::from(store);
+    let line = |seq_no: u64| {
+        let e = Event {
+            version: 1,
+            tenant_id: "acme".into(),
+            host_id: "web-1".into(),
+            seq_no,
+            agent_time: 1,
+            ingest_time: 0,
+            event_type: "log.line".into(),
+            severity: "info".into(),
+            payload: "x".repeat(1000),
+        };
+        serde_json::to_string(&Submission::from_event(&e, None)).unwrap()
+    };
+    Store::init(&store).unwrap();
+    let mut s = Store::open(&store, true).unwrap();
+    let mut n = 0;
+    while let Ok(o) = s.submit(&line(n), false) {
+        assert_eq!(o, Outcome::Accepted { gap: None });
+        n += 1;
+        assert!(n < 10, "the limit never took effect");
+    }
+    assert!(n > 0);
+    s.submit(&line(n), false).unwrap_err(); // still full
+    s.checkpoint().unwrap_err(); // a checkpoint is larger than the limit
+
+    let pid = std::process::id().to_string();
+    let lifted = Command::new("prlimit")
+        .args(["--pid", &pid, "--fsize=unlimited"])
+        .status()
+        .unwrap();
+    assert!(lifted.success());
+
+    // the event that did not fit is sent again and nothing was lost
+    for i in n..n + 3 {
+        assert_eq!(
+            s.submit(&line(i), false).unwrap(),
+            Outcome::Accepted { gap: None }
+        );
+    }
+    s.checkpoint().unwrap();
+    s.prove(None, Some(n), None).unwrap();
+    drop(s);
+    let r = Store::open(&store, false).unwrap().verify();
+    assert!(r.problems.is_empty(), "{:?}", r.problems);
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    assert_eq!((r.events as u64, r.checkpoints), (n + 3, 1));
+}
+
+/// Payloads (and, for the agent's own notices, types) of agent output.
+fn said(out: &str) -> Vec<String> {
+    out.lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .map(|v| match v["type"].as_str().unwrap() {
+            "log.line" => v["payload"].as_str().unwrap().to_string(),
+            t => t.to_string(),
+        })
+        .collect()
+}
+
+/// logrotate renames the log and starts a new file. When the new file was
+/// already longer than the old position, its first lines used to be skipped
+/// without a word.
+#[cfg(unix)]
+#[test]
+fn a_rotated_log_is_read_from_its_start_and_reported() {
+    let d = tmp("rotate");
+    let (st, log) = (d.join("a.json"), d.join("app.log"));
+    ok(
+        AGENT,
+        &["init", "--state", p(&st), "--tenant", "t", "--host", "h"],
+        None,
+    );
+    let run = || {
+        said(&ok(
+            AGENT,
+            &["run", "--state", p(&st), "--file", p(&log)],
+            None,
+        ))
+    };
+    fs::write(&log, "old1\nold2\n").unwrap();
+    assert_eq!(run(), ["old1", "old2"]);
+    assert!(run().is_empty());
+    fs::rename(&log, d.join("app.log.1")).unwrap();
+    fs::write(&log, "new1\nnew2\nnew3\n").unwrap();
+    assert_eq!(run(), ["agent.log-replaced", "new1", "new2", "new3"]);
+    assert!(run().is_empty());
+    // emptied in place, as `copytruncate` does
+    fs::write(&log, "x\n").unwrap();
+    assert_eq!(run(), ["agent.log-truncated", "x"]);
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A running agent still holds the old file and reads it to its end first.
+#[cfg(unix)]
+#[test]
+fn a_running_agent_finishes_the_old_log_before_the_new_one() {
+    use std::io::{BufRead, BufReader};
+    let d = tmp("rotate-follow");
+    let (st, log) = (d.join("a.json"), d.join("app.log"));
+    ok(
+        AGENT,
+        &["init", "--state", p(&st), "--tenant", "t", "--host", "h"],
+        None,
+    );
+    fs::write(&log, "old1\n").unwrap();
+    let mut c = Command::new(AGENT)
+        .args(["run", "--follow", "--heartbeat", "0"])
+        .args(["--state", p(&st), "--file", p(&log)])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(c.stdout.take().unwrap()).lines();
+    let mut next = || said(&lines.next().unwrap().unwrap()).remove(0);
+    assert_eq!(next(), "old1");
+    fs::rename(&log, d.join("app.log.1")).unwrap();
+    // the program being logged has not noticed yet and writes to the old file
+    let mut old = fs::OpenOptions::new()
+        .append(true)
+        .open(d.join("app.log.1"))
+        .unwrap();
+    old.write_all(b"late\n").unwrap();
+    fs::write(&log, "new1\nnew2\nnew3\n").unwrap();
+    let got: Vec<String> = (0..5).map(|_| next()).collect();
+    c.kill().unwrap();
+    c.wait().unwrap();
+    assert_eq!(got, ["late", "agent.log-replaced", "new1", "new2", "new3"]);
+    let _ = fs::remove_dir_all(&d);
+}

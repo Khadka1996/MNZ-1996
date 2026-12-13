@@ -329,7 +329,11 @@ Tails a file and emits one signed event per line on stdout, immediately.
   visible gap, never a silent duplicate.
 - **Heartbeats** (`--follow --heartbeat SECS`) and `mnz-ledger silence`
   detect a host that goes quiet; **log truncation** on the host is reported
-  as an `agent.log-truncated` event.
+  as an `agent.log-truncated` event, and another file
+  under the same name (log rotation) as `agent.log-replaced`: a running agent
+  finishes the old file first. A file cut back and refilled past the old
+  position between two looks (`copytruncate` under load) is not noticed:
+  rotate by renaming.
 - **Clocks:** every event carries the agent's time and the ledger's.
   `mnz-ledger clock` reads the log and reports, per host, events from the
   future (`--max-skew`, default 300 s), events that arrived long after the
