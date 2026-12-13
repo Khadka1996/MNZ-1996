@@ -1,10 +1,8 @@
 # MNZ-1996 — Design vs. Built (complete inventory)
 
 Every capability promised anywhere in the docs, and where it really stands.
-**No published release yet.** v0.1.1 (a research prototype) is published
-only when the work below is complete. This file describes `main` (Month-1
-steps 1–4, network ingest, witness gossip, HSM keys and revocation, log-key
-rotation, below).
+v0.1.1 (a research prototype) is published as a pre-release. This file
+describes `main`, which is ahead of it.
 
 Legend: ✅ built and tested · 🟡 partial · ❌ not built (design only)
 
@@ -77,10 +75,10 @@ does not exist as code yet.
 | Test layer | Status |
 |---|---|
 | Wycheproof / known-answer | ✅ Ed25519 + ML-DSA-65 (verify + seeded keygen) |
-| Ledger tamper suite | 🟡 12/12 data-at-rest attacks (Python) + end-to-end attacks on the real binaries (`tests/tools.rs`, `demo-pipeline.sh`): stored-log edit/delete/reorder/truncate/duplicate, stripped agent signature, forged checkpoint, agent impersonation, replay, old-epoch key, history rewrite (equivocation evidence), witness rollback, agent silence, host log truncation, crash mid-write. Still missing: timestamp skew, clock desync, flooding, policy rollback, witness compromise, malicious update |
+| Ledger tamper suite | 🟡 12/12 data-at-rest attacks (Python) + end-to-end attacks on the real binaries (`tests/tools.rs`, `demo-pipeline.sh`): stored-log edit/delete/reorder/truncate/duplicate, stripped agent signature, forged checkpoint, agent impersonation, replay, old-epoch key, history rewrite (equivocation evidence), witness rollback, agent silence, host log truncation, crash mid-write, forged heartbeats, host and ledger clocks that are wrong or set back (`mnz-ledger clock`), a host flooding the server over many connections (`tests/net.rs`), one stolen witness key together with the log key. Not possible yet, because there is nothing to attack: policy rollback (no policy engine) and malicious update (no updater; releases are checked by hand, release/README.md) |
 | Fuzzing | ✅ coverage-guided (`cargo-fuzz`, 8 targets: verifier, C2SP formats, witness, Merkle proofs, HTTP, RFC 3161 tokens, store replay, submissions) on every push and longer weekly; black-box fuzzers against the binaries |
 | Mutation testing | ✅ every module; every viable mutant caught, or reviewed as equivalent and excluded with a written reason (`.cargo/mutants.toml`) |
-| Static analysis | ✅ clippy, semgrep, bandit · ❌ CodeQL |
+| Static analysis | ✅ clippy, semgrep, bandit, CodeQL (Rust, Python, workflows; on every push and weekly) |
 | Dependencies / secrets | ✅ cargo-audit, cargo-deny, OSV, gitleaks |
 | Property tests (`proptest`) | ✅ every signed encoding reads back through an independent decoder; both Merkle trees and their proofs against the RFC 9162 algorithms; random operation sequences (enrol, revoke, re-send, rotate, crash, reopen) on the store against a model of the admission rules |
 | Side-channel (dudect / ctgrind) | 🟡 dudect: no timing leak found in signing, the key ratchet or reading and writing seeds (`shield/ledger-rs/timing/`, in CI) · ❌ ctgrind, caches, power |
@@ -104,8 +102,9 @@ does not exist as code yet.
 | Item | Status |
 |---|---|
 | SECURITY.md disclosure policy | ✅ |
-| Private vulnerability reporting enabled on GitHub | ❌ enable when public |
-| CONTRIBUTING, issue templates, branch protection | ❌ |
+| Private vulnerability reporting enabled on GitHub | ❌ |
+| CONTRIBUTING, issue and pull request templates | ✅ |
+| Branch protection | ❌ |
 | Second maintainer / code review | ❌ |
 | Cryptanalysis bounty | ❌ planned |
 
