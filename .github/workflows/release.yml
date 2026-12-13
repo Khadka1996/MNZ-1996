@@ -48,7 +48,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          for f in dist/mnz-*; do # the files that were attested, nothing else
+          files=(dist/*)
+          for f in "${files[@]}"; do # nothing is uploaded without provenance
             gh attestation verify "$f" --repo "$GITHUB_REPOSITORY" \
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/build-binaries.yml" \
               --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
@@ -56,4 +57,4 @@ jobs:
           gh release create "$TAG" --draft --verify-tag \
             --title "MNZ-1996 $TAG (research prototype)" \
             --notes "Reproducible build of $GITHUB_SHA with signed SLSA provenance. Verify before use: see release/README.md." \
-            dist/*
+            "${files[@]}"

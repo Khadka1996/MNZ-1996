@@ -21,6 +21,11 @@ on:
 
 permissions: {}
 
+# everything a release consists of; a build that hands over anything else fails
+env:
+  BINARIES: mnz-verify mnz-ledger mnz-witness mnz-agent mnz-ingest mnz-send mnz-gossip mnz-anchor
+  METADATA: mnz-1996.cdx.json BUILDINFO SHA256SUMS SBOM.SHA256SUMS
+
 jobs:
   build:
     name: Reproducible build (no signing identity)
@@ -83,21 +88,28 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: The checksums are for exactly these files
+      - name: Exactly the expected files, and the checksums are theirs
         working-directory: dist
         run: |
+          diff <(find . -mindepth 1 -printf '%y %P\n' | sort) \
+               <(printf 'f %s\n' $BINARIES $METADATA | sort)
+          diff <(cut -c67- SHA256SUMS | sort) <(printf '%s\n' $BINARIES | sort)
+          diff <(cut -c67- SBOM.SHA256SUMS) <(echo mnz-1996.cdx.json)
           sha256sum --strict --check SHA256SUMS SBOM.SHA256SUMS
-          diff <(ls mnz-* | sort) <(cut -c67- SHA256SUMS SBOM.SHA256SUMS | sort)
 
       - name: Sign SLSA build provenance (Sigstore)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-checksums: dist/SHA256SUMS
 
-      - name: Sign SLSA build provenance for the SBOM
+      - name: Sign SLSA build provenance for the SBOM, build record and checksums
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-checksums: dist/SBOM.SHA256SUMS
+          subject-path: |
+            dist/mnz-1996.cdx.json
+            dist/BUILDINFO
+            dist/SHA256SUMS
+            dist/SBOM.SHA256SUMS
 
       - name: The provenance verifies, and only as it should
         env:
@@ -108,8 +120,8 @@ jobs:
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/$2" \
               --source-digest "$3" --deny-self-hosted-runners
           }
-          for f in dist/mnz-*; do # binaries and the SBOM
-            verify "$f" build-binaries.yml "$GITHUB_SHA"
+          for f in $BINARIES $METADATA; do
+            verify "dist/$f" build-binaries.yml "$GITHUB_SHA"
           done
           refused() { # WHAT, then as verify
             what="$1"; shift

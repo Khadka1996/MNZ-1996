@@ -49,7 +49,7 @@ or crates for other platforms) with version, license, source, the SHA-256 from `
 dependency graph. [`make-sbom.py`](make-sbom.py) writes it from
 `cargo tree` and `cargo metadata` (`--locked`) and has no timestamp, so the same commit gives
 the same bytes: `python3 -I release/make-sbom.py | sha256sum` should match
-the published file. It carries the same signed provenance as the binaries; its checksum is in
+the published file. It carries the same signed provenance as the binaries (as do `BUILDINFO` and the checksum files); its checksum is in
 `SBOM.SHA256SUMS`, kept apart from `SHA256SUMS` (binaries only) so that
 `check-reproducible.sh` keeps comparing exactly the binaries.
 
