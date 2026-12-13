@@ -279,6 +279,7 @@ mnz-ledger prove --store log/ --from-size "$(mnz-witness size --dir w/)" \
   | mnz-witness observe --dir w/ - | mnz-ledger add-cosig --store log/ -
 mnz-ledger verify-store --store log/                 # full self-audit
 mnz-ledger silence --store log/ --max-silence 300    # hosts that went quiet
+mnz-ledger clock   --store log/                      # hosts whose clock is wrong
 mnz-ledger revoke-host --store log/ --tenant acme --host web-1 --reason "stolen"
 mnz-ledger rotate-key  --store log/                  # hand the log over to a new key
 ```
@@ -329,6 +330,14 @@ Tails a file and emits one signed event per line on stdout, immediately.
 - **Heartbeats** (`--follow --heartbeat SECS`) and `mnz-ledger silence`
   detect a host that goes quiet; **log truncation** on the host is reported
   as an `agent.log-truncated` event.
+- **Clocks:** every event carries the agent's time and the ledger's.
+  `mnz-ledger clock` reads the log and reports, per host, events from the
+  future (`--max-skew`, default 300 s), events that arrived long after the
+  time they claim (`--max-delay`, default 3600 s), and a clock set back,
+  including the ledger's own. It exits 1 if it finds any. A host that was
+  offline and caught up later is reported too: that is what it looks like
+  from outside. Neither clock is proof of time; timestamp anchors
+  (`mnz-anchor`) are.
 
 ### `mnz-witness` — independent witness
 
@@ -438,7 +447,7 @@ mnz-agent run --state agent.json --file /var/log/auth.log --follow \
 | Who may send for a host | a certificate for `HOST.TENANT.mnz` may send only that host's events; anything else is rejected **and logged** |
 | What "accepted" means | the event passed every admission rule and is fsynced, before the reply is sent |
 | Retries | `mnz-send` reconnects with backoff and re-sends; an exact re-send of any logged event is a no-op |
-| Abuse limits | connection cap (`--max-conns`), per-connection rate (`--rate`, the sender is slowed, not dropped), hang-up after `--max-rejects` rejected lines, handshake and idle timeouts, 1 MiB line limit |
+| Abuse limits | connection cap in all (`--max-conns`) and per host (`--max-conns-per-host`, default 8), rate per host over all its connections (`--rate`, the sender is slowed, not dropped), so one compromised host cannot crowd out the others, hang-up after `--max-rejects` rejected lines, handshake and idle timeouts, 1 MiB line limit |
 | Checkpoints | signed every `--checkpoint-every` events or `--checkpoint-interval` seconds |
 | While running | `prove`, `verify-store` and `add-cosig` keep working (read-only / separate lock); `register-host`, `revoke-host`, `rotate-key` and `checkpoint` are sent to the server over its admin socket; other writers (`append`) are locked out |
 | Admin socket | `STORE/admin/admin.sock`, a Unix socket in a directory that must be mode 0700 and owned by the store's owner (anything else is refused, by the server and the client); one JSON request of at most 64 KiB per connection, applied between events by the single writer, so the store's own checks apply unchanged |

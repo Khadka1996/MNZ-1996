@@ -324,6 +324,66 @@ fn clients_without_a_valid_certificate_cannot_connect() {
     let _ = fs::remove_dir_all(&e.d);
 }
 
+/// One compromised host must not be able to crowd out the others: its limits
+/// hold over all its connections together, and the others keep working.
+#[test]
+fn a_flooding_host_is_limited_as_a_whole() {
+    let e = start(
+        "flood",
+        IngestConfig {
+            rate: 20,
+            max_conns_per_host: 3,
+            ..Default::default()
+        },
+    );
+    let lines = agent_lines(&e, 1);
+    assert_eq!(
+        client(&e, &e.good).send(&lines[0]).unwrap().result,
+        "accepted"
+    );
+    let mut flood: Vec<Client> = (0..3).map(|_| client(&e, &e.good)).collect();
+    for c in &mut flood {
+        assert_eq!(c.send(&lines[0]).unwrap().result, "already_logged");
+    }
+    // a fourth connection is told why it is refused, and the refusal is
+    // about this host only
+    let r = client(&e, &e.good).send(&lines[0]);
+    let refused = r.is_err() || r.unwrap().reason.unwrap().contains("3 connections");
+    assert!(refused);
+    let t = Instant::now();
+    std::thread::scope(|s| {
+        for c in &mut flood {
+            let line = &lines[0];
+            s.spawn(move || {
+                for _ in 0..20 {
+                    c.send(line).unwrap();
+                }
+            });
+        }
+        // meanwhile another host gets its answer at once
+        let o = Instant::now();
+        assert_eq!(
+            client(&e, &e.other_host).send(&lines[0]).unwrap().result,
+            "rejected" // not its event, but it was heard
+        );
+        assert!(o.elapsed() < Duration::from_secs(1), "{:?}", o.elapsed());
+    });
+    // 60 lines at 20/s, at most 20 of them in a burst
+    assert!(
+        t.elapsed() >= Duration::from_millis(1500),
+        "{:?}",
+        t.elapsed()
+    );
+    // a closed connection gives its place back
+    drop(flood);
+    eventually("a free place", || {
+        client(&e, &e.good)
+            .send(&lines[0])
+            .is_ok_and(|r| r.result == "already_logged")
+    });
+    let _ = fs::remove_dir_all(&e.d);
+}
+
 #[test]
 fn abuse_limits() {
     let e = start(

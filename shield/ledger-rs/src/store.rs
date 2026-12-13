@@ -764,6 +764,84 @@ fn parse_key_payload(payload: &str, current_epoch: u64) -> Result<[u8; 32], Stri
     Ok(pk)
 }
 
+// ---------------------------------- clocks ---------------------------------
+
+/// What is wrong with a clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ClockFault {
+    /// the event claims a time after the ledger received it
+    Ahead,
+    /// the event reached the ledger long after the time it claims: a clock
+    /// that is behind, or events held back
+    Late,
+    /// the event's time is before the previous one's
+    Back,
+}
+
+/// One kind of clock fault of one host, over all its events.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClockReport {
+    pub tenant_id: String,
+    pub host_id: String,
+    pub fault: ClockFault,
+    pub events: u64,
+    /// the first event with this fault
+    pub first: usize,
+    /// the largest difference, in seconds
+    pub worst: u64,
+}
+
+/// Compares the two clocks every event carries: the agent's, which a
+/// compromised host controls, and the ledger's. Neither is trusted alone.
+#[derive(Default)]
+struct ClockCheck {
+    max_skew: u64,
+    max_delay: u64,
+    /// the previous event's agent time, per host
+    last: HashMap<HostId, u64>,
+    /// the previous event's ingest time: the ledger's own clock
+    ledger: Option<u64>,
+    faults: std::collections::BTreeMap<(HostId, ClockFault), ClockReport>,
+}
+
+impl ClockCheck {
+    fn event(&mut self, i: usize, e: &Event) {
+        // the ledger stamps every event, so one log shows its clock too
+        let ledger = (LEDGER_ID.to_string(), LEDGER_ID.to_string());
+        let before = self.ledger.replace(e.ingest_time).unwrap_or(0);
+        let off = before.saturating_sub(e.ingest_time);
+        self.note(i, &ledger, ClockFault::Back, off, self.max_skew);
+        let host = (e.tenant_id.clone(), e.host_id.clone());
+        if host == ledger {
+            return; // both its times are the ledger's
+        }
+        let before = self.last.insert(host.clone(), e.agent_time).unwrap_or(0);
+        let off = before.saturating_sub(e.agent_time);
+        self.note(i, &host, ClockFault::Back, off, self.max_skew);
+        let off = e.agent_time.saturating_sub(e.ingest_time);
+        self.note(i, &host, ClockFault::Ahead, off, self.max_skew);
+        let off = e.ingest_time.saturating_sub(e.agent_time);
+        self.note(i, &host, ClockFault::Late, off, self.max_delay);
+    }
+
+    fn note(&mut self, i: usize, host: &HostId, fault: ClockFault, off: u64, limit: u64) {
+        if off <= limit {
+            return;
+        }
+        let key = (host.clone(), fault);
+        let r = self.faults.entry(key).or_insert_with(|| ClockReport {
+            tenant_id: host.0.clone(),
+            host_id: host.1.clone(),
+            fault,
+            events: 0,
+            first: i,
+            worst: 0,
+        });
+        r.events += 1;
+        r.worst = r.worst.max(off);
+    }
+}
+
 // ---------------------------------- store ----------------------------------
 
 /// What happened to one submitted line.
@@ -1855,6 +1933,30 @@ impl Store {
             .collect();
         out.sort();
         out
+    }
+
+    /// Hosts whose clock disagrees with the ledger's, or with itself, by host
+    /// and fault. `max_skew`: seconds a clock may be ahead or jump back;
+    /// `max_delay`: seconds an event may take to arrive. The ledger's own clock
+    /// being set back is reported as host `@ledger`.
+    pub fn clock_faults(&self, max_skew: u64, max_delay: u64) -> Result<Vec<ClockReport>, String> {
+        let mut c = ClockCheck {
+            max_skew,
+            max_delay,
+            ..Default::default()
+        };
+        let mut i = 0;
+        for_each_line(&self.dir.join(Self::EVENTS), MAX_LINE, |_, l| {
+            if i == self.ledger.size() {
+                return Ok(()); // written since this store was opened
+            }
+            let rec: Record =
+                serde_json::from_str(l).map_err(|e| format!("{} event {i}: {e}", Self::EVENTS))?;
+            c.event(i, &(&rec.event).into());
+            i += 1;
+            Ok(())
+        })?;
+        Ok(c.faults.into_values().collect())
     }
 
     /// Key rotations: keys.json holds the key in force, and each rotation is
@@ -2975,6 +3077,95 @@ mod tests {
                 Outcome::Rejected(_)
             ));
         }
+    }
+
+    #[test]
+    fn clock_faults_are_found_per_host() {
+        use ClockFault::*;
+        let ev = |host: &str, agent_time: u64, ingest_time: u64| Event {
+            version: 1,
+            tenant_id: "t".into(),
+            host_id: host.into(),
+            seq_no: 0,
+            agent_time,
+            ingest_time,
+            event_type: "x".into(),
+            severity: "info".into(),
+            payload: String::new(),
+        };
+        // at most 10 s ahead or back, at most 60 s under way
+        let found = |evs: &[Event]| -> Vec<(String, ClockFault, u64, usize, u64)> {
+            let mut c = ClockCheck {
+                max_skew: 10,
+                max_delay: 60,
+                ..Default::default()
+            };
+            for (i, e) in evs.iter().enumerate() {
+                c.event(i, e);
+            }
+            c.faults
+                .into_values()
+                .map(|r| (r.host_id, r.fault, r.events, r.first, r.worst))
+                .collect()
+        };
+        // exactly at each limit: nothing
+        let fine = [
+            ev("a", 1010, 1000),
+            ev("a", 1000, 1060),
+            ev("b", 1050, 1050),
+        ];
+        assert_eq!(found(&fine), vec![]);
+        // one second past each
+        let ahead = [
+            ev("a", 1011, 1000),
+            ev("a", 1030, 1001),
+            ev("b", 1000, 1000),
+        ];
+        assert_eq!(found(&ahead), vec![("a".into(), Ahead, 2, 0, 29)]);
+        let late = [ev("b", 1000, 1000), ev("a", 1000, 1061)];
+        assert_eq!(found(&late), vec![("a".into(), Late, 1, 1, 61)]);
+        let back = [ev("a", 1000, 1000), ev("a", 989, 1000), ev("a", 990, 1000)];
+        assert_eq!(found(&back), vec![("a".into(), Back, 1, 1, 11)]);
+        // the ledger's own clock: whichever host the events come from
+        let own = [ev("a", 1000, 1000), ev("b", 989, 989), ev("a", 990, 990)];
+        assert_eq!(found(&own), vec![(LEDGER_ID.into(), Back, 1, 1, 11)]);
+        // one absurd time is reported, and does not hide or accuse the rest
+        let max = [
+            ev("a", u64::MAX, 1000),
+            ev("a", 1000, 1000),
+            ev("a", 1001, 1001),
+        ];
+        assert_eq!(
+            found(&max),
+            vec![
+                ("a".into(), Ahead, 1, 0, u64::MAX - 1000),
+                ("a".into(), Back, 1, 1, u64::MAX - 1000)
+            ]
+        );
+    }
+
+    #[test]
+    fn only_accepted_events_end_a_silence() {
+        let (d, k) = (tmpdir("alive"), [5u8; 32]);
+        Store::init(&d).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        s.register_host("acme", "web-1", &to_hex(&agent_public_key(&k)))
+            .unwrap();
+        accepted(&mut s, &k, 0);
+        let host = ("acme".to_string(), "web-1".to_string());
+        // quiet since long ago, in the server's memory
+        s.tracker.last_seen.insert(host.clone(), 1);
+        let forged = signed_line(&[6; 32], 0, 1, crate::AGENT_HEARTBEAT_EVENT, "{}");
+        let resent = signed_line(&k, 0, 0, "log.line", "x");
+        for (line, want) in [(forged, "Rejected"), (resent, "AlreadyLogged")] {
+            let got = format!("{:?}", s.submit(&line, true).unwrap());
+            assert!(got.starts_with(want), "{got}");
+            assert_eq!(s.tracker.last_seen[&host], 1, "{want} counted as alive");
+        }
+        let beat = signed_line(&k, 0, 1, crate::AGENT_HEARTBEAT_EVENT, "{}");
+        s.submit(&beat, true).unwrap();
+        assert!(s.tracker.last_seen[&host] > 1);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A store with an enrolled host, three signed events and a checkpoint.

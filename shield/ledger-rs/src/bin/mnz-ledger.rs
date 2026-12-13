@@ -11,6 +11,7 @@
 //!   mnz-ledger add-cosig     --store DIR [FILE|-]
 //!   mnz-ledger verify-store  --store DIR
 //!   mnz-ledger silence       --store DIR --max-silence SECS [--now UNIX]
+//!   mnz-ledger clock         --store DIR [--max-skew SECS] [--max-delay SECS]
 //!   mnz-ledger c2sp-init     --store DIR --origin NAME [--pkcs11-module LIB --pkcs11-token LABEL --pkcs11-key LABEL]
 //!   mnz-ledger c2sp-vkeys    --store DIR
 //!   mnz-ledger c2sp-checkpoint --store DIR
@@ -49,7 +50,7 @@ use std::process::exit;
 
 use mnz1996_ledger::admin::{self, AdminPkcs11, AdminReply, AdminRequest};
 use mnz1996_ledger::cli::Args;
-use mnz1996_ledger::store::{Outcome, Store, StoredCosig, MAX_LINE};
+use mnz1996_ledger::store::{ClockFault, Outcome, Store, StoredCosig, MAX_LINE};
 
 const USAGE: &str = "mnz-ledger — persistent tamper-evident log
 
@@ -65,6 +66,7 @@ USAGE:
   mnz-ledger add-cosig     --store DIR [FILE|-]
   mnz-ledger verify-store  --store DIR
   mnz-ledger silence       --store DIR --max-silence SECS [--now UNIX]
+  mnz-ledger clock         --store DIR [--max-skew SECS] [--max-delay SECS]
   mnz-ledger c2sp-init     --store DIR --origin NAME [--pkcs11-module LIB --pkcs11-token LABEL --pkcs11-key LABEL]
   mnz-ledger c2sp-vkeys    --store DIR
   mnz-ledger c2sp-checkpoint --store DIR
@@ -92,6 +94,8 @@ fn main() {
             "index",
             "from-size",
             "max-silence",
+            "max-skew",
+            "max-delay",
             "now",
             "reason",
             "pkcs11-module",
@@ -237,6 +241,29 @@ fn main() {
                 exit(1);
             }
             eprintln!("all registered hosts reported within {max}s");
+        }
+        "clock" => {
+            let (skew, delay) = (
+                num("max-skew").unwrap_or(300),
+                num("max-delay").unwrap_or(3600),
+            );
+            let s = Store::open(dir, false).unwrap_or_else(|e| die(2, e));
+            let found = s.clock_faults(skew, delay).unwrap_or_else(|e| die(2, e));
+            for r in &found {
+                let what = match r.fault {
+                    ClockFault::Ahead => "claims times in the future",
+                    ClockFault::Late => "claims times long before its events arrived",
+                    ClockFault::Back => "set its clock back",
+                };
+                println!(
+                    "CLOCK {}/{} {what}: {} event(s), first {}, up to {}s",
+                    r.tenant_id, r.host_id, r.events, r.first, r.worst
+                );
+            }
+            if !found.is_empty() {
+                exit(1);
+            }
+            eprintln!("every clock within {skew}s, every event within {delay}s");
         }
         "c2sp-init" => {
             let hsm = match (

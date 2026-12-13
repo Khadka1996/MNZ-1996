@@ -475,6 +475,220 @@ fn forged_and_replayed_agent_events_are_refused_and_logged() {
     let _ = fs::remove_dir_all(&w.base);
 }
 
+/// One stolen witness key together with the log key: the thief can make a
+/// second history and countersign it, but not reach a 2-of-3 policy, and the
+/// honest witnesses hold the proof against the log.
+#[test]
+fn one_stolen_witness_cannot_carry_a_fork() {
+    let w = World::new("stolen-witness");
+    let keys: serde_json::Value =
+        serde_json::from_str(&ok(LEDGER, &["pubkey", "--store", p(&w.store)], None)).unwrap();
+    let kid = keys["key_id"].as_str().unwrap();
+    let mut dirs = vec![w.witness.clone()];
+    let mut wkeys = vec![w.witness_key.clone()];
+    for n in ["second", "stolen"] {
+        let d = w.base.join(n);
+        let k = ok(
+            WITNESS,
+            &["init", "--dir", p(&d), "--log-key-id", kid],
+            None,
+        );
+        wkeys.push(k.trim().to_string());
+        dirs.push(d);
+    }
+    let prove = |store: &Path, from: &str| {
+        ok(
+            LEDGER,
+            &["prove", "--store", p(store), "--from-size", from],
+            None,
+        )
+    };
+    let observe = |d: &Path, b: &str| run(WITNESS, &["observe", "--dir", p(d), "-"], Some(b));
+    // the witness at `d` countersigns the newest checkpoint of `store`
+    let countersign = |d: &Path, store: &Path| {
+        let size = ok(WITNESS, &["size", "--dir", p(d)], None);
+        let o = observe(d, &prove(store, size.trim()));
+        assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+        let cosig = String::from_utf8(o.stdout).unwrap();
+        ok(
+            LEDGER,
+            &["add-cosig", "--store", p(store), "-"],
+            Some(&cosig),
+        );
+    };
+    w.log_lines(&["one"]);
+    w.ship();
+    for d in &dirs {
+        countersign(d, &w.store);
+    }
+
+    // two histories from here: the honest witnesses see one, the thief
+    // countersigns the other
+    let size = ok(WITNESS, &["size", "--dir", p(&w.witness)], None);
+    let fork = w.base.join("fork-store");
+    let cp = Command::new("cp")
+        .args(["-r", p(&w.store), p(&fork)])
+        .status()
+        .unwrap();
+    assert!(cp.success());
+    w.log_lines(&["two"]);
+    w.ship();
+    countersign(&dirs[0], &w.store);
+    countersign(&dirs[1], &w.store);
+    let other = r#"{"version":1,"tenant_id":"acme","host_id":"db-1","seq_no":0,"agent_time":1,"type":"log.line","severity":"info","payload":"other"}"#;
+    ok(LEDGER, &["append", "--store", p(&fork)], Some(other));
+    ok(LEDGER, &["checkpoint", "--store", p(&fork)], None);
+    countersign(&dirs[2], &fork);
+
+    let bundle = |store: &Path| -> serde_json::Value {
+        serde_json::from_str(&prove(store, size.trim())).unwrap()
+    };
+    let verdict = |b: &serde_json::Value, threshold: u64| {
+        let policy = serde_json::json!({
+            "log_keys": keys["log_keys"],
+            "witnesses": { "keys": wkeys, "threshold": threshold },
+        });
+        code(&verify_with(&w.base, b, &policy))
+    };
+    let (honest, mut forged) = (bundle(&w.store), bundle(&fork));
+    assert_eq!(verdict(&honest, 2), 0);
+    assert_eq!(verdict(&forged, 1), 0, "the stolen keys do work");
+    assert_eq!(verdict(&forged, 2), 1);
+    // the same countersignature twice is still one witness, and the honest
+    // witnesses' countersignatures do not fit the other history
+    let mut cosigs = forged["witness_cosignatures"].as_array().unwrap().clone();
+    assert_eq!(cosigs.len(), 1);
+    cosigs.push(cosigs[0].clone());
+    cosigs.extend(honest["witness_cosignatures"].as_array().unwrap().clone());
+    assert_eq!(cosigs.len(), 4);
+    forged["witness_cosignatures"] = cosigs.into();
+    assert_eq!(verdict(&forged, 2), 1);
+
+    // shown the fork, each honest witness convicts the log
+    for d in &dirs[..2] {
+        let o = observe(d, &bundle(&fork).to_string());
+        assert_eq!(code(&o), 3, "{}", String::from_utf8_lossy(&o.stderr));
+        let evidence = String::from_utf8(o.stdout).unwrap();
+        let chk = run(WITNESS, &["check-evidence", "-"], Some(&evidence));
+        assert_eq!(code(&chk), 0);
+    }
+    let _ = fs::remove_dir_all(&w.base);
+}
+
+/// A host that was switched off cannot be made to look alive by someone
+/// without its key: neither a forged heartbeat nor a replayed event counts.
+#[test]
+fn forged_heartbeats_do_not_hide_silence() {
+    let w = World::new("heartbeat");
+    w.log_lines(&["a"]);
+    w.ship();
+    let last_event = || -> serde_json::Value {
+        let all = fs::read_to_string(w.events_file()).unwrap();
+        serde_json::from_str(all.lines().last().unwrap()).unwrap()
+    };
+    let genuine = last_event();
+    assert_eq!(genuine["event"]["host_id"], "web-1");
+    std::thread::sleep(std::time::Duration::from_secs(3));
+
+    let mut replay = genuine["event"].clone();
+    replay.as_object_mut().unwrap().remove("ingest_time");
+    replay["auth"] = genuine["auth"].clone();
+    let mut beat = replay.clone();
+    beat["type"] = "agent.heartbeat".into();
+    beat["payload"] = "{}".into();
+    beat["seq_no"] = (beat["seq_no"].as_u64().unwrap() + 1).into();
+    let mut unsigned = beat.clone();
+    unsigned.as_object_mut().unwrap().remove("auth");
+    // seconds since the last line in the log, as `silence` would see it
+    let silent = || {
+        let now = last_event()["event"]["ingest_time"].as_u64().unwrap() + 1;
+        let o = run(
+            LEDGER,
+            &[
+                "silence",
+                "--store",
+                p(&w.store),
+                "--max-silence",
+                "2",
+                "--now",
+                &now.to_string(),
+            ],
+            None,
+        );
+        String::from_utf8_lossy(&o.stdout).contains("SILENT acme/web-1")
+    };
+    for (what, line) in [("forged", beat), ("unsigned", unsigned), ("replay", replay)] {
+        let o = run(
+            LEDGER,
+            &["append", "--store", p(&w.store), "--require-auth"],
+            Some(&line.to_string()),
+        );
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains("accepted 0"), "{what}: {err}");
+        // the refusals are logged, so "now" has moved on
+        assert_eq!(last_event()["event"]["tenant_id"], "@ledger");
+        assert!(silent(), "{what} event made a silent host look alive");
+    }
+    // the real agent does end the silence
+    w.log_lines(&["b"]);
+    w.ship();
+    assert!(!silent());
+    let _ = fs::remove_dir_all(&w.base);
+}
+
+#[test]
+fn clocks_that_disagree_are_reported() {
+    let w = World::new("clock");
+    w.log_lines(&["a"]);
+    w.ship();
+    let clock = |args: &[&str]| {
+        let o = run(
+            LEDGER,
+            &[&["clock", "--store", p(&w.store)], args].concat(),
+            None,
+        );
+        (code(&o), String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    assert_eq!(clock(&[]), (0, String::new()));
+
+    // a host that claims the future, then the past
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    for (seq, t) in [(0, now + 4000), (1, now - 8000)] {
+        let line = format!(
+            r#"{{"version":1,"tenant_id":"acme","host_id":"db-1","seq_no":{seq},"agent_time":{t},"type":"x","severity":"info","payload":""}}"#
+        );
+        let o = run(LEDGER, &["append", "--store", p(&w.store)], Some(&line));
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains("accepted 1"), "{err}");
+    }
+    let (c, out) = clock(&[]);
+    assert_eq!(c, 1, "{out}");
+    for (what, secs) in [
+        ("claims times in the future", 4000),
+        ("claims times long before its events arrived", 8000),
+        ("set its clock back", 12000),
+    ] {
+        let line = out.lines().find(|l| l.contains(what)).expect(what);
+        assert!(line.starts_with("CLOCK acme/db-1 "), "{line}");
+        let worst: u64 = line
+            .rsplit(' ')
+            .next()
+            .unwrap()
+            .trim_end_matches('s')
+            .parse()
+            .unwrap();
+        assert!(worst.abs_diff(secs) <= 60, "{line}");
+    }
+    assert!(!out.contains("web-1") && !out.contains("@ledger"), "{out}");
+    // wider limits accept it
+    let wide = ["--max-skew", "20000", "--max-delay", "20000"];
+    assert_eq!(clock(&wide).0, 0);
+    let _ = fs::remove_dir_all(&w.base);
+}
+
 #[test]
 fn operational_safety_checks() {
     let w = World::new("ops");

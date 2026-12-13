@@ -19,10 +19,11 @@
 //!   valid `max_cert_validity` from now (default 7 days) is refused, so a
 //!   stolen certificate stops working on its own soon, even if nobody
 //!   revokes it.
-//! * Abuse limits: a cap on concurrent connections, a per-connection rate
-//!   (the server slows the sender down rather than dropping events), a cap on
-//!   rejections per connection, handshake and idle timeouts, and the store's
-//!   line-length limit.
+//! * Abuse limits: a cap on concurrent connections, in all and per host, and
+//!   a rate per host, however many connections it opens (the server slows the
+//!   sender down rather than dropping events), so one compromised host cannot
+//!   crowd out the others; a cap on rejections per connection, handshake and
+//!   idle timeouts, and the store's line-length limit.
 //!
 //! * **Administration without a restart:** `mnz-ledger register-host`,
 //!   `revoke-host`, `rotate-key` and `checkpoint` reach the running server
@@ -34,11 +35,12 @@
 //!
 //! [`Submission`]: crate::store::Submission
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, RwLock};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use rustls::pki_types::pem::PemObject;
@@ -333,9 +335,11 @@ pub(crate) fn read_line_bounded(
 #[derive(Clone, Debug)]
 pub struct IngestConfig {
     pub require_auth: bool,
-    /// lines per second per connection (0 = unlimited)
+    /// lines per second per host, over all its connections (0 = unlimited)
     pub rate: u64,
     pub max_conns: usize,
+    /// concurrent connections per host
+    pub max_conns_per_host: usize,
     /// close a connection after this many rejected lines
     pub max_rejects: u64,
     pub handshake_timeout: Duration,
@@ -360,6 +364,7 @@ impl Default for IngestConfig {
             require_auth: true,
             rate: 1000,
             max_conns: 256,
+            max_conns_per_host: 8,
             max_rejects: 100,
             handshake_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(300),
@@ -377,6 +382,7 @@ impl IngestConfig {
     pub const OPTIONS: &'static [&'static str] = &[
         "rate",
         "max-conns",
+        "max-conns-per-host",
         "max-rejects",
         "idle-timeout",
         "checkpoint-every",
@@ -400,6 +406,9 @@ impl IngestConfig {
             require_auth: !a.flag("allow-unregistered"),
             rate: num("rate")?.unwrap_or(d.rate),
             max_conns: num("max-conns")?.map_or(d.max_conns, |v| v as usize),
+            max_conns_per_host: num("max-conns-per-host")?
+                .map_or(d.max_conns_per_host, |v| v as usize)
+                .max(1),
             max_rejects: num("max-rejects")?.unwrap_or(d.max_rejects).max(1),
             idle_timeout: secs("idle-timeout", d.idle_timeout, 0)?,
             checkpoint_every: num("checkpoint-every")?.unwrap_or(d.checkpoint_every),
@@ -524,17 +533,102 @@ impl Bucket {
         let rate = self.rate as f64;
         let elapsed = now.saturating_duration_since(self.at).as_secs_f64();
         self.tokens = (self.tokens + elapsed * rate).min(rate);
-        self.at = now;
+        self.at = self.at.max(now); // later than now while others wait
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
             return Duration::ZERO;
         }
-        // wait until one whole token has built up, and spend it
-        let wait = Duration::from_secs_f64((1.0 - self.tokens) / rate);
+        // wait until one whole token has built up, and spend it; behind any
+        // other connection of this host that is already waiting
+        let behind = self.at.saturating_duration_since(now);
+        let wait = behind + Duration::from_secs_f64((1.0 - self.tokens) / rate);
         self.tokens = 0.0;
         self.at = now + wait;
         wait
     }
+}
+
+/// What each connected host is using, shared by all connections.
+#[derive(Default)]
+struct Hosts(Mutex<HashMap<String, HostUse>>);
+
+struct HostUse {
+    conns: usize,
+    bucket: Bucket,
+}
+
+/// One connection's place among its host's; given back on drop.
+struct HostSlot {
+    hosts: Arc<Hosts>,
+    name: String,
+}
+
+impl Hosts {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, HostUse>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Count a new connection from `name`, unless it has `max` already.
+    fn enter(self: &Arc<Self>, name: &str, max: usize, rate: u64) -> Result<HostSlot, String> {
+        let now = Instant::now();
+        let mut m = self.lock();
+        // a host that left is forgotten only once its bucket would be full
+        // again, so reconnecting does not buy a new burst
+        m.retain(|_, h| h.conns > 0 || now < h.bucket.at + Duration::from_secs(1));
+        let h = m.entry(name.into()).or_insert_with(|| HostUse {
+            conns: 0,
+            bucket: Bucket::new(rate, now),
+        });
+        if h.conns >= max {
+            return Err(format!("{name} already has {max} connections open"));
+        }
+        h.conns += 1;
+        Ok(HostSlot {
+            hosts: self.clone(),
+            name: name.into(),
+        })
+    }
+}
+
+impl HostSlot {
+    /// Take one line from the host's rate; returns how long to wait first.
+    fn take(&self) -> Duration {
+        let mut m = self.hosts.lock();
+        m.get_mut(&self.name)
+            .map_or(Duration::ZERO, |h| h.bucket.take(Instant::now()))
+    }
+}
+
+impl Drop for HostSlot {
+    fn drop(&mut self) {
+        if let Some(h) = self.hosts.lock().get_mut(&self.name) {
+            h.conns -= 1;
+        }
+    }
+}
+
+/// The names a client certificate speaks for, as one key.
+fn cert_names(cert: &CertificateDer<'_>) -> Result<String, String> {
+    let ee =
+        webpki::EndEntityCert::try_from(cert).map_err(|e| format!("client certificate: {e:?}"))?;
+    let mut names: Vec<String> = ee.valid_dns_names().map(str::to_ascii_lowercase).collect();
+    names.sort();
+    names.dedup();
+    Ok(names.join(","))
+}
+
+fn write_reply(w: &mut impl Write, reply: &Reply) -> Result<(), String> {
+    let text = serde_json::to_string(reply).map_err(|e| e.to_string())?;
+    w.write_all(text.as_bytes())
+        .and_then(|_| w.write_all(b"\n"))
+        .and_then(|_| w.flush())
+        .map_err(|e| e.to_string())
+}
+
+/// Tell the client why its connection is being closed.
+fn hang_up(w: &mut impl Write, why: String) -> Result<(), String> {
+    let _ = write_reply(w, &Reply::from_outcome(Ok(Outcome::Rejected(why.clone()))));
+    Err(format!("closed: {why}"))
 }
 
 pub(crate) type SharedTls = Arc<RwLock<Arc<TlsState>>>;
@@ -550,6 +644,7 @@ fn handle(
     tcp: TcpStream,
     tls: SharedTls,
     jobs: mpsc::Sender<Work>,
+    hosts: &Arc<Hosts>,
     cfg: &IngestConfig,
 ) -> Result<(), String> {
     tcp.set_read_timeout(Some(cfg.handshake_timeout))
@@ -579,18 +674,15 @@ fn handle(
         .map_err(|e| e.to_string())?;
     if let Some(max) = cfg.max_cert_validity {
         if let Err(e) = lifetime_ok(&*current(&tls).lifetime, &chain, UnixTime::now(), max) {
-            let reply = Reply::from_outcome(Ok(Outcome::Rejected(e.clone())));
-            let text = serde_json::to_string(&reply).map_err(|e| e.to_string())?;
-            let _ = s
-                .write_all(text.as_bytes())
-                .and_then(|_| s.write_all(b"\n"))
-                .and_then(|_| s.flush());
-            return Err(format!("closed: {e}"));
+            return hang_up(&mut s, e);
         }
     }
+    let slot = match hosts.enter(&cert_names(&peer)?, cfg.max_conns_per_host, cfg.rate) {
+        Ok(slot) => slot,
+        Err(e) => return hang_up(&mut s, e),
+    };
     let mut r = BufReader::new(s);
     let mut rejects = 0u64;
-    let mut bucket = Bucket::new(cfg.rate, Instant::now());
     loop {
         let line = match read_line_bounded(&mut r, MAX_LINE) {
             Ok(Some(l)) => l,
@@ -605,23 +697,15 @@ fn handle(
         let now_tls = current(&tls);
         if now_tls.generation != checked.0 || checked.1.elapsed() >= cfg.cert_recheck {
             if let Err(e) = still_valid(&*now_tls.verifier, &chain) {
-                let reply = Reply::from_outcome(Ok(Outcome::Rejected(format!(
-                    "client certificate no longer valid: {e}"
-                ))));
-                let text = serde_json::to_string(&reply).map_err(|e| e.to_string())?;
-                let w = r.get_mut();
-                let _ = w
-                    .write_all(text.as_bytes())
-                    .and_then(|_| w.write_all(b"\n"))
-                    .and_then(|_| w.flush());
-                return Err(format!("closed: client certificate no longer valid: {e}"));
+                let why = format!("client certificate no longer valid: {e}");
+                return hang_up(r.get_mut(), why);
             }
             checked = (now_tls.generation, Instant::now());
         }
         drop(now_tls);
         // slow the sender down instead of dropping its events (no-op when
         // a token is available)
-        std::thread::sleep(bucket.take(Instant::now()));
+        std::thread::sleep(slot.take());
         let (tx, rx) = mpsc::channel();
         jobs.send(Work::Event(Job {
             line,
@@ -630,14 +714,8 @@ fn handle(
         }))
         .map_err(|_| "ledger writer stopped")?;
         let reply = rx.recv().map_err(|_| "ledger writer stopped")?;
-        let rejected = reply.result == "rejected";
-        let text = serde_json::to_string(&reply).map_err(|e| e.to_string())?;
-        let w = r.get_mut();
-        w.write_all(text.as_bytes())
-            .and_then(|_| w.write_all(b"\n"))
-            .and_then(|_| w.flush())
-            .map_err(|e| e.to_string())?;
-        if rejected {
+        write_reply(r.get_mut(), &reply)?;
+        if reply.result == "rejected" {
             rejects += 1;
             if rejects >= cfg.max_rejects {
                 return Err(format!("closed after {rejects} rejected lines"));
@@ -693,6 +771,7 @@ pub fn serve(
         std::thread::spawn(move || writer(store, jrx, cfg, move |m| log(m)));
     }
     let active = Arc::new(AtomicUsize::new(0));
+    let hosts = Arc::new(Hosts::default());
     for stream in listener.incoming() {
         let Ok(tcp) = stream else { continue };
         let peer_addr = tcp.peer_addr().map(|a| a.to_string()).unwrap_or_default();
@@ -704,15 +783,16 @@ pub fn serve(
             ));
             continue; // dropping the socket closes it
         }
-        let (tls, jobs, cfg, active, log) = (
+        let (tls, jobs, hosts, cfg, active, log) = (
             tls.clone(),
             jtx.clone(),
+            hosts.clone(),
             cfg.clone(),
             active.clone(),
             log.clone(),
         );
         std::thread::spawn(move || {
-            if let Err(e) = handle(tcp, tls, jobs, &cfg) {
+            if let Err(e) = handle(tcp, tls, jobs, &hosts, &cfg) {
                 log(&format!("{peer_addr}: {e}"));
             }
             active.fetch_sub(1, Ordering::SeqCst);
@@ -905,6 +985,8 @@ mod tests {
             "7",
             "--max-conns",
             "8",
+            "--max-conns-per-host",
+            "5",
             "--max-rejects",
             "9",
             "--idle-timeout",
@@ -927,6 +1009,7 @@ mod tests {
             (c.rate, c.max_conns, c.max_rejects, c.checkpoint_every),
             (7, 8, 9, 11)
         );
+        assert_eq!(c.max_conns_per_host, 5);
         assert_eq!(c.idle_timeout, s(10));
         assert_eq!(c.checkpoint_interval, s(12));
         assert_eq!(c.reload_interval, s(13));
@@ -949,6 +1032,12 @@ mod tests {
             "0",
         ])
         .unwrap();
+        assert_eq!(
+            ingest_cfg(&["--max-conns-per-host", "0"])
+                .unwrap()
+                .max_conns_per_host,
+            1
+        );
         assert_eq!(z.max_rejects, 1, "at least one reject before hanging up");
         assert_eq!((z.reload_interval, z.cert_recheck), (s(1), s(1)));
         assert_eq!((z.idle_timeout, z.checkpoint_interval), (s(0), s(0)));
@@ -1069,13 +1158,40 @@ mod tests {
             assert_eq!(b.take(t1), Duration::ZERO);
         }
         assert_eq!(b.take(t1), ms(100));
-        // a clock that seems to go backwards does not add tokens
-        assert_eq!(b.take(t0), ms(100));
+        // others asking meanwhile (more connections of the host) queue up
+        // behind that one instead of waiting side by side
+        assert_eq!(b.take(t1), ms(200));
+        assert_eq!(b.take(t1 + ms(50)), ms(250));
         // rate 0 is unlimited
         let mut u = Bucket::new(0, t0);
         for _ in 0..1000 {
             assert_eq!(u.take(t0), Duration::ZERO);
         }
+    }
+
+    #[test]
+    fn a_hosts_connections_share_one_limit() {
+        let hosts = Arc::new(Hosts::default());
+        let a1 = hosts.enter("a", 2, 10).unwrap();
+        let a2 = hosts.enter("a", 2, 10).unwrap();
+        assert!(hosts.enter("a", 2, 10).is_err());
+        let b = hosts.enter("b", 2, 10).unwrap(); // another host is free
+        for _ in 0..5 {
+            assert_eq!(a1.take() + a2.take(), Duration::ZERO);
+        }
+        // the burst is spent for both connections, not for the other host
+        assert!(a1.take() > Duration::ZERO && a2.take() > Duration::ZERO);
+        assert_eq!(b.take(), Duration::ZERO);
+        // leaving and coming back frees the place, not a new burst
+        drop((a1, a2));
+        let again = hosts.enter("a", 2, 10).unwrap();
+        assert!(again.take() > Duration::ZERO);
+        // a host that left is forgotten once its bucket would be full again
+        drop(b);
+        hosts.lock().get_mut("b").unwrap().bucket.at -= Duration::from_secs(1);
+        drop(hosts.enter("c", 2, 10).unwrap());
+        assert!(!hosts.lock().contains_key("b"));
+        assert!(hosts.lock().contains_key("a"));
     }
 
     /// (CA verifier without CRLs, [leaf]) with fixed validity dates.

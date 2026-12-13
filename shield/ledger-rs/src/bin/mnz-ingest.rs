@@ -1,8 +1,8 @@
 //! mnz-ingest — network ingest over mutual TLS (MNZ-1996-SHIELD).
 //!
 //!   mnz-ingest serve --store DIR --listen ADDR --ca CA.pem --cert SERVER.pem --key SERVER-KEY.pem
-//!              [--crl CRL.pem] [--allow-unregistered] [--rate N] [--max-conns N] [--max-rejects N]
-//!              [--idle-timeout SECS] [--checkpoint-every N] [--checkpoint-interval SECS]
+//!              [--crl CRL.pem] [--allow-unregistered] [--rate N] [--max-conns N] [--max-conns-per-host N]
+//!              [--max-rejects N] [--idle-timeout SECS] [--checkpoint-every N] [--checkpoint-interval SECS]
 //!              [--reload-interval SECS] [--cert-recheck SECS] [--max-cert-days N]
 //!
 //! With --crl, client certificates listed in the CA's CRL are refused. The CA,
@@ -13,6 +13,9 @@
 //!
 //! Client certificates must be short-lived: a chain still valid
 //! --max-cert-days from now (default 7; 0 = no limit) is refused.
+//!
+//! --rate (lines per second) and --max-conns-per-host (default 8) apply to
+//! each host, named by its certificate, over all its connections.
 //!
 //! Clients must present a certificate from CA.pem issued for the DNS name
 //! HOST.TENANT.mnz of the host they send for. Each accepted event is on disk
@@ -30,8 +33,8 @@ const USAGE: &str = "mnz-ingest — network ingest over mutual TLS
 
 USAGE:
   mnz-ingest serve --store DIR --listen ADDR --ca CA.pem --cert SERVER.pem --key SERVER-KEY.pem
-             [--crl CRL.pem] [--allow-unregistered] [--rate N] [--max-conns N] [--max-rejects N]
-             [--idle-timeout SECS] [--checkpoint-every N] [--checkpoint-interval SECS]
+             [--crl CRL.pem] [--allow-unregistered] [--rate N] [--max-conns N] [--max-conns-per-host N]
+             [--max-rejects N] [--idle-timeout SECS] [--checkpoint-every N] [--checkpoint-interval SECS]
              [--reload-interval SECS] [--cert-recheck SECS] [--max-cert-days N]
 ";
 
