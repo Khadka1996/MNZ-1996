@@ -1211,3 +1211,37 @@ fn a_running_agent_finishes_the_old_log_before_the_new_one() {
     assert_eq!(got, ["late", "agent.log-replaced", "new1", "new2", "new3"]);
     let _ = fs::remove_dir_all(&d);
 }
+
+/// Emptying the old log after its renaming, before the agent has seen a new
+/// one, used to go unreported: the agent went on as if it had read it all.
+#[cfg(unix)]
+#[test]
+fn a_log_emptied_after_its_rotation_is_reported() {
+    use std::io::{BufRead, BufReader};
+    let d = tmp("rotate-emptied");
+    let (st, log) = (d.join("a.json"), d.join("app.log"));
+    ok(
+        AGENT,
+        &["init", "--state", p(&st), "--tenant", "t", "--host", "h"],
+        None,
+    );
+    fs::write(&log, "old1\n").unwrap();
+    let mut c = Command::new(AGENT)
+        .args(["run", "--follow", "--heartbeat", "0"])
+        .args(["--state", p(&st), "--file", p(&log)])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(c.stdout.take().unwrap()).lines();
+    let mut next = || said(&lines.next().unwrap().unwrap()).remove(0);
+    assert_eq!(next(), "old1");
+    fs::rename(&log, d.join("app.log.1")).unwrap();
+    fs::write(d.join("app.log.1"), "x\n").unwrap();
+    fs::write(&log, "new1\nnew2\nnew3\n").unwrap();
+    let got: Vec<String> = (0..4).map(|_| next()).collect();
+    c.kill().unwrap();
+    c.wait().unwrap();
+    let want = ["agent.log-truncated", "x", "agent.log-replaced", "new1"];
+    assert_eq!(got, want);
+    let _ = fs::remove_dir_all(&d);
+}

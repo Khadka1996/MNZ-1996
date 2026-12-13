@@ -110,6 +110,9 @@ fn file_id(m: &std::fs::Metadata) -> Option<String> {
     }
 }
 
+/// Signs and writes out one event: type, severity, payload, bytes consumed.
+type Send<'a> = dyn FnMut(&mut Agent, &str, &str, &str, u64) + 'a;
+
 /// Hand on the lines after `ag.offset`, one chunk at most; false if there
 /// was nothing to hand on. A last line without its newline waits for the
 /// rest, unless this is the `last` read of the file.
@@ -162,6 +165,18 @@ fn run(a: &Args, state: &Path) {
             .unwrap_or_else(|e| die(2, e));
         emit(&mut out, &lines);
     };
+    // A file shorter than the position in it was cut back: say so, and read
+    // it from its start. Also for a renamed file that this agent still holds.
+    let notice_cut = |f: &File, ag: &mut Agent, send: &mut Send| {
+        let len = f.metadata().unwrap_or_else(|e| die(2, e)).len();
+        let was = ag.offset;
+        if len < was {
+            let p = serde_json::json!({ "file": file, "previous_offset": was, "size": len });
+            ag.offset = 0;
+            send(ag, "agent.log-truncated", "warn", &p.to_string(), 0);
+        }
+        len < was
+    };
     let mut last_emit = Instant::now();
     let mut held: Option<File> = None; // the file `ag.offset` is a position in
     loop {
@@ -173,6 +188,7 @@ fn run(a: &Args, state: &Path) {
                 if !same {
                     // the old file first, if this agent still has it open
                     if let Some(old) = &mut held {
+                        notice_cut(old, &mut ag, &mut send);
                         while read_on(old, &mut ag, true, &mut |ag, line, n| {
                             send(ag, &typ, &sev, line, n)
                         }) {}
@@ -180,16 +196,13 @@ fn run(a: &Args, state: &Path) {
                 }
                 let (was, len) = (ag.offset, m.len());
                 ag.file_id = id;
-                let p = serde_json::json!({ "file": file, "previous_offset": was, "size": len });
                 if !same {
-                    let mut p = p;
-                    p["old_file_read_to_end"] = held.is_some().into();
+                    let p = serde_json::json!({
+                        "file": file, "previous_offset": was, "size": len,
+                        "old_file_read_to_end": held.is_some(),
+                    });
                     ag.offset = 0;
                     send(&mut ag, "agent.log-replaced", "warn", &p.to_string(), 0);
-                    progressed = true;
-                } else if len < was {
-                    ag.offset = 0;
-                    send(&mut ag, "agent.log-truncated", "warn", &p.to_string(), 0);
                     progressed = true;
                 }
                 held = Some(f);
@@ -198,6 +211,7 @@ fn run(a: &Args, state: &Path) {
             Err(_) => {} // the file may be mid-rotation; go on with the old one
         }
         if let Some(f) = &mut held {
+            progressed |= notice_cut(f, &mut ag, &mut send);
             progressed |= read_on(f, &mut ag, false, &mut |ag, line, n| {
                 send(ag, &typ, &sev, line, n)
             });
