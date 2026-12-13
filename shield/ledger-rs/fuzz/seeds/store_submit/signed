@@ -1,0 +1,1 @@
+{"version":1,"tenant_id":"acme","host_id":"web-1","seq_no":2,"agent_time":102,"type":"log.line","severity":"info","payload":"hello","auth":{"epoch":0,"sig":"50098903dc00b43bee12ce93882906d3a643c4cfdef8242ce22f0a7d2042ce3b5b946495bc73832b9357468f7a2ee298f9f4863d3052868adcba7f370742e305"}}

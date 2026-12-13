@@ -1,0 +1,77 @@
+# Coverage-guided fuzzing (cargo-fuzz / libFuzzer). See README.md here.
+# A workspace of its own: nothing in it reaches the released crate.
+[package]
+name = "mnz1996-ledger-fuzz"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+mnz1996-ledger = { path = "..", default-features = false, features = ["tools", "anchor"] }
+
+[workspace]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "bundle"
+path = "fuzz_targets/bundle.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "c2sp_note"
+path = "fuzz_targets/c2sp_note.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tlog_witness"
+path = "fuzz_targets/tlog_witness.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "merkle"
+path = "fuzz_targets/merkle.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http1"
+path = "fuzz_targets/http1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "anchor"
+path = "fuzz_targets/anchor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "store_replay"
+path = "fuzz_targets/store_replay.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "store_submit"
+path = "fuzz_targets/store_submit.rs"
+test = false
+doc = false
+bench = false

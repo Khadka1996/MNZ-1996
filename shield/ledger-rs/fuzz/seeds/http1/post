@@ -1,0 +1,8 @@
+POST /add-checkpoint HTTP/1.1
+Host: w
+Content-Length: 2
+
+hiGET /x HTTP/1.1
+Host: w
+Connection: close
+

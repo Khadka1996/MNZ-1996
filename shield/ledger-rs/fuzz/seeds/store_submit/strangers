@@ -1,0 +1,2 @@
+{"version":1,"tenant_id":"acme","host_id":"web-2","seq_no":1,"agent_time":101,"type":"log.line","severity":"info","payload":"a"}
+not json

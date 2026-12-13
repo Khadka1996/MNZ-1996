@@ -245,7 +245,9 @@ Strictness rules (each one backed by a regression test):
 
 `fuzz/fuzz_verify.py` throws thousands of mutated bundles at the real binary
 (CI runs 600 per push with a fresh seed) and fails on any crash, hang, or
-forged bundle that verifies. The
+forged bundle that verifies. Eight coverage-guided targets cover this
+verifier and every other parser of untrusted input
+([`fuzz/README.md`](fuzz/README.md)). The
 bundle format and logic live in `src/bundle.rs` (feature `bundle`, on by
 default); build the crypto core without it via `--no-default-features`.
 
