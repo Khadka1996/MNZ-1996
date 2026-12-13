@@ -226,8 +226,19 @@ fn state(s: &Store) -> State {
 fn reopened(s: Store, dir: &Path) -> Store {
     let before = state(&s);
     drop(s);
+    // with every event checked again, and trusting the log's own note
+    let note = dir.join("replayed.json");
+    let kept = fs::read(&note).ok();
+    let _ = fs::remove_file(&note);
+    let full = Store::open(dir, false).unwrap();
+    if let Some(text) = kept {
+        fs::write(&note, text).unwrap();
+    }
     let s = Store::open(dir, true).unwrap();
-    assert_eq!(state(&s), before, "replay gives another store");
+    for s in [&full, &s] {
+        assert_eq!(state(s), before, "replay gives another store");
+    }
+    assert_eq!(full.verify().warnings, s.verify().warnings);
     assert_eq!(s.verify().problems, Vec::<String>::new());
     s
 }

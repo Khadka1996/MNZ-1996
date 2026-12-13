@@ -10,9 +10,13 @@
 //! (replay from disk) and runs the full self-audit (`verify-store`).
 //!
 //! Events are unauthenticated (no agent signature), so the numbers are the
-//! store's own cost; agent signature checks come on top.
+//! store's own cost. With SIGNED=1 in the environment, eight enrolled agents
+//! sign them, as in real use, and reopening is also timed without the log's
+//! note of what it has already checked (`replayed.json`).
 
-use mnz1996_ledger::store::Store;
+use mnz1996_ledger::bundle::to_hex;
+use mnz1996_ledger::store::{Outcome, Store, Submission, WireAuth};
+use mnz1996_ledger::{agent_public_key, agent_sign, Event};
 use std::time::Instant;
 
 fn rss_mb() -> f64 {
@@ -44,17 +48,35 @@ fn main() {
     Store::init(&dir).unwrap();
     let mut s = Store::open(&dir, true).unwrap();
 
+    let signed = std::env::var_os("SIGNED").is_some();
+    let seed = |h: u64| [h as u8 + 1; 32];
+    for h in (0..8).filter(|_| signed) {
+        let key = to_hex(&agent_public_key(&seed(h)));
+        s.register_host("acme", &format!("web-{h}"), &key).unwrap();
+    }
+
     println!("events  append/s  checkpoint_ms  inclusion_ms  consistency_ms  rss_mb");
     let payload = "x".repeat(200); // a typical log line
     let mut t = Instant::now();
     for i in 0..n {
-        let line = format!(
-            r#"{{"version":1,"tenant_id":"acme","host_id":"web-{}","seq_no":{},"agent_time":{},"type":"log.line","severity":"info","payload":"{payload} {i}"}}"#,
-            i % 8,
-            i / 8,
-            1_700_000_000 + i
-        );
-        s.submit(&line, false).unwrap();
+        let e = Event {
+            version: 1,
+            tenant_id: "acme".into(),
+            host_id: format!("web-{}", i % 8),
+            seq_no: i / 8,
+            agent_time: 1_700_000_000 + i,
+            ingest_time: 0,
+            event_type: "log.line".into(),
+            severity: "info".into(),
+            payload: format!("{payload} {i}"),
+        };
+        let auth = signed.then(|| WireAuth {
+            epoch: 0,
+            sig: to_hex(&agent_sign(&seed(i % 8), &e, 0)),
+        });
+        let line = serde_json::to_string(&Submission::from_event(&e, auth)).unwrap();
+        let r = s.submit(&line, signed).unwrap();
+        assert!(matches!(r, Outcome::Accepted { gap: None }), "{r:?}");
         if (i + 1) % step == 0 {
             let rate = step as f64 / t.elapsed().as_secs_f64();
             let c = Instant::now();
@@ -87,6 +109,12 @@ fn main() {
         s.ledger.size(),
         ms(o)
     );
+    if signed {
+        std::fs::remove_file(dir.join("replayed.json")).unwrap();
+        let o = Instant::now();
+        drop(Store::open(&dir, false).unwrap());
+        println!("reopen, every signature checked again: {:.0} ms", ms(o));
+    }
     let v = Instant::now();
     let r = s.verify();
     println!(

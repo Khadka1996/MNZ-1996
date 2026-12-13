@@ -878,6 +878,14 @@ impl Ed25519Signer for SeedSigner {
     }
 }
 
+#[cfg(feature = "tools")]
+fn replayed_bytes(size: u64, root: &Hash) -> Vec<u8> {
+    let mut b = b"SHIELD-v1-REPLAYED".to_vec();
+    put_u64(&mut b, size);
+    b.extend_from_slice(root);
+    b
+}
+
 /// Holds both an Ed25519 key and an ML-DSA-65 key, and issues hybrid checkpoints.
 pub struct HybridCheckpointSigner {
     ed: Box<dyn Ed25519Signer>,
@@ -932,6 +940,23 @@ impl HybridCheckpointSigner {
             .try_sign(msg, b"")
             .map_err(|e| format!("ml-dsa signing failed: {e}"))?;
         Ok((ed_sig, ml_sig.to_vec()))
+    }
+
+    /// The store's own note that it checked every event up to `size` (see
+    /// `store::Replayed`). Signed with the ML-DSA half only: its seed is
+    /// always at hand, so no hardware token is asked for it.
+    #[cfg(feature = "tools")]
+    pub(crate) fn sign_replayed(&self, size: u64, root: &Hash) -> Result<Vec<u8>, String> {
+        self.ml_sk
+            .try_sign(&replayed_bytes(size, root), b"")
+            .map(|s| s.to_vec())
+            .map_err(|e| format!("ml-dsa signing failed: {e}"))
+    }
+
+    /// Whether `sig` is this key's [`sign_replayed`](Self::sign_replayed).
+    #[cfg(feature = "tools")]
+    pub(crate) fn replayed_ok(&self, size: u64, root: &Hash, sig: &[u8]) -> bool {
+        verify_mldsa65_sig(&self.ml_pk_bytes, &replayed_bytes(size, root), sig, b"")
     }
 
     /// Hand the log over from this key to `next`: checkpoints up to and

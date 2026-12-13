@@ -10,6 +10,7 @@
 //! | `checkpoints.jsonl` | one signed hybrid checkpoint per line |
 //! | `cosigs.jsonl` | witness countersignatures |
 //! | `anchors.jsonl` | RFC 3161 time-stamp tokens over checkpoints (external anchors, added by `mnz-anchor`) |
+//! | `replayed.json` | [`Replayed`]: the log's signed note of how many events it has fully checked; safe to delete, opening is then slower once |
 //! | `c2sp.json` | optional: the log's C2SP origin and keys (Ed25519 seed or PKCS#11 reference, ML-DSA-44 seed; mode 0600) |
 //! | `c2sp-checkpoints.jsonl` | with `c2sp.json`: the same checkpoints as standard C2SP signed notes over the RFC 6962 tree |
 //!
@@ -41,8 +42,8 @@ use crate::bundle::{
 };
 use crate::c2sp::{self, LogSigner, Vkey};
 use crate::fsutil::{
-    append_line, create_secret, for_each_line, now_secs, read_line_at, read_lines, read_secret,
-    truncate_to, Lock,
+    append_line, atomic_write, create_secret, for_each_line, now_secs, read_line_at, read_lines,
+    read_secret, truncate_to, Lock,
 };
 use crate::keys::{generate_pkcs11, new_seed_hex, parse_seed, KeySource, LazyKey, Pkcs11Ref};
 use crate::{
@@ -416,6 +417,26 @@ pub struct StoredC2sp {
     pub note: String,
 }
 
+/// The log's signed note to itself (`replayed.json`): "the first `size`
+/// events, with this root, passed every admission rule, agent signatures
+/// included". Checking those signatures again is 90% of the work of opening
+/// a store, so [`Store::open`] skips it for events this note covers.
+///
+/// A checkpoint does not say that much: a log can sign one over a store that
+/// was tampered with before it was opened. The note is written with a
+/// checkpoint, only if the store has no such problem. It is never trusted
+/// for anything else: the events are still read, hashed and judged by every
+/// other rule, their root must be the note's, and [`Store::verify`] checks
+/// every signature again.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Replayed {
+    version: u64,
+    size: u64,
+    root: String,
+    mldsa_sig: String,
+}
+
 // ----------------------------- admission rules -----------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -508,12 +529,40 @@ fn check_fields(e: &Event) -> Result<(), String> {
 }
 
 impl Tracker {
+    /// Run the admission rules over stored event `i` and take it into
+    /// account. Returns what is wrong with it, if anything. `check_sig` is
+    /// false only for events the log's own [`Replayed`] note covers.
+    fn replay(
+        &mut self,
+        i: usize,
+        e: &Event,
+        auth: Option<&WireAuth>,
+        check_sig: bool,
+        stored: &dyn Fn(usize) -> Option<Hash>,
+    ) -> Option<String> {
+        if e.tenant_id == LEDGER_ID && e.host_id == LEDGER_ID {
+            let r = self.apply_ledger_event(e, i);
+            return r.err().map(|p| format!("event {i}: {p}"));
+        }
+        let verdict = self.judge(e, auth, false, check_sig, stored);
+        self.apply(e, auth, matches!(verdict, Verdict::Accept { .. }), i);
+        match verdict {
+            Verdict::Accept { .. } => None,
+            Verdict::AlreadyLogged => Some(format!("event {i}: the same event is logged twice")),
+            Verdict::Reject(r) => Some(format!(
+                "event {i} ({}/{} seq {}): {r}",
+                e.tenant_id, e.host_id, e.seq_no
+            )),
+        }
+    }
+
     /// `stored(i)`: the digest of logged event `i` (read from disk).
     fn judge(
         &self,
         e: &Event,
         auth: Option<&WireAuth>,
         require_auth: bool,
+        check_sig: bool,
         stored: &dyn Fn(usize) -> Option<Hash>,
     ) -> Verdict {
         if let Err(r) = check_fields(e) {
@@ -547,10 +596,12 @@ impl Tracker {
                         a.epoch, k.epoch
                     ));
                 }
-                let ok = from_hex(&a.sig)
-                    .map(|sig| verify_agent_sig(&k.pubkey, e, a.epoch, &sig))
-                    .unwrap_or(false);
-                if !ok {
+                let ok = || {
+                    from_hex(&a.sig)
+                        .map(|sig| verify_agent_sig(&k.pubkey, e, a.epoch, &sig))
+                        .unwrap_or(false)
+                };
+                if check_sig && !ok() {
                     return Verdict::Reject("agent signature does not verify".into());
                 }
                 if e.event_type == AGENT_KEY_EVENT {
@@ -751,9 +802,25 @@ pub struct Store {
     c2sp: Option<LogSigner>,
     c2sp_checkpoints: Vec<StoredC2sp>,
     tracker: Tracker,
+    /// what the admission rules said when the store was opened
     replay_problems: Vec<String>,
+    /// agent signatures of the first events not checked at opening, because
+    /// the log's [`Replayed`] note covers them
+    unchecked: usize,
     torn: Vec<String>,
     _lock: Option<Lock>,
+}
+
+fn read_record(dir: &Path, offsets: &[u64], i: usize) -> Result<Record, String> {
+    let offset = *offsets.get(i).ok_or_else(|| format!("no event {i}"))?;
+    let path = dir.join(Store::EVENTS);
+    let line = read_line_at(&path, offset, MAX_LINE)?;
+    serde_json::from_str(&line).map_err(|e| format!("{} event {i}: {e}", path.display()))
+}
+
+fn stored_digest(dir: &Path, offsets: &[u64], i: usize) -> Option<Hash> {
+    let r = read_record(dir, offsets, i).ok()?;
+    Some(event_digest(&(&r.event).into(), r.auth.as_ref()))
 }
 
 impl Store {
@@ -763,6 +830,7 @@ impl Store {
     const CHECKPOINTS: &'static str = "checkpoints.jsonl";
     const COSIGS: &'static str = "cosigs.jsonl";
     const ANCHORS: &'static str = "anchors.jsonl";
+    const REPLAYED: &'static str = "replayed.json";
     const C2SP_KEYS: &'static str = "c2sp.json";
     const C2SP_CHECKPOINTS: &'static str = "c2sp-checkpoints.jsonl";
 
@@ -855,6 +923,7 @@ impl Store {
             c2sp_checkpoints: Vec::new(),
             tracker: Tracker::default(),
             replay_problems: Vec::new(),
+            unchecked: 0,
             torn,
             _lock: lock,
         };
@@ -873,15 +942,37 @@ impl Store {
             s.tips_at.insert(0, genesis_tip());
         }
         let ev_path = dir.join(Self::EVENTS);
-        let (complete, torn_bytes) = for_each_line(&ev_path, MAX_LINE, |offset, l| {
-            let i = s.offsets.len();
-            let rec: Record = serde_json::from_str(l).map_err(|e| parse(Self::EVENTS, i, e))?;
-            s.replay(i, rec, offset);
-            if want.contains(&s.ledger.size()) {
-                s.tips_at.insert(s.ledger.size(), s.ledger.chain_tip());
+        let mut note = s.replayed();
+        let (complete, torn_bytes) = loop {
+            let covered = note.map_or(0, |(n, _)| n);
+            let mut differs = false;
+            let read = for_each_line(&ev_path, MAX_LINE, |offset, l| {
+                let i = s.offsets.len();
+                let rec: Record = serde_json::from_str(l).map_err(|e| parse(Self::EVENTS, i, e))?;
+                s.replay(i, rec, offset, i >= covered);
+                if want.contains(&s.ledger.size()) {
+                    s.tips_at.insert(s.ledger.size(), s.ledger.chain_tip());
+                }
+                if note.is_some_and(|(n, root)| n == i + 1 && root != s.ledger.root()) {
+                    differs = true;
+                    return Err("not the events the note covers".into());
+                }
+                Ok(())
+            });
+            if differs || (read.is_ok() && s.ledger.size() < covered) {
+                // not the events the note is about: check everything
+                note = None;
+                s.ledger = LogIndex::new();
+                s.offsets.clear();
+                s.tips_at.retain(|n, _| *n == 0);
+                s.seq_anomalies.clear();
+                s.tracker = Tracker::default();
+                s.replay_problems.clear();
+                continue;
             }
-            Ok(())
-        })?;
+            s.unchecked = covered;
+            break read?;
+        };
         s.events_len = complete;
         if torn_bytes > 0 {
             if write {
@@ -963,7 +1054,65 @@ impl Store {
         crate::fsutil::sync_parent(&to);
         self.signer = next;
         self.key_location = location;
+        self.note_replayed(); // the old key's note no longer counts
         Ok(())
+    }
+
+    /// The [`Replayed`] note, if it is this log's: size and root. Anything
+    /// wrong with it only means that everything is checked again.
+    fn replayed(&self) -> Option<(usize, Hash)> {
+        let text = std::fs::read(self.dir.join(Self::REPLAYED)).ok()?;
+        let r: Replayed = serde_json::from_slice(&text).ok()?;
+        let (root, sig) = (hash32(&r.root).ok()?, from_hex(&r.mldsa_sig).ok()?);
+        let ok = r.version == 1 && r.size > 0 && self.signer.replayed_ok(r.size, &root, &sig);
+        ok.then_some((usize::try_from(r.size).ok()?, root))
+    }
+
+    /// Write the [`Replayed`] note for everything logged so far, unless an
+    /// event failed the admission rules. The events it covers were checked
+    /// when they were submitted, when the store was opened, or before the
+    /// previous note. Not being able to write it only costs time later.
+    fn note_replayed(&self) {
+        if !self.replay_problems.is_empty() {
+            return;
+        }
+        let (size, root) = (self.ledger.size() as u64, self.ledger.root());
+        let _ = self.signer.sign_replayed(size, &root).and_then(|sig| {
+            let note = Replayed {
+                version: 1,
+                size,
+                root: to_hex(&root),
+                mldsa_sig: to_hex(&sig),
+            };
+            let text = serde_json::to_string(&note).map_err(|e| e.to_string())?;
+            atomic_write(&self.dir.join(Self::REPLAYED), text.as_bytes(), false)
+        });
+    }
+
+    /// What the admission rules say about every stored event, with every
+    /// agent signature checked.
+    fn admission_problems(&self) -> Vec<String> {
+        if self.unchecked == 0 {
+            return self.replay_problems.clone();
+        }
+        let (mut tracker, mut i, mut out) = (Tracker::default(), 0, Vec::new());
+        let stored = |j: usize| stored_digest(&self.dir, &self.offsets, j);
+        let read = for_each_line(&self.dir.join(Self::EVENTS), MAX_LINE, |_, l| {
+            if i < self.ledger.size() {
+                let rec: Record = serde_json::from_str(l).map_err(|e| e.to_string())?;
+                let e: Event = (&rec.event).into();
+                out.extend(tracker.replay(i, &e, rec.auth.as_ref(), true, &stored));
+                i += 1;
+            }
+            Ok(())
+        });
+        if read.is_err() || i < self.ledger.size() {
+            out.push(format!(
+                "{} changed while it was being verified",
+                Self::EVENTS
+            ));
+        }
+        out
     }
 
     /// Rotate the log key. The old key and a new one (fresh seeds, or with
@@ -1031,32 +1180,13 @@ impl Store {
     }
 
     /// Re-run the admission rules over a stored record.
-    fn replay(&mut self, i: usize, rec: Record, offset: u64) {
+    fn replay(&mut self, i: usize, rec: Record, offset: u64, check_sig: bool) {
         let e: Event = (&rec.event).into();
-        if e.tenant_id == LEDGER_ID && e.host_id == LEDGER_ID {
-            if let Err(p) = self.tracker.apply_ledger_event(&e, i) {
-                self.replay_problems.push(format!("event {i}: {p}"));
-            }
-        } else {
-            let v = self
-                .tracker
-                .judge(&e, rec.auth.as_ref(), false, &|j| self.stored_digest(j));
-            match v {
-                Verdict::Accept { .. } => self.tracker.apply(&e, rec.auth.as_ref(), true, i),
-                Verdict::AlreadyLogged => {
-                    self.replay_problems
-                        .push(format!("event {i}: the same event is logged twice"));
-                    self.tracker.apply(&e, rec.auth.as_ref(), false, i);
-                }
-                Verdict::Reject(r) => {
-                    self.replay_problems.push(format!(
-                        "event {i} ({}/{} seq {}): {r}",
-                        e.tenant_id, e.host_id, e.seq_no
-                    ));
-                    self.tracker.apply(&e, rec.auth.as_ref(), false, i);
-                }
-            }
-        }
+        let stored = |j: usize| stored_digest(&self.dir, &self.offsets, j);
+        let problem = self
+            .tracker
+            .replay(i, &e, rec.auth.as_ref(), check_sig, &stored);
+        self.replay_problems.extend(problem);
         self.index_event(&e, offset);
     }
 
@@ -1072,16 +1202,12 @@ impl Store {
 
     /// Logged event `i`, read back from events.jsonl.
     fn read_record(&self, i: usize) -> Result<Record, String> {
-        let offset = *self.offsets.get(i).ok_or_else(|| format!("no event {i}"))?;
-        let path = self.dir.join(Self::EVENTS);
-        let line = read_line_at(&path, offset, MAX_LINE)?;
-        serde_json::from_str(&line).map_err(|e| format!("{} event {i}: {e}", path.display()))
+        read_record(&self.dir, &self.offsets, i)
     }
 
     /// Digest of logged event `i` as stored (for re-send detection).
     fn stored_digest(&self, i: usize) -> Option<Hash> {
-        let r = self.read_record(i).ok()?;
-        Some(event_digest(&(&r.event).into(), r.auth.as_ref()))
+        stored_digest(&self.dir, &self.offsets, i)
     }
 
     fn write_record(&mut self, rec: Record) -> Result<(), String> {
@@ -1152,7 +1278,7 @@ impl Store {
                     Err(r) => Verdict::Reject(r),
                     Ok(()) => self
                         .tracker
-                        .judge(&e, sub.auth.as_ref(), require_auth, &|j| {
+                        .judge(&e, sub.auth.as_ref(), require_auth, true, &|j| {
                             self.stored_digest(j)
                         }),
                 };
@@ -1347,6 +1473,7 @@ impl Store {
             append_line(&self.dir.join(Self::C2SP_CHECKPOINTS), &line)?;
             self.c2sp_checkpoints.push(c2);
         }
+        self.note_replayed();
         Ok(sc)
     }
 
@@ -1779,7 +1906,7 @@ impl Store {
             checkpoints: self.checkpoints.len(),
             ..Default::default()
         };
-        r.problems.extend(self.replay_problems.iter().cloned());
+        r.problems.extend(self.admission_problems());
         r.warnings.extend(self.torn.iter().cloned());
         let leaves = self.ledger.leaves();
         let schedule = self.schedule();
@@ -2142,7 +2269,7 @@ mod tests {
     }
 
     fn rejected(t: &Tracker, e: &Event) -> bool {
-        matches!(t.judge(e, None, false, &|_| None), Verdict::Reject(_))
+        matches!(t.judge(e, None, false, true, &|_| None), Verdict::Reject(_))
     }
 
     #[test]
@@ -2848,6 +2975,182 @@ mod tests {
                 Outcome::Rejected(_)
             ));
         }
+    }
+
+    /// A store with an enrolled host, three signed events and a checkpoint.
+    fn checked_store(tag: &str, seed: &[u8; 32]) -> PathBuf {
+        let d = tmpdir(tag);
+        Store::init(&d).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        s.register_host("acme", "web-1", &to_hex(&agent_public_key(seed)))
+            .unwrap();
+        for q in 0..3 {
+            accepted(&mut s, seed, q);
+        }
+        s.checkpoint().unwrap();
+        d
+    }
+
+    /// Replace `from` by `to` in line `n` of a store's file.
+    fn edit_line(d: &Path, file: &str, n: usize, from: &str, to: &str) {
+        let text = std::fs::read_to_string(d.join(file)).unwrap();
+        let mut lines: Vec<String> = text.lines().map(String::from).collect();
+        assert!(lines[n].contains(from), "{}", lines[n]);
+        lines[n] = lines[n].replacen(from, to, 1);
+        std::fs::write(d.join(file), lines.join("\n") + "\n").unwrap();
+    }
+
+    #[test]
+    fn opening_skips_only_signatures_the_note_covers() {
+        let seed = [5u8; 32];
+        let d = checked_store("note", &seed);
+        let note = d.join(Store::REPLAYED);
+        // all four events are covered: their signatures are not checked again
+        let mut s = Store::open(&d, true).unwrap();
+        assert_eq!((s.unchecked, s.ledger.size()), (4, 4));
+        // later ones are
+        accepted(&mut s, &seed, 3);
+        drop(s);
+        let s = Store::open(&d, false).unwrap();
+        assert_eq!((s.unchecked, s.ledger.size()), (4, 5));
+        assert!(s.verify().problems.is_empty());
+        // the state is the one a full check gives
+        let hosts = s.tracker.hosts.clone();
+        std::fs::remove_file(&note).unwrap();
+        let full = Store::open(&d, false).unwrap();
+        assert_eq!(full.unchecked, 0);
+        assert_eq!(full.ledger.root(), s.ledger.root());
+        assert_eq!(full.tips_at, s.tips_at);
+        assert_eq!(full.offsets, s.offsets);
+        assert_eq!(full.tracker.hosts, hosts);
+        assert_eq!(full.tracker.seen, s.tracker.seen);
+    }
+
+    #[test]
+    fn a_note_that_is_not_for_these_events_is_ignored() {
+        let d = checked_store("note-bad", &[5; 32]);
+        let file = d.join(Store::REPLAYED);
+        let genuine = std::fs::read_to_string(&file).unwrap();
+        let unchecked = || Store::open(&d, false).unwrap().unchecked;
+        assert_eq!(unchecked(), 4);
+        let mut v: serde_json::Value = serde_json::from_str(&genuine).unwrap();
+        // not signed for this size or root, another version, not a note
+        v["size"] = 3.into();
+        std::fs::write(&file, v.to_string()).unwrap();
+        assert_eq!(unchecked(), 0);
+        for (from, to) in [("\"version\":1", "\"version\":2"), ("{", "")] {
+            std::fs::write(&file, genuine.replacen(from, to, 1)).unwrap();
+            assert_eq!(unchecked(), 0, "{to:?}");
+        }
+        // another log's note, properly signed by that log
+        let other = checked_store("note-other", &[5; 32]);
+        std::fs::copy(other.join(Store::REPLAYED), &file).unwrap();
+        assert_eq!(unchecked(), 0);
+        // this log's note, but the store is now shorter, or different
+        std::fs::write(&file, &genuine).unwrap();
+        let ev = d.join(Store::EVENTS);
+        let events = std::fs::read_to_string(&ev).unwrap();
+        let three: String = events.split_inclusive('\n').take(3).collect();
+        std::fs::write(&ev, three).unwrap();
+        let s = Store::open(&d, false).unwrap();
+        assert_eq!((s.unchecked, s.ledger.size()), (0, 3));
+        assert_eq!(s.tracker.seen.len(), 2);
+        std::fs::write(&ev, events).unwrap();
+        edit_line(
+            &d,
+            Store::EVENTS,
+            2,
+            "\"payload\":\"x\"",
+            "\"payload\":\"y\"",
+        );
+        let s = Store::open(&d, false).unwrap();
+        assert_eq!((s.unchecked, s.ledger.size()), (0, 4));
+        assert_eq!(s.replay_problems.len(), 1, "{:?}", s.replay_problems);
+        assert!(s.replay_problems[0].contains("does not verify"));
+    }
+
+    #[test]
+    fn verify_checks_the_signatures_opening_skipped() {
+        let d = checked_store("note-verify", &[5; 32]);
+        // a changed agent signature does not change the tree
+        let text = std::fs::read_to_string(d.join(Store::EVENTS)).unwrap();
+        let rec: Record = serde_json::from_str(text.lines().nth(2).unwrap()).unwrap();
+        let sig = rec.auth.unwrap().sig;
+        edit_line(&d, Store::EVENTS, 2, &sig, &"0".repeat(128));
+        let s = Store::open(&d, false).unwrap();
+        assert_eq!((s.unchecked, s.replay_problems.len()), (4, 0));
+        let fast = s.verify().problems;
+        assert_eq!(fast.len(), 1, "{fast:?}");
+        assert!(fast[0].starts_with("event 2 ") && fast[0].contains("does not verify"));
+        std::fs::remove_file(d.join(Store::REPLAYED)).unwrap();
+        assert_eq!(Store::open(&d, false).unwrap().verify().problems, fast);
+        // events removed while a store is open
+        std::fs::write(d.join(Store::EVENTS), "").unwrap();
+        assert!(s.verify().problems[0].contains("changed while"));
+    }
+
+    /// Someone who can write to the store appends a key change for a host,
+    /// to their own key, without its signature. The log then signs a
+    /// checkpoint over it. That must not make the key change count.
+    #[test]
+    fn a_checkpoint_over_a_forged_event_does_not_make_it_trusted() {
+        let (seed, thief) = ([5u8; 32], [66u8; 32]);
+        let d = checked_store("note-forged", &seed);
+        let note = std::fs::read(d.join(Store::REPLAYED)).unwrap();
+        let payload = serde_json::json!({
+            "epoch": 1,
+            "ed25519": to_hex(&agent_public_key(&thief)),
+        });
+        let line = signed_line(&thief, 0, 3, AGENT_KEY_EVENT, &payload.to_string());
+        let sub: Submission = serde_json::from_str(&line).unwrap();
+        let rec = Record {
+            event: WireEvent::from(&sub.event(1)),
+            auth: sub.auth.clone(),
+        };
+        append_line(
+            &d.join(Store::EVENTS),
+            &serde_json::to_string(&rec).unwrap(),
+        )
+        .unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        assert_eq!(s.replay_problems.len(), 1);
+        s.checkpoint().unwrap();
+        drop(s);
+        // no note covers the forged event, so it is found every time
+        assert_eq!(std::fs::read(d.join(Store::REPLAYED)).unwrap(), note);
+        let s = Store::open(&d, false).unwrap();
+        // nor does a note of the right size and root by any other key
+        let (size, root) = (s.ledger.size() as u64, s.ledger.root());
+        let other = HybridCheckpointSigner::from_seeds(&thief, &thief);
+        let forged = Replayed {
+            version: 1,
+            size,
+            root: to_hex(&root),
+            mldsa_sig: to_hex(&other.sign_replayed(size, &root).unwrap()),
+        };
+        let forged = serde_json::to_string(&forged).unwrap();
+        std::fs::write(d.join(Store::REPLAYED), forged).unwrap();
+        let s = Store::open(&d, false).unwrap();
+        assert_eq!((s.unchecked, s.replay_problems.len()), (0, 1));
+        std::fs::write(d.join(Store::REPLAYED), note).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        assert_eq!((s.unchecked, s.replay_problems.len()), (4, 1));
+        assert_eq!(s.verify().problems.len(), 1);
+        let stolen = s.submit(&signed_line(&thief, 1, 4, "log.line", "x"), true);
+        assert!(matches!(stolen.unwrap(), Outcome::Rejected(_)));
+        accepted(&mut s, &seed, 4);
+    }
+
+    #[test]
+    fn a_rotated_log_key_writes_its_own_note() {
+        let d = checked_store("note-rotate", &[5; 32]);
+        let mut s = Store::open(&d, true).unwrap();
+        s.rotate_key(None).unwrap();
+        let n = s.ledger.size();
+        drop(s);
+        let s = Store::open(&d, false).unwrap();
+        assert_eq!(s.unchecked, n);
+        assert!(s.verify().problems.is_empty());
     }
 
     /// Sequence warnings of `verify` after web-1 logged 0..=2, was revoked

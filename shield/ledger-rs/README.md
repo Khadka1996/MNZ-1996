@@ -137,6 +137,7 @@ about 2 GB of memory.
 
 ```sh
 cargo run --release --example scale -- 1000000 200000 /dev/shm/mnz-scale
+SIGNED=1 cargo run --release --example scale -- 200000 100000 /dev/shm/mnz-scale
 ```
 
 Measured on a 2015 laptop (Intel i5-5200U, 2 cores, 8 GB):
@@ -157,13 +158,20 @@ Measured on a 2015 laptop (Intel i5-5200U, 2 cores, 8 GB):
   events from disk. Before: about 1.4 KB per event, every event held twice.
 - **Writes:** about 1,500 events a second on this laptop's SSD with an
   fsync per event (about 130 million a day); 48,000 a second when the
-  disk is not the limit. Agent signature checks come on top.
-- **Opening** replays and re-checks the whole file: about 13 s per
-  million events, 381 bytes per event on disk.
+  disk is not the limit. With agent signatures to check, about 4,200.
+- **Opening** reads, hashes and re-judges every stored event, but checks
+  each agent signature only once. With each checkpoint the log signs a note
+  of how many events it has fully checked (`replayed.json`); the next start
+  skips the signatures of those events if their root is the one in the note.
+  200,000 signed events open in 3.4 s (about 17 s per million); without the
+  note, 33 s. A missing, damaged or foreign note only means that everything
+  is checked again, and no note is written while a stored event fails the
+  checks. `verify-store` never relies on it: it always checks every
+  signature (28 s for those 200,000 events).
+- **On disk:** 381 bytes per event, 536 with agent signatures.
 
-Not yet done: a snapshot of the trees, so opening a large store does not
-replay everything, and Merkle tiles kept on disk rather than in memory
-beyond about 10 million events.
+Not yet done: opening without reading every event, and Merkle tiles kept on
+disk rather than in memory beyond about 10 million events.
 
 ## Dependency policy
 
