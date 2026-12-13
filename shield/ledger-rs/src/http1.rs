@@ -27,6 +27,8 @@ pub const MAX_HEAD: usize = 8 * 1024;
 pub const MAX_HEADERS: usize = 64;
 /// Largest response body the client reads.
 pub const MAX_RESPONSE_BODY: usize = 1024 * 1024;
+/// Most interim (1xx) responses skipped before the real one.
+const MAX_INTERIM: usize = 8;
 
 /// A request was refused: answer with `status`, then close the connection.
 /// `status` 0 means the peer went away: close without answering.
@@ -398,10 +400,10 @@ impl Endpoint {
     }
 }
 
-/// Read a response (skipping interim 1xx responses).
+/// Read a response (skipping at most [`MAX_INTERIM`] interim 1xx responses).
 pub fn read_response<R: BufRead>(r: &mut R) -> Result<Response, String> {
     let fail = |e: HttpError| format!("invalid response: {}", e.msg);
-    loop {
+    for _ in 0..=MAX_INTERIM {
         let lines = read_head(r, false).map_err(fail)?.ok_or("no response")?;
         let mut parts = lines[0].splitn(3, ' ');
         let version = parts.next().unwrap_or_default();
@@ -446,6 +448,7 @@ pub fn read_response<R: BufRead>(r: &mut R) -> Result<Response, String> {
             body,
         });
     }
+    Err("too many interim responses".into())
 }
 
 fn read_chunked<R: BufRead>(r: &mut R) -> Result<Vec<u8>, String> {
@@ -462,6 +465,10 @@ fn read_chunked<R: BufRead>(r: &mut R) -> Result<Vec<u8>, String> {
     loop {
         let size_line = line(r)?;
         let size = size_line.split(';').next().unwrap_or_default().trim();
+        // digits only: from_str_radix would also take a leading '+'
+        if !size.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err("malformed chunk size".into());
+        }
         let n = usize::from_str_radix(size, 16).map_err(|_| "malformed chunk size")?;
         if n == 0 {
             // trailers, until the empty line
@@ -472,7 +479,8 @@ fn read_chunked<R: BufRead>(r: &mut R) -> Result<Vec<u8>, String> {
             }
             return Err("too many trailers".into());
         }
-        if body.len() + n > MAX_RESPONSE_BODY {
+        // a subtraction: `body.len() + n` can overflow on a hostile size
+        if n > MAX_RESPONSE_BODY - body.len() {
             return Err("response too large".into());
         }
         let start = body.len();
@@ -623,6 +631,38 @@ mod tests {
         ] {
             assert!(read_response(&mut bad.as_bytes()).is_err(), "{bad:?}");
         }
+    }
+
+    /// Regression: a chunk size near usize::MAX after a first chunk
+    /// overflowed the size check, and a hostile server crashed the client.
+    #[test]
+    fn hostile_chunk_sizes_are_refused() {
+        for size in [
+            "ffffffffffffffff",
+            "fffffffffffffffe",
+            "10000000000000000",
+            "100000",
+            "+1",
+            "-1",
+            "",
+        ] {
+            let raw = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n{size}\r\nb\r\n0\r\n\r\n"
+            );
+            assert!(read_response(&mut raw.as_bytes()).is_err(), "{size:?}");
+        }
+    }
+
+    /// A server cannot hold the client forever with interim responses.
+    #[test]
+    fn interim_responses_are_limited() {
+        let after = |n: usize| {
+            let raw = "HTTP/1.1 100 Continue\r\n\r\n".repeat(n)
+                + "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+            read_response(&mut raw.as_bytes()).map(|r| r.status)
+        };
+        assert_eq!(after(MAX_INTERIM), Ok(200));
+        assert!(after(MAX_INTERIM + 1).is_err());
     }
 
     #[test]
