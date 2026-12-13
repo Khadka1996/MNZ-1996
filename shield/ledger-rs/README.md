@@ -9,6 +9,7 @@ digests, so both implementations agree (Goal G10).
 
 ```bash
 cargo test                       # unit tests + parity vectors + Wycheproof
+PROPTEST_CASES=2000 cargo test --release --test prop_core --test prop_store  # property tests
 cargo test --test wycheproof -- --nocapture   # just the 420 Wycheproof cases
 cargo build --release
 ```

@@ -61,6 +61,9 @@ serde_json = "1"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 # Test-only: certificate validity to the second (already in the tree via rcgen).
 time = { version = "0.3", default-features = false }
+# Test-only: random inputs, shrunk to the smallest failing one
+# (tests/prop_core.rs, tests/prop_store.rs). No fork/timeout helpers.
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 
 [features]
 default = ["bundle", "tools", "net", "hsm", "anchor"]
@@ -123,6 +126,14 @@ strip = "symbols"
 [[test]]
 name = "hsm"
 required-features = ["hsm"]
+
+[[test]]
+name = "prop_core"
+required-features = ["bundle"]
+
+[[test]]
+name = "prop_store"
+required-features = ["tools"]
 
 # Scale benchmark (README "Scale"); needs the store.
 [[example]]

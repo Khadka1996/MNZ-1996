@@ -82,7 +82,7 @@ does not exist as code yet.
 | Mutation testing | ✅ every module; every viable mutant caught, or reviewed as equivalent and excluded with a written reason (`.cargo/mutants.toml`) |
 | Static analysis | ✅ clippy, semgrep, bandit · ❌ CodeQL |
 | Dependencies / secrets | ✅ cargo-audit, cargo-deny, OSV, gitleaks |
-| Property tests (`proptest`) | ❌ |
+| Property tests (`proptest`) | ✅ every signed encoding reads back through an independent decoder; both Merkle trees and their proofs against the RFC 9162 algorithms; random operation sequences (enrol, revoke, re-send, rotate, crash, reopen) on the store against a model of the admission rules |
 | Side-channel (dudect / ctgrind) | ❌ |
 | Web/API (ZAP, Burp), attack emulation (Caldera), chaos, AI red team (garak) | ❌ need the components |
 | Independent pentest / audit, bug bounty | ❌ |
