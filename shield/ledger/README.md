@@ -1,7 +1,7 @@
 # MNZ-1996-SHIELD — Ledger (reference implementation)
 
 A tamper-evident security-event log. This is the **readable reference** in
-zero-dependency Python; the production core is Rust, in
+zero-dependency Python; the main implementation is Rust, in
 [`../ledger-rs`](../ledger-rs). Both produce identical bytes and hashes: this
 reference generates the published vectors in
 [`../testvectors`](../testvectors), and the Rust test suite reproduces every

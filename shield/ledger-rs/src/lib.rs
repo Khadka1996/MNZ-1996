@@ -1,6 +1,6 @@
 //! MNZ-1996-SHIELD — tamper-evident ledger core (Rust).
 //!
-//! The production implementation. It is kept **hash-for-hash identical** to the
+//! The main implementation. It is kept **hash-for-hash identical** to the
 //! Python reference in `shield/ledger/mnz1996_ledger.py` (Goal G10): the
 //! `parity` tests pin the exact byte encoding and digests.
 //!

@@ -1,6 +1,6 @@
 # MNZ-1996-SHIELD — Ledger core (Rust)
 
-The **production implementation** of the tamper-evident ledger. Memory-safe,
+The **main implementation** (experimental, not for production use) of the tamper-evident ledger. Memory-safe,
 fast, and kept **hash-for-hash identical** to the Python reference in
 [`../ledger`](../ledger) — the `parity_*` tests pin the exact byte encoding and
 digests, so both implementations agree (Goal G10).
