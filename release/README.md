@@ -38,6 +38,17 @@ statement: this exact file (by SHA-256) was built by
 on a GitHub-hosted runner. The signature is logged in Sigstore's public
 transparency log (Rekor).
 
+## Software bill of materials
+
+Every release includes `mnz-1996.cdx.json`, a
+[CycloneDX 1.5](https://cyclonedx.org/) SBOM: all 93 crates in the
+binaries (normal and build dependencies, not dev-dependencies) with
+version, license, source, the SHA-256 from `Cargo.lock`, and the
+dependency graph. [`make-sbom.py`](make-sbom.py) writes it from
+`cargo metadata --locked` and has no timestamp, so the same commit gives
+the same bytes: `python3 -I release/make-sbom.py | sha256sum` should match
+the published file. It carries the same signed provenance as the binaries.
+
 ## How the build is made reproducible
 
 [`build-dist.sh`](build-dist.sh):
