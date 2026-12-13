@@ -440,7 +440,10 @@ struct Tracker {
     /// 30 bytes per event (hosts are numbered in `host_ids`), where the
     /// digest and the host's names took about 150.
     seen: HashMap<(u32, u64), usize>,
+    /// one number per enrolment: a host enrolled again after a revocation
+    /// gets a new one, so its new agent's sequence is its own
     host_ids: HashMap<HostId, u32>,
+    next_host_id: u32,
     /// hosts whose enrolment was revoked (and not renewed)
     revoked: std::collections::HashSet<HostId>,
     /// every agent key any host has used: a key is never enrolled twice
@@ -600,8 +603,10 @@ impl Tracker {
                 .insert(key.clone(), (e.seq_no, event_digest(e, auth)));
         }
         self.last_seen.insert(key.clone(), e.ingest_time);
-        let next = self.host_ids.len() as u32;
-        let h = *self.host_ids.entry(key.clone()).or_insert(next);
+        let h = *self.host_ids.entry(key.clone()).or_insert_with(|| {
+            self.next_host_id += 1;
+            self.next_host_id
+        });
         self.seen.entry((h, e.seq_no)).or_insert(index);
         if key_change && e.event_type == AGENT_KEY_EVENT {
             if let Some(k) = self.hosts.get(&key).copied() {
@@ -643,6 +648,7 @@ impl Tracker {
                     // re-enrolment after revocation: a new agent, a new
                     // sequence; the old key can no longer sign for the host
                     self.last.remove(&key);
+                    self.host_ids.remove(&key);
                 }
                 self.keys_used.insert(pk);
                 self.last_seen.insert(key.clone(), e.ingest_time);
@@ -2804,6 +2810,43 @@ mod tests {
         assert_eq!(MAX_PAYLOAD, 64_512);
         assert_eq!(MAX_LINE, 1_048_576);
         assert_eq!((MAX_ID, MAX_TYPE), (128, 64));
+    }
+
+    /// Regression (found by tests/prop_store.rs): the store remembered the
+    /// revoked agent's sequence numbers, so after a new enrolment it refused
+    /// the NEW agent's re-sent events as replays, and acknowledged the old
+    /// agent's.
+    #[test]
+    fn resends_after_a_new_enrolment_are_judged_by_that_enrolment() {
+        let d = tmpdir("reenrol-resend");
+        Store::init(&d).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        let (old, new) = ([5u8; 32], [6u8; 32]);
+        s.register_host("acme", "web-1", &to_hex(&agent_public_key(&old)))
+            .unwrap();
+        let old_line = signed_line(&old, 0, 0, "log.line", "old");
+        s.submit(&old_line, true).unwrap();
+        accepted(&mut s, &old, 1);
+        s.revoke_host("acme", "web-1", "stolen").unwrap();
+        s.register_host("acme", "web-1", &to_hex(&agent_public_key(&new)))
+            .unwrap();
+        let line = signed_line(&new, 0, 0, "log.line", "new");
+        assert_eq!(
+            s.submit(&line, true).unwrap(),
+            Outcome::Accepted { gap: None }
+        );
+        for reopen in [false, true] {
+            if reopen {
+                drop(s);
+                s = Store::open(&d, true).unwrap();
+                assert!(s.verify().problems.is_empty());
+            }
+            assert_eq!(s.submit(&line, true).unwrap(), Outcome::AlreadyLogged);
+            assert!(matches!(
+                s.submit(&old_line, true).unwrap(),
+                Outcome::Rejected(_)
+            ));
+        }
     }
 
     #[test]
