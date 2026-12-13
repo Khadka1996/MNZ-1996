@@ -25,8 +25,10 @@
 //! `c2sp` checks a standard C2SP checkpoint (signed note) against the
 //! verifier keys given: the log's own keys and/or witness cosigner keys.
 //! Signatures from keys not given are ignored; a signature from a given key
-//! that fails is an error. It succeeds when at least N given keys signed
-//! (default: all of them).
+//! that fails is an error. --quorum N: N parties must have signed, the log
+//! included (default: all). Keys with one name are one party, which has signed
+//! when every key given for it has. If a key of the log is given, the log must
+//! be among those that signed.
 //!
 //! Exit code: 0 = verified, 1 = failed/invalid, 2 = usage error.
 
@@ -269,7 +271,7 @@ fn usage_error(msg: &str) -> ! {
 
 /// `mnz-verify c2sp [FILE|-] --vkey VKEY ... [--quorum N]`
 fn c2sp(args: &[OsString]) {
-    use mnz1996_ledger::c2sp::{b64, open_checkpoint, Vkey};
+    use mnz1996_ledger::c2sp::{b64, open_checkpoint, parties, Vkey};
 
     let (mut src, mut vkeys, mut quorum) = (None, Vec::new(), None);
     let mut it = args.iter();
@@ -300,9 +302,13 @@ fn c2sp(args: &[OsString]) {
     if vkeys.is_empty() {
         usage_error("give at least one --vkey");
     }
-    let quorum = quorum.unwrap_or(vkeys.len());
-    if quorum > vkeys.len() {
-        usage_error("--quorum is larger than the number of keys");
+    let (_, all) = parties(&vkeys, &[]);
+    let quorum = quorum.unwrap_or(all);
+    if quorum > all {
+        usage_error(&format!(
+            "--quorum {quorum}, but the keys belong to {all} part{} (keys of one name are one party)",
+            if all == 1 { "y" } else { "ies" }
+        ));
     }
     let src = src.unwrap_or_else(|| OsString::from("-"));
     let text = read_input(&src).unwrap_or_else(|e| {
@@ -329,16 +335,26 @@ fn c2sp(args: &[OsString]) {
         let at = v.timestamp.map(|t| format!(" at {t}")).unwrap_or_default();
         eprintln!("  [ok  ] {} ({kind}{at})", v.vkey.name);
     }
-    if verified.len() < quorum {
+    let (signed, _) = parties(&vkeys, &verified);
+    if signed.len() < quorum {
         eprintln!(
-            "  => NOT VERIFIED: {} of the required {quorum} keys signed",
-            verified.len()
+            "  => NOT VERIFIED: {} of the required {quorum} parties signed (with every key given for them)",
+            signed.len()
         );
         exit(1);
     }
+    if !vkeys.iter().any(|k| k.name == cp.origin) {
+        eprintln!(
+            "  warn: no key of the log itself ({}) was given: its signature is not checked",
+            cp.origin
+        );
+    } else if !signed.contains(&cp.origin.as_str()) {
+        eprintln!("  => NOT VERIFIED: the log itself has not signed (with every key given for it)");
+        exit(1);
+    }
     eprintln!(
-        "  => VERIFIED ({} of {} keys signed)",
-        verified.len(),
-        vkeys.len()
+        "  => VERIFIED ({} of {all} parties signed: {})",
+        signed.len(),
+        signed.join(", ")
     );
 }

@@ -890,6 +890,13 @@ fn replayed_bytes(size: u64, root: &Hash) -> Vec<u8> {
     b
 }
 
+/// Whether `sig` is the [`HybridCheckpointSigner::sign_replayed`] of the
+/// signer with this ML-DSA public key.
+#[cfg(feature = "tools")]
+pub(crate) fn verify_replayed(mldsa_pub: &[u8], size: u64, root: &Hash, sig: &[u8]) -> bool {
+    verify_mldsa65_sig(mldsa_pub, &replayed_bytes(size, root), sig, b"")
+}
+
 /// Holds both an Ed25519 key and an ML-DSA-65 key, and issues hybrid checkpoints.
 pub struct HybridCheckpointSigner {
     ed: Box<dyn Ed25519Signer>,
@@ -955,12 +962,6 @@ impl HybridCheckpointSigner {
             .try_sign(&replayed_bytes(size, root), b"")
             .map(|s| s.to_vec())
             .map_err(|e| format!("ml-dsa signing failed: {e}"))
-    }
-
-    /// Whether `sig` is this key's [`sign_replayed`](Self::sign_replayed).
-    #[cfg(feature = "tools")]
-    pub(crate) fn replayed_ok(&self, size: u64, root: &Hash, sig: &[u8]) -> bool {
-        verify_mldsa65_sig(&self.ml_pk_bytes, &replayed_bytes(size, root), sig, b"")
     }
 
     /// Hand the log over from this key to `next`: checkpoints up to and

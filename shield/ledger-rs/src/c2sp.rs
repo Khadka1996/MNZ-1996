@@ -774,6 +774,20 @@ pub fn open_note(b: &[u8], known: &[Vkey]) -> Result<(Note, Vec<Verified>), Stri
     Ok((note, verified))
 }
 
+/// The parties that signed, by key name. A log has several keys under its
+/// name, and a witness may: they are one party, which has signed when every
+/// key of it in `known` has. So a missing post-quantum signature is not made
+/// up for by the classical one, and no party counts twice.
+pub fn parties<'a>(known: &'a [Vkey], verified: &[Verified]) -> (Vec<&'a str>, usize) {
+    let names: std::collections::BTreeSet<&str> = known.iter().map(|k| k.name.as_str()).collect();
+    let all = names.len();
+    let signed = |n: &&str| {
+        let mut keys = known.iter().filter(|k| k.name == *n);
+        keys.all(|k| verified.iter().any(|v| v.vkey == *k))
+    };
+    (names.into_iter().filter(signed).collect(), all)
+}
+
 /// Open a C2SP checkpoint: parse it strictly and verify its signatures
 /// against `known` keys (log keys and cosigner keys alike). Returns the
 /// checkpoint and every signature that verified, with timestamps; quorum

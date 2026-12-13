@@ -35,7 +35,8 @@
    my successor is key N" (both halves of both keys, so the new key proves
    it is held). It is logged as a `ledger.key-rotated` event.
 3. The old key signs checkpoint H, its **last**, which covers that event.
-4. `keys.next.json` replaces `keys.json` in one rename; the old seeds are gone
+4. The new public key goes into `public.json` (all that readers use), then
+   `keys.next.json` replaces `keys.json` in one rename; the old seeds are gone
    with it (a token key must be deleted from the token by the operator).
 
 A crash at any step is finished, or undone if nothing was logged yet, the

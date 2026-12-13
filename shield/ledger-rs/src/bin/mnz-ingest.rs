@@ -2,6 +2,7 @@
 //!
 //!   mnz-ingest serve --store DIR --listen ADDR --ca CA.pem --cert SERVER.pem --key SERVER-KEY.pem
 //!              [--crl CRL.pem] [--allow-unregistered] [--rate N] [--max-conns N] [--max-conns-per-host N]
+//!              [--host-mb-per-day N] [--min-free-mb N]
 //!              [--max-rejects N] [--idle-timeout SECS] [--checkpoint-every N] [--checkpoint-interval SECS]
 //!              [--reload-interval SECS] [--cert-recheck SECS] [--max-cert-days N]
 //!
@@ -16,6 +17,12 @@
 //!
 //! --rate (lines per second) and --max-conns-per-host (default 8) apply to
 //! each host, named by its certificate, over all its connections.
+//!
+//! --host-mb-per-day (default 1024; 0 = no limit) bounds how fast one host
+//! can fill the disk: over it, its connections are closed and its sender
+//! keeps the events. Below --min-free-mb (default 512; 0 = off) of free disk
+//! space no events are taken at all, so checkpoints, revocations and key
+//! rotations still work.
 //!
 //! Clients must present a certificate from CA.pem issued for the DNS name
 //! HOST.TENANT.mnz of the host they send for. Each accepted event is on disk
@@ -34,6 +41,7 @@ const USAGE: &str = "mnz-ingest — network ingest over mutual TLS
 USAGE:
   mnz-ingest serve --store DIR --listen ADDR --ca CA.pem --cert SERVER.pem --key SERVER-KEY.pem
              [--crl CRL.pem] [--allow-unregistered] [--rate N] [--max-conns N] [--max-conns-per-host N]
+             [--host-mb-per-day N] [--min-free-mb N]
              [--max-rejects N] [--idle-timeout SECS] [--checkpoint-every N] [--checkpoint-interval SECS]
              [--reload-interval SECS] [--cert-recheck SECS] [--max-cert-days N]
 ";

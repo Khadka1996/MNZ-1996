@@ -1245,3 +1245,76 @@ fn a_log_emptied_after_its_rotation_is_reported() {
     assert_eq!(got, want);
     let _ = fs::remove_dir_all(&d);
 }
+
+/// Checking a log must not take its signing keys: an auditor gets a copy
+/// without any secret, and every command that only reads works on it.
+#[test]
+fn a_store_is_read_without_its_secrets() {
+    let w = World::new("no-secrets");
+    let s = p(&w.store);
+    ok(
+        LEDGER,
+        &["c2sp-init", "--store", s, "--origin", "log.example/a"],
+        None,
+    );
+    let decoy = ["--kind", "cloud-key", "--label", "on web-1"];
+    let mut args = vec!["decoy-new", "--store", s];
+    args.extend(decoy);
+    ok(LEDGER, &args, None);
+    ok(LEDGER, &["checkpoint", "--store", s], None);
+    ok(LEDGER, &["rotate-key", "--store", s], None);
+    ok(LEDGER, &["checkpoint", "--store", s], None);
+
+    let copy = w.base.join("copy");
+    fs::create_dir(&copy).unwrap();
+    let mut secrets = 0;
+    for f in fs::read_dir(&w.store).unwrap() {
+        let f = f.unwrap();
+        let name = f.file_name().into_string().unwrap();
+        if ["keys.json", "c2sp.json", "decoys.json"].contains(&name.as_str()) {
+            secrets += 1;
+        } else if f.file_type().unwrap().is_file() {
+            fs::copy(f.path(), copy.join(name)).unwrap();
+        }
+    }
+    assert_eq!(secrets, 3);
+    let c = p(&copy);
+    let o = run(LEDGER, &["verify-store", "--store", c], None);
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(code(&o), 0, "{said}");
+    // whose log it is stays the auditor's to judge: the key is named
+    let keys: serde_json::Value =
+        serde_json::from_str(&ok(LEDGER, &["pubkey", "--store", s], None)).unwrap();
+    assert!(said.contains(keys["key_id"].as_str().unwrap()), "{said}");
+    for cmd in [
+        vec!["pubkey"],
+        vec!["prove", "--index", "0", "--from-size", "1"],
+        vec!["c2sp-vkeys"],
+        vec!["c2sp-checkpoint"],
+        vec!["silence", "--max-silence", "99999999999"],
+        vec!["clock"],
+    ] {
+        let on = |dir| {
+            let mut a = vec![cmd[0], "--store", dir];
+            a.extend(&cmd[1..]);
+            ok(LEDGER, &a, None)
+        };
+        assert_eq!(on(c), on(s), "{cmd:?}");
+    }
+    let out = copy.join("www");
+    ok(
+        LEDGER,
+        &["c2sp-export", "--store", c, "--out", p(&out)],
+        None,
+    );
+    // writing still needs them
+    assert_eq!(code(&run(LEDGER, &["checkpoint", "--store", c], None)), 2);
+    // the copy holds no secret under another name
+    let secret: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(w.store.join("keys.json")).unwrap()).unwrap();
+    let public = fs::read_to_string(copy.join("public.json")).unwrap();
+    for k in ["ed25519_seed", "mldsa_seed"] {
+        assert!(!public.contains(secret[k].as_str().unwrap()));
+    }
+    let _ = fs::remove_dir_all(&w.base);
+}

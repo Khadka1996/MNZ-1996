@@ -202,7 +202,7 @@ chain), all in CI.
 | The same rotation re-signed (ML-DSA signatures differ) | Accepted as the same statement: not a false conviction |
 | Drop the rotations from a bundle, keeping the first key's pin | **Not verified** |
 | Rotation logged but not covered by the old key's last checkpoint | **Reported** by `verify-store` |
-| `keys.json` swapped for another key after a rotation | **Reported** by `verify-store` |
+| `keys.json` swapped for another key | **Refused** when the store is next opened for writing: it no longer fits `public.json` |
 | Crash at each step of a rotation | **Finished** on the next open for writing (or undone if nothing was logged); never two keys signing one counter |
 | Rotation into a token with a reused label or a wrong PIN | **Nothing logged**, no key file left behind |
 | A stolen retired key signs a rival rotation, shown to an auditor who pinned the old key and requires no witnesses | **Not caught by the bundle alone** (limit): witnesses refuse it, so require witnesses in the trust policy or re-pin after rotating |
@@ -296,6 +296,10 @@ Every fix ships with a regression test, so it cannot silently come back.
 | 33 | High | **A full disk could make the log unreadable:** when a write stopped half way (disk full, quota), `mnz-ingest` kept running and the next event was written onto the half line. Every later start then failed on that line. A failed append is now undone before anything else is written, and nothing is appended to a file that ends in a half line or is not the expected length | Reading the code, then a test that caps the file size and lifts the cap (`tests/tools.rs`) | Fixed |
 | 34 | High | **Log rotation could hide lines:** `mnz-agent` kept its position by file name. If the log was renamed and the new file was already longer than the old position, the new file's first lines and the old file's last ones were skipped with no gap and no notice. The agent now knows the file itself, finishes the old one while it has it open, reads the new one from its start and logs `agent.log-replaced`. An old log emptied after its renaming is reported too (`agent.log-truncated`) | Reading the code, automated review of the first fix; three tests with the real program | Fixed |
 | 35 | Low | **Restarts postponed the agent's key change:** the count of events per key was not saved, so an agent run from cron might never ratchet its key | Reading the code, then a test | Fixed |
+| 36 | High | **Checking a log needed its signing keys:** `verify-store`, `prove` and the network service `mnz-gossip serve-proofs` read `keys.json`, so an auditor had to be given the secrets and a service on the network held them. Reading now uses `public.json` only; the programs that sign refuse to start if it does not fit the secret keys | Review of the whole code; tests on a copy without any secret | Fixed |
+| 37 | Medium | **`mnz-verify c2sp --quorum N` counted keys, not parties:** the log's own Ed25519 and ML-DSA keys made a quorum of 2 without any witness. It now counts parties by name, each with every key given for it, and the log itself must have signed. The default (all keys) was not affected | Review, confirmed with the real program | Fixed |
+| 38 | Medium | **One enrolled host could fill the disk:** `--rate` counts lines, and a line may hold 63 KiB. Each host now has a daily amount of bytes (`--host-mb-per-day`), and no events are taken below a reserve of free disk space (`--min-free-mb`); senders keep their events | Review; tests over the network | Fixed |
+| 39 | Medium | **Each request to `serve-proofs` read the whole log again,** so an authenticated peer could keep the server busy. The store now stays open and only new events are read | Review; a test that spoils events already read | Fixed |
 
 ## 4. OWASP-style API checklist (shieldfy/API-Security-Checklist)
 

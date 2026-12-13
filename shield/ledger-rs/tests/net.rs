@@ -398,6 +398,60 @@ fn a_flooding_host_is_limited_as_a_whole() {
     let _ = fs::remove_dir_all(&e.d);
 }
 
+/// Limits on lines do not stop a host from filling the disk with long ones.
+/// Its bytes are limited too, it keeps what is not logged, and the other
+/// hosts are not affected.
+#[test]
+fn a_host_cannot_fill_the_disk() {
+    let e = start(
+        "bytes",
+        IngestConfig {
+            host_bytes_per_day: 100_000,
+            ..Default::default()
+        },
+    );
+    let mut a = Agent::open(&e.agent).unwrap();
+    let mut c = client(&e, &e.good);
+    let big = "x".repeat(40_000);
+    let lines: Vec<String> = (0..5)
+        .flat_map(|_| a.event("log.line", "info", &big, 1, 1000).unwrap())
+        .collect();
+    let sent: Vec<bool> = lines.iter().map(|l| c.send(l).is_ok()).collect();
+    assert_eq!(sent, [true, true, true, false, false]);
+    let why = c.send(&lines[3]).unwrap_err();
+    assert!(why.contains("bytes a day"), "{why}");
+    // reconnecting buys nothing; another host is heard
+    assert!(client(&e, &e.good).send(&lines[3]).is_err());
+    let other = client(&e, &e.other_host).send("{}").unwrap();
+    assert_eq!(other.result, "rejected");
+    let _ = fs::remove_dir_all(&e.d);
+}
+
+/// Below the disk reserve no event is taken (senders keep theirs), so there
+/// is room left to sign a checkpoint, revoke a host or rotate a key.
+#[test]
+fn events_stop_before_the_disk_is_full() {
+    let e = start(
+        "reserve",
+        IngestConfig {
+            min_free_bytes: u64::MAX,
+            ..Default::default()
+        },
+    );
+    let line = agent_lines(&e, 1).remove(0);
+    let why = client(&e, &e.good).send(&line).unwrap_err();
+    assert!(why.contains("disk"), "{why}");
+    let ev = fs::read_to_string(e.store.join("events.jsonl")).unwrap();
+    assert!(!ev.contains("log.line"));
+    eventually("the operator is told", || {
+        e.log.lock().unwrap().iter().any(|l| l.contains("DISK"))
+    });
+    let admin = mnz1996_ledger::admin::AdminRequest::Checkpoint {};
+    let r = mnz1996_ledger::admin::send(&e.store, &admin, Duration::from_secs(10));
+    assert!(matches!(&r, Ok(Some(a)) if a.ok), "{r:?}");
+    let _ = fs::remove_dir_all(&e.d);
+}
+
 /// A client that sends its handshake one byte at a time is cut off when the
 /// time for the whole handshake is up, and cannot lock the others out.
 #[test]

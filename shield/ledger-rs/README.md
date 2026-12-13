@@ -267,7 +267,7 @@ flow, including two attacks, runs in [`demo-pipeline.sh`](demo-pipeline.sh)
 (CI runs it on every push).
 
 ```bash
-mnz-ledger init --store log/                         # keys.json, mode 0600
+mnz-ledger init --store log/                         # keys.json (secret, mode 0600), public.json
 mnz-agent  init --state agent.json --tenant acme --host web-1   # prints epoch-0 key
 mnz-ledger register-host --store log/ --tenant acme --host web-1 --key <KEY>
 mnz-witness init --dir w/ --log-key-id <KEY-ID from `mnz-ledger pubkey`>
@@ -443,7 +443,8 @@ your CA, as for `mnz-ingest`):
 # witness's key or state)
 mnz-gossip serve-head   --dir wA/ --listen 0.0.0.0:7401 --ca ca.pem --cert witness-a.pem --key witness-a-key.pem
 # the log serves consistency proofs (store opened read-only; runs next to
-# mnz-ingest; never serves events)
+# mnz-ingest; never serves events). It reads no secret: run it as another
+# user, or on a copy of the store without keys.json, c2sp.json, decoys.json
 mnz-gossip serve-proofs --store log/ --listen 0.0.0.0:7400 --ca ca.pem --cert log.pem --key log-key.pem
 # witness B: fetch A's head, fetch the log's proof if one is needed, compare
 mnz-gossip sync --dir wB/ --peer a.example:7401 --peer-name witness-a \
@@ -491,7 +492,8 @@ mnz-agent run --state agent.json --file /var/log/auth.log --follow \
 | Who may send for a host | a certificate for `HOST.TENANT.mnz` may send only that host's events; anything else is rejected **and logged** |
 | What "accepted" means | the event passed every admission rule and is fsynced, before the reply is sent |
 | Retries | `mnz-send` reconnects with backoff and re-sends; an exact re-send of any logged event is a no-op |
-| Abuse limits | connection cap in all (`--max-conns`) and per host (`--max-conns-per-host`, default 8), rate per host over all its connections (`--rate`, the sender is slowed, not dropped), so one compromised host cannot crowd out the others, hang-up after `--max-rejects` rejected lines, one deadline for the whole TLS handshake (10 s), an idle timeout, 1 MiB line limit. Connections that have not shown a certificate are counted apart (again `--max-conns`, a quarter of them from one address), so strangers cannot take a host's place |
+| Abuse limits | connection cap in all (`--max-conns`) and per host (`--max-conns-per-host`, default 8), rate per host over all its connections (`--rate`, the sender is slowed, not dropped), an amount of data per host and day (`--host-mb-per-day`, default 1024; counted anew after a restart of the server), so one compromised host cannot crowd out the others, hang-up after `--max-rejects` rejected lines, one deadline for the whole TLS handshake (10 s), an idle timeout, 1 MiB line limit. Connections that have not shown a certificate are counted apart (again `--max-conns`, a quarter of them from one address), so strangers cannot take a host's place |
+| A nearly full disk | below `--min-free-mb` (default 512) of free space no events are taken and the log says so; senders keep theirs. Checkpoints, revocations and key rotations still have room |
 | A closed connection | is not a refused event: `mnz-send` keeps the event and tries again until the server has said what became of it |
 | Checkpoints | signed every `--checkpoint-every` events or `--checkpoint-interval` seconds |
 | While running | `prove`, `verify-store` and `add-cosig` keep working (read-only / separate lock); `register-host`, `revoke-host`, `rotate-key` and `checkpoint` are sent to the server over its admin socket; other writers (`append`) are locked out |
@@ -538,6 +540,12 @@ mnz-witness init --dir w/ --log-key-id KEYID \
   --pkcs11-module /usr/lib/softhsm/libsofthsm2.so --pkcs11-token wit --pkcs11-key witness-a
 ```
 
+- Commands that only read (`verify-store`, `prove`, `c2sp-export`, ...) take
+  the keys from `public.json`, never from the secret files, so an auditor can
+  check a copy of the store that has none of them. `verify-store` prints the
+  log key's ID: compare it with the one you were given, since a forged store
+  brings its own `public.json`. A store written by 0.1.1 gets the file the
+  first time a newer version writes to it.
 - `keys.json` then holds the token reference and the pinned public key, not
   the Ed25519 secret. Commands that only read (`verify-store`, `prove`,
   `pubkey`, `size`) never touch the token or need the PIN.
@@ -641,6 +649,9 @@ mnz-verify c2sp www/checkpoint --vkey VKEY [--vkey VKEY ...] [--quorum N]
   `0x00 || canonical event bytes`), next to the SHA3-256 tree. Every native
   checkpoint also gets a C2SP checkpoint (`c2sp-checkpoints.jsonl`) for the
   same size; `verify-store` recomputes both trees and checks both.
+- **`--quorum N` counts parties, the log included,** by the name of their
+  keys (default: all). A party has signed when every key given for it has;
+  the log's two keys are one party, so they never stand in for a witness.
 - Signed with **Ed25519** (C2SP type 0x01) and **ML-DSA-44** (cosignature
   type 0x06, over `subtree/v1`), keys in `c2sp.json` (mode 0600; the
   Ed25519 key can be in a PKCS#11 token). The native checkpoints keep
@@ -678,7 +689,7 @@ mnz-witness c2sp-serve   --dir w/ --listen 0.0.0.0:7380 [--prefix /PATH]
 # the log: get its latest C2SP checkpoint cosigned, check it, publish it
 mnz-ledger c2sp-witness --store log/ --url http://witness.example:7380 \
     --witness-vkeys witness.vkeys > cosigned
-mnz-verify c2sp cosigned --vkey LOG-VKEY ... --vkey WITNESS-VKEY ... --quorum 4
+mnz-verify c2sp cosigned --vkey LOG-VKEY ... --vkey WITNESS-VKEY ... --quorum 2   # the log and one witness
 ```
 
 - **Server** (`POST /add-checkpoint`, `GET /<sha256(origin)>/checkpoint`):

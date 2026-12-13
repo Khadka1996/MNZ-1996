@@ -145,7 +145,7 @@ fn main() {
                 ),
             }
             .unwrap_or_else(|e| die(2, e));
-            let s = Store::open(dir, false).unwrap_or_else(|e| die(2, e));
+            let s = Store::open(dir, true).unwrap_or_else(|e| die(2, e));
             print_pubkey(&s);
             eprintln!(
                 "created store {} (Ed25519 key: {}; keys.json is secret: back it up offline)",
@@ -220,6 +220,10 @@ fn main() {
             eprintln!(
                 "mnz-ledger verify-store: {} events, {} checkpoints",
                 r.events, r.checkpoints
+            );
+            eprintln!(
+                "  log key {} (is it the one you were given?)",
+                mnz1996_ledger::bundle::to_hex(&s.key_id())
             );
             for w in &r.warnings {
                 eprintln!("  warn: {w}");

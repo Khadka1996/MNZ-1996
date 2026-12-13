@@ -4,6 +4,7 @@
 //!
 //! | file | contents |
 //! |---|---|
+//! | `public.json` | the log's public keys: all that reading, checking and proving need |
 //! | `keys.json` | the log's ML-DSA seed and its Ed25519 seed or PKCS#11 token reference (mode 0600) |
 //! | `keys.next.json` | only during a key rotation: the successor key (mode 0600) |
 //! | `events.jsonl` | one [`Record`] per line: the event + the agent's signature |
@@ -43,14 +44,14 @@ use crate::bundle::{
 use crate::c2sp::{self, LogSigner, Vkey};
 use crate::decoy::{self, Decoy, Kind, MAX_DECOYS};
 use crate::fsutil::{
-    append_line, append_line_at, atomic_write, create_secret, for_each_line, now_secs,
-    read_line_at, read_lines, read_secret, truncate_to, Lock,
+    append_line, append_line_at, atomic_write, create_secret, for_each_line, for_each_line_from,
+    now_secs, read_line_at, read_lines, read_secret, truncate_to, Lock,
 };
 use crate::keys::{generate_pkcs11, new_seed_hex, parse_seed, KeySource, LazyKey, Pkcs11Ref};
 use crate::{
-    agent_signing_bytes, check_progression_with, genesis_tip, verify_agent_sig, verify_witness_sig,
-    Checkpoint, Event, Hash, HybridCheckpointSigner, HybridSignedCheckpoint, KeyRotation,
-    KeySchedule, LogIndex, SeqAnomaly, SeqAnomalyKind, SeqChecker, AGENT_KEY_EVENT,
+    agent_signing_bytes, check_progression_with, genesis_tip, verify_agent_sig, verify_replayed,
+    verify_witness_sig, Checkpoint, Event, Hash, HybridCheckpointSigner, HybridSignedCheckpoint,
+    KeyRotation, KeySchedule, LogIndex, SeqAnomaly, SeqAnomalyKind, SeqChecker, AGENT_KEY_EVENT,
     ALG_HYBRID_ED25519_MLDSA65,
 };
 
@@ -449,6 +450,79 @@ impl C2spKeysFile {
         })();
         keys.erase();
         loaded.map_err(|e| format!("c2sp.json: {e}"))
+    }
+}
+
+/// `public.json`: the log's public keys, so that reading, checking and
+/// proving never touch the secret files. Written by whoever holds
+/// `keys.json`. It says which keys this store claims, not whose log it is:
+/// an auditor compares the key ID with the one they were given.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicFile {
+    version: u64,
+    ed25519: String,
+    mldsa: String,
+    /// the two C2SP verifier keys, if the log has a C2SP identity
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    c2sp: Option<[String; 2]>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PublicKeys {
+    ed25519: [u8; 32],
+    mldsa: Vec<u8>,
+    c2sp: Option<[Vkey; 2]>,
+}
+
+impl PublicKeys {
+    fn of(signer: &HybridCheckpointSigner, c2sp: Option<[Vkey; 2]>) -> Self {
+        PublicKeys {
+            ed25519: signer.ed25519_public_key(),
+            mldsa: signer.mldsa_public_key(),
+            c2sp,
+        }
+    }
+
+    fn key_id(&self) -> Hash {
+        crate::key_id(ALG_HYBRID_ED25519_MLDSA65, &self.ed25519, &self.mldsa)
+    }
+
+    /// `None` if there is no such file (an older version wrote the store).
+    fn load(path: &Path) -> Result<Option<Self>, String> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        let parse = || -> Result<Self, String> {
+            let f: PublicFile = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+            if f.version != 1 {
+                return Err("unsupported version".into());
+            }
+            Ok(PublicKeys {
+                ed25519: hash32(&f.ed25519)?,
+                mldsa: from_hex(&f.mldsa)?,
+                c2sp: match &f.c2sp {
+                    Some([a, b]) => Some([Vkey::parse(a)?, Vkey::parse(b)?]),
+                    None => None,
+                },
+            })
+        };
+        parse()
+            .map(Some)
+            .map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    fn save(&self, path: &Path) -> Result<(), String> {
+        let f = PublicFile {
+            version: 1,
+            ed25519: to_hex(&self.ed25519),
+            mldsa: to_hex(&self.mldsa),
+            c2sp: self.c2sp.as_ref().map(|[a, b]| [a.encode(), b.encode()]),
+        };
+        let text = serde_json::to_string(&f).map_err(|e| e.to_string())?;
+        atomic_write(path, text.as_bytes(), false)
     }
 }
 
@@ -929,7 +1003,9 @@ pub struct StoreReport {
 
 pub struct Store {
     dir: PathBuf,
-    signer: HybridCheckpointSigner,
+    /// `None` when opened for reading: the secret files are left alone
+    signer: Option<HybridCheckpointSigner>,
+    public: PublicKeys,
     key_location: String,
     /// The trees and chain tip; the events stay on disk.
     pub ledger: LogIndex,
@@ -937,6 +1013,8 @@ pub struct Store {
     offsets: Vec<u64>,
     /// length of events.jsonl (the offset of the next event)
     events_len: u64,
+    /// how much of each other file has been read (for [`Store::refresh`])
+    taken: HashMap<&'static str, u64>,
     /// chain tip at each size a checkpoint covers (for verify-store)
     tips_at: HashMap<usize, Hash>,
     seq_anomalies: Vec<SeqAnomaly>,
@@ -979,6 +1057,7 @@ fn stored_digest(dir: &Path, offsets: &[u64], i: usize) -> Option<Hash> {
 
 impl Store {
     const KEYS: &'static str = "keys.json";
+    const PUBLIC: &'static str = "public.json";
     const NEXT_KEYS: &'static str = "keys.next.json";
     const EVENTS: &'static str = "events.jsonl";
     const CHECKPOINTS: &'static str = "checkpoints.jsonl";
@@ -1011,7 +1090,9 @@ impl Store {
         if dir.join(Self::KEYS).exists() {
             return Err(format!("{} already contains a store", dir.display()));
         }
-        KeysFile::generate(hsm)?.write_new(&dir.join(Self::KEYS))
+        KeysFile::generate(hsm)?.write_new(&dir.join(Self::KEYS))?;
+        let (signer, _) = KeysFile::load(&dir.join(Self::KEYS))?;
+        PublicKeys::of(&signer, None).save(&dir.join(Self::PUBLIC))
     }
 
     /// The store's directory.
@@ -1025,18 +1106,34 @@ impl Store {
     }
 
     /// Open a store. `write` takes the directory lock and repairs a final
-    /// line cut off by a crash (and logs that it did).
+    /// line cut off by a crash (and logs that it did). Without `write` the
+    /// secret files are not read: the keys come from `public.json` (a
+    /// store last written by an older version has none and needs `keys.json`).
     pub fn open(dir: &Path, write: bool) -> Result<Store, String> {
         let lock = if write {
             Some(Lock::acquire(dir)?)
         } else {
             None
         };
-        let (signer, key_location) = KeysFile::load(&dir.join(Self::KEYS))?;
+        let (signer, key_location, c2sp, public) = match PublicKeys::load(&dir.join(Self::PUBLIC))?
+        {
+            Some(public) if !write => (None, "not read".to_string(), None, public),
+            _ => {
+                let (signer, at) = KeysFile::load(&dir.join(Self::KEYS))?;
+                let c2sp = match dir.join(Self::C2SP_KEYS) {
+                    p if p.exists() => Some(C2spKeysFile::load(&p)?),
+                    _ => None,
+                };
+                let public = PublicKeys::of(&signer, c2sp.as_ref().map(LogSigner::vkeys));
+                (Some(signer), at, c2sp, public)
+            }
+        };
+        let mut taken = HashMap::new();
         let mut torn = Vec::new();
-        let mut read = |name: &str| -> Result<Vec<String>, String> {
+        let mut read = |name: &'static str| -> Result<Vec<String>, String> {
             let path = dir.join(name);
             let l = read_lines(&path, MAX_LINE)?;
+            taken.insert(name, l.complete_len);
             if l.torn_bytes > 0 {
                 if write {
                     truncate_to(&path, l.complete_len)?;
@@ -1062,7 +1159,9 @@ impl Store {
         let mut s = Store {
             dir: dir.to_path_buf(),
             signer,
+            public,
             key_location,
+            taken,
             ledger: LogIndex::new(),
             offsets: Vec::new(),
             events_len: 0,
@@ -1071,10 +1170,7 @@ impl Store {
             checkpoints: Vec::new(),
             cosigs: Vec::new(),
             anchors: Vec::new(),
-            c2sp: match dir.join(Self::C2SP_KEYS) {
-                p if p.exists() => Some(C2spKeysFile::load(&p)?),
-                _ => None,
-            },
+            c2sp,
             c2sp_checkpoints: Vec::new(),
             tracker: Tracker::default(),
             decoys: Vec::new(),
@@ -1101,7 +1197,17 @@ impl Store {
         if want.contains(&0) {
             s.tips_at.insert(0, genesis_tip());
         }
-        for d in decoy::load(&dir.join(Self::DECOYS))? {
+        // decoys are secrets too: whoever only reads may not be let at them
+        let decoys = dir.join(Self::DECOYS);
+        let denied = !write
+            && std::fs::File::open(&decoys)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+        let loaded = if denied {
+            Vec::new()
+        } else {
+            decoy::load(&decoys)?
+        };
+        for d in loaded {
             s.decoys.push((d.commitment()?, d));
         }
         let ev_path = dir.join(Self::EVENTS);
@@ -1172,8 +1278,106 @@ impl Store {
             }
             s.log_owed_alerts()?;
             s.finish_rotation()?;
+            s.publish_keys()?;
         }
         Ok(s)
+    }
+
+    /// Keep `public.json` in step with the secret files. A public key that
+    /// does not belong to the secret one means that one of the two files was
+    /// replaced: refuse to go on rather than pick one.
+    fn publish_keys(&mut self) -> Result<(), String> {
+        let path = self.dir.join(Self::PUBLIC);
+        if let Some(p) = PublicKeys::load(&path)? {
+            let clash = |what: &str| {
+                format!(
+                    "public.json does not match {what}: one of them was replaced \
+                     (restore the right one, or delete public.json if {what} is right)"
+                )
+            };
+            if p.key_id() != self.key_id() {
+                return Err(clash(Self::KEYS));
+            }
+            match (&p.c2sp, &self.public.c2sp) {
+                (Some(a), Some(b)) if a != b => return Err(clash(Self::C2SP_KEYS)),
+                // c2sp.json is gone; verify still knows the keys
+                (Some(a), None) => self.public.c2sp = Some(a.clone()),
+                _ => {}
+            }
+            if p == self.public {
+                return Ok(());
+            }
+        }
+        self.public.save(&path)
+    }
+
+    /// Take in what was logged since this store was opened for reading, at a
+    /// cost that depends on what is new, not on the size of the log. New
+    /// decoys are not taken in. After an error, open the store again.
+    pub fn refresh(&mut self) -> Result<(), String> {
+        if let Some(p) = PublicKeys::load(&self.dir.join(Self::PUBLIC))? {
+            self.public = p;
+        }
+        // the same order as in `open`, for the same reason
+        let c2: Vec<StoredC2sp> = self.new_lines(Self::C2SP_CHECKPOINTS)?;
+        let anchors: Vec<StoredAnchor> = self.new_lines(Self::ANCHORS)?;
+        let cosigs: Vec<StoredCosig> = self.new_lines(Self::COSIGS)?;
+        let checkpoints: Vec<StoredCheckpoint> = self.new_lines(Self::CHECKPOINTS)?;
+        let want: std::collections::HashSet<usize> = checkpoints
+            .iter()
+            .filter_map(|c| usize::try_from(c.checkpoint.size).ok())
+            .collect();
+        if want.contains(&self.ledger.size()) {
+            self.tips_at
+                .insert(self.ledger.size(), self.ledger.chain_tip());
+        }
+        let path = self.dir.join(Self::EVENTS);
+        let (end, _) = for_each_line_from(&path, self.events_len, MAX_LINE, |offset, l| {
+            let i = self.ledger.size();
+            let rec: Record =
+                serde_json::from_str(l).map_err(|e| format!("{} event {i}: {e}", Self::EVENTS))?;
+            self.replay(i, rec, offset, true);
+            if want.contains(&self.ledger.size()) {
+                self.tips_at
+                    .insert(self.ledger.size(), self.ledger.chain_tip());
+            }
+            Ok(())
+        })?;
+        self.events_len = end;
+        // these are still the files that were opened, not others in their place
+        if let Some(c) = checkpoints.last() {
+            let n = usize::try_from(c.checkpoint.size).map_err(|_| "size overflow")?;
+            if n > self.ledger.size() || to_hex(&self.ledger.root_at(n)) != c.checkpoint.root {
+                return Err("the new checkpoint is not over the events read before it".into());
+            }
+        }
+        self.c2sp_checkpoints.extend(c2);
+        self.anchors.extend(anchors);
+        self.cosigs.extend(cosigs);
+        self.checkpoints.extend(checkpoints);
+        Ok(())
+    }
+
+    /// The complete lines added to a file since it was last read.
+    fn new_lines<T: serde::de::DeserializeOwned>(
+        &mut self,
+        name: &'static str,
+    ) -> Result<Vec<T>, String> {
+        let from = self.taken.get(name).copied().unwrap_or(0);
+        let mut out = Vec::new();
+        let (end, _) = for_each_line_from(&self.dir.join(name), from, MAX_LINE, |at, l| {
+            out.push(serde_json::from_str(l).map_err(|e| format!("{name} at byte {at}: {e}"))?);
+            Ok(())
+        })?;
+        self.taken.insert(name, end);
+        Ok(out)
+    }
+
+    /// The signing keys; only a store opened for writing has them.
+    fn signer(&self) -> Result<&HybridCheckpointSigner, String> {
+        self.signer
+            .as_ref()
+            .ok_or_else(|| "open the store for writing to sign".into())
     }
 
     /// Complete a key rotation interrupted by a crash (`keys.next.json`
@@ -1217,9 +1421,13 @@ impl Store {
     fn promote(&mut self, next: HybridCheckpointSigner, location: String) -> Result<(), String> {
         let from = self.dir.join(Self::NEXT_KEYS);
         let to = self.dir.join(Self::KEYS);
+        // the public half first: after a crash in between, this is done again
+        let public = PublicKeys::of(&next, self.public.c2sp.clone());
+        public.save(&self.dir.join(Self::PUBLIC))?;
         std::fs::rename(&from, &to).map_err(|e| format!("{}: {e}", to.display()))?;
         crate::fsutil::sync_parent(&to);
-        self.signer = next;
+        self.signer = Some(next);
+        self.public = public;
         self.key_location = location;
         self.note_replayed(); // the old key's note no longer counts
         Ok(())
@@ -1231,7 +1439,9 @@ impl Store {
         let text = std::fs::read(self.dir.join(Self::REPLAYED)).ok()?;
         let r: Replayed = serde_json::from_slice(&text).ok()?;
         let (root, sig) = (hash32(&r.root).ok()?, from_hex(&r.mldsa_sig).ok()?);
-        let ok = r.version == 1 && r.size > 0 && self.signer.replayed_ok(r.size, &root, &sig);
+        let ok = r.version == 1
+            && r.size > 0
+            && verify_replayed(&self.public.mldsa, r.size, &root, &sig);
         ok.then_some((usize::try_from(r.size).ok()?, root))
     }
 
@@ -1244,16 +1454,19 @@ impl Store {
             return;
         }
         let (size, root) = (self.ledger.size() as u64, self.ledger.root());
-        let _ = self.signer.sign_replayed(size, &root).and_then(|sig| {
-            let note = Replayed {
-                version: 1,
-                size,
-                root: to_hex(&root),
-                mldsa_sig: to_hex(&sig),
-            };
-            let text = serde_json::to_string(&note).map_err(|e| e.to_string())?;
-            atomic_write(&self.dir.join(Self::REPLAYED), text.as_bytes(), false)
-        });
+        let _ = self
+            .signer()
+            .and_then(|s| s.sign_replayed(size, &root))
+            .and_then(|sig| {
+                let note = Replayed {
+                    version: 1,
+                    size,
+                    root: to_hex(&root),
+                    mldsa_sig: to_hex(&sig),
+                };
+                let text = serde_json::to_string(&note).map_err(|e| e.to_string())?;
+                atomic_write(&self.dir.join(Self::REPLAYED), text.as_bytes(), false)
+            });
     }
 
     /// What the admission rules say about every stored event, with every
@@ -1309,7 +1522,7 @@ impl Store {
         }
         KeysFile::generate(hsm)?.write_new(&next_path)?;
         let prepared = KeysFile::load(&next_path).and_then(|(next, location)| {
-            let r = self.signer.sign_rotation(&next, handover)?;
+            let r = self.signer()?.sign_rotation(&next, handover)?;
             Ok((next, location, r))
         });
         let (next, location, r) = match prepared {
@@ -1507,7 +1720,7 @@ impl Store {
         for id in logged.keys() {
             if !self.decoys.iter().any(|(_, d)| d.id == *id) {
                 notes.push(format!(
-                    "decoy {id} is in the log but not watched: {} was changed",
+                    "decoy {id} is in the log but not watched: {} was changed, or is not at hand",
                     Self::DECOYS
                 ));
             }
@@ -1739,7 +1952,7 @@ impl Store {
     }
 
     pub fn key_id(&self) -> Hash {
-        self.signer.key_id()
+        self.public.key_id()
     }
 
     /// The log's public keys, in the form auditors pin (`log_keys` in a trust policy).
@@ -1747,8 +1960,8 @@ impl Store {
         (
             self.key_id(),
             WireTrustedKeys {
-                ed25519: Some(to_hex(&self.signer.ed25519_public_key())),
-                mldsa: Some(to_hex(&self.signer.mldsa_public_key())),
+                ed25519: Some(to_hex(&self.public.ed25519)),
+                mldsa: Some(to_hex(&self.public.mldsa)),
             },
         )
     }
@@ -1782,7 +1995,7 @@ impl Store {
             ));
         }
         let signed = self
-            .signer
+            .signer()?
             .try_sign(self.ledger.checkpoint_hybrid(counter, ts))
             .map_err(|e| format!("signing with the {} failed: {e}", self.key_location))?;
         if let Some(p) = &prev {
@@ -1845,17 +2058,23 @@ impl Store {
         // the writer lock: a running mnz-ingest would not pick the new keys up
         let _lock = Lock::acquire(dir).map_err(|e| format!("{e} (stop mnz-ingest first)"))?;
         let path = dir.join(Self::C2SP_KEYS);
-        if path.exists() {
+        let public = PublicKeys::load(&dir.join(Self::PUBLIC))?;
+        if path.exists() || public.as_ref().is_some_and(|p| p.c2sp.is_some()) {
             return Err(format!("{} already has a C2SP identity", dir.display()));
         }
         C2spKeysFile::generate(origin, hsm)?.write_new(&path)?;
-        Ok(C2spKeysFile::load(&path)?.vkeys())
+        let vkeys = C2spKeysFile::load(&path)?.vkeys();
+        if let Some(mut p) = public {
+            p.c2sp = Some(vkeys.clone());
+            p.save(&dir.join(Self::PUBLIC))?;
+        }
+        Ok(vkeys)
     }
 
     /// The log's C2SP verifier keys (Ed25519 log key, ML-DSA-44 cosigner
     /// key), if it has a C2SP identity.
     pub fn c2sp_vkeys(&self) -> Option<[Vkey; 2]> {
-        self.c2sp.as_ref().map(LogSigner::vkeys)
+        self.public.c2sp.clone()
     }
 
     /// RFC 6962 consistency proof between two sizes of this log's C2SP
@@ -1969,7 +2188,7 @@ impl Store {
             .c2sp_checkpoints
             .last()
             .ok_or("no C2SP checkpoints yet (c2sp-init, then checkpoint)")?;
-        let vkeys = self.c2sp_vkeys().ok_or("c2sp.json is missing")?;
+        let vkeys = self.c2sp_vkeys().ok_or("this store has no C2SP identity")?;
         let problems = self.verify().problems;
         if !problems.is_empty() {
             return Err(format!(
@@ -2242,7 +2461,7 @@ impl Store {
             }
         } else if pending {
             r.warnings.push(
-                "keys.next.json is present but no rotation to it is logged; it is removed when the store is opened for writing"
+                "keys.next.json is present: an interrupted key rotation is finished or undone when the store is opened for writing"
                     .into(),
             );
         }
@@ -2398,12 +2617,14 @@ impl Store {
         if self.c2sp_checkpoints.is_empty() {
             return;
         }
-        let Some(log) = &self.c2sp else {
+        if self.signer.is_some() && self.c2sp.is_none() {
             r.problems
                 .push("c2sp-checkpoints.jsonl exists but c2sp.json does not".into());
+        }
+        let Some(vkeys) = self.c2sp_vkeys() else {
             return;
         };
-        let vkeys = log.vkeys();
+        let origin = &vkeys[0].name;
         let leaves = self.ledger.rfc6962_leaves();
         let mut prev: Option<(u64, u64)> = None; // (counter, size)
         for c2 in &self.c2sp_checkpoints {
@@ -2419,11 +2640,10 @@ impl Store {
                 r.problems
                     .push(format!("C2SP checkpoint {c}: not signed by both C2SP keys"));
             }
-            if cp.origin != log.origin() {
+            if cp.origin != *origin {
                 r.problems.push(format!(
                     "C2SP checkpoint {c}: origin {:?} is not the log's origin {:?}",
-                    cp.origin,
-                    log.origin()
+                    cp.origin, origin
                 ));
             }
             match self.checkpoints.iter().find(|s| s.checkpoint.counter == c) {
@@ -3017,8 +3237,11 @@ mod tests {
         // the C2SP keys replaced by other keys: every note fails
         let (d, _) = c2sp_store("c2sp-tamper-keys");
         std::fs::remove_file(d.join(Store::C2SP_KEYS)).unwrap();
-        let p = Store::open(&d, false).unwrap().verify().problems;
+        assert!(Store::c2sp_init(&d, "mnz.example/test-log", None).is_err());
+        assert!(Store::open(&d, false).unwrap().verify().problems.is_empty());
+        let p = Store::open(&d, true).unwrap().verify().problems;
         assert!(p.iter().any(|x| x.contains("c2sp.json does not")), "{p:?}");
+        std::fs::remove_file(d.join(Store::PUBLIC)).unwrap();
         Store::c2sp_init(&d, "mnz.example/test-log", None).unwrap();
         let p = Store::open(&d, false).unwrap().verify().problems;
         assert!(
@@ -3928,6 +4151,80 @@ mod tests {
         assert_eq!(s.revoked_hosts().len(), 1);
     }
 
+    /// A store kept open and refreshed answers like one opened afresh.
+    #[test]
+    fn a_refreshed_store_equals_a_fresh_one() {
+        let d = tmpdir("refresh");
+        Store::init(&d).unwrap();
+        Store::c2sp_init(&d, "log.example/r", None).unwrap();
+        let mut w = Store::open(&d, true).unwrap();
+        let mut kept = Store::open(&d, false).unwrap();
+        for round in 0..6u64 {
+            for i in 0..round {
+                let seq = round * 10 + i;
+                let l = format!(
+                    "{{\"version\":1,\"tenant_id\":\"t\",\"host_id\":\"h\",\"seq_no\":{seq},\
+                     \"agent_time\":1,\"type\":\"x\",\"severity\":\"info\",\"payload\":\"p\"}}"
+                );
+                w.submit(&l, false).unwrap();
+            }
+            if round == 4 {
+                w.rotate_key(None).unwrap();
+            }
+            w.checkpoint().unwrap();
+            // and something the checkpoint does not cover
+            w.append_ledger_event(EV_REJECTED, "warn", "x").unwrap();
+            kept.refresh().unwrap();
+            let fresh = Store::open(&d, false).unwrap();
+            let (a, b) = (kept.verify(), fresh.verify());
+            assert_eq!(a.problems, b.problems);
+            assert_eq!((a.warnings, a.events), (b.warnings, b.events));
+            assert!(a.problems.is_empty(), "{:?}", a.problems);
+            assert_eq!(kept.key_id(), w.key_id());
+            for c in fresh.checkpoints() {
+                let c = Some(c.checkpoint.counter);
+                assert_eq!(
+                    kept.prove(c, Some(0), Some(1)).map(|b| b.to_json()),
+                    fresh.prove(c, Some(0), Some(1)).map(|b| b.to_json())
+                );
+            }
+        }
+        // a torn final line waits; a file that went back is an error
+        let ev = d.join(Store::EVENTS);
+        let len = std::fs::metadata(&ev).unwrap().len();
+        let mut f = std::fs::OpenOptions::new().append(true).open(&ev).unwrap();
+        std::io::Write::write_all(&mut f, b"{\"half").unwrap();
+        let n = kept.ledger.size();
+        kept.refresh().unwrap();
+        assert_eq!(kept.ledger.size(), n);
+        f.set_len(len - 5).unwrap();
+        assert!(kept.refresh().unwrap_err().contains("shorter"));
+    }
+
+    /// A store put in place of the one that was opened is noticed.
+    #[test]
+    fn refresh_does_not_mix_two_stores() {
+        let d = tmpdir("refresh-other");
+        let line = |p: &str, seq: u64| {
+            format!(
+                "{{\"version\":1,\"tenant_id\":\"t\",\"host_id\":\"h\",\"seq_no\":{seq},\
+                 \"agent_time\":1,\"type\":\"x\",\"severity\":\"info\",\"payload\":\"{p}\"}}"
+            )
+        };
+        Store::init(&d).unwrap();
+        let mut w = Store::open(&d, true).unwrap();
+        w.submit(&line("aaa", 0), false).unwrap();
+        let mut kept = Store::open(&d, false).unwrap();
+        let ev = d.join(Store::EVENTS);
+        drop(w);
+        let text = std::fs::read_to_string(&ev).unwrap();
+        std::fs::write(&ev, text.replace("aaa", "bbb")).unwrap();
+        let mut w = Store::open(&d, true).unwrap();
+        w.submit(&line("ccc", 1), false).unwrap();
+        w.checkpoint().unwrap();
+        assert!(kept.refresh().is_err());
+    }
+
     #[test]
     fn keys_file_versions_are_strict() {
         let d = tmpdir("keysv");
@@ -3942,16 +4239,13 @@ mod tests {
         // version 2 needs a token reference, not a seed
         v["version"] = 2.into();
         put(&v);
-        assert!(Store::open(&d, false)
+        assert!(Store::open(&d, true)
             .err()
             .unwrap()
             .contains("do not match"));
         v["version"] = 3.into();
         put(&v);
-        assert!(Store::open(&d, false)
-            .err()
-            .unwrap()
-            .contains("unsupported"));
+        assert!(Store::open(&d, true).err().unwrap().contains("unsupported"));
         // a version-2 file with a token reference opens WITHOUT the token
         // (read-only use never needs it) and fails cleanly only on signing
         v["version"] = 2.into();
@@ -3967,7 +4261,7 @@ mod tests {
             "public_key": to_hex(&pk),
         });
         put(&v);
-        let s = Store::open(&d, false).unwrap();
+        let s = Store::open(&d, true).unwrap();
         assert!(s.key_location().contains("PKCS#11"));
         assert!(s.verify().problems.is_empty());
         drop(s);
@@ -4176,7 +4470,7 @@ mod tests {
         assert!(rep
             .warnings
             .iter()
-            .any(|w| w.contains("no rotation to it is logged")));
+            .any(|w| w.contains("interrupted key rotation")));
         assert!(rep.problems.is_empty());
         let s = Store::open(&d, true).unwrap();
         assert!(!next_path.exists());
@@ -4196,7 +4490,7 @@ mod tests {
             .unwrap();
         let (next, _) = KeysFile::load(&next_path).unwrap();
         let k2 = next.key_id();
-        let r = s.signer.sign_rotation(&next, 2).unwrap();
+        let r = s.signer().unwrap().sign_rotation(&next, 2).unwrap();
         s.append_ledger_event(EV_KEY_ROTATED, "warn", &rotation_payload(&r))
             .unwrap();
         drop(s);
@@ -4223,7 +4517,7 @@ mod tests {
             .unwrap();
         let (next, _) = KeysFile::load(&next_path).unwrap();
         let k2 = next.key_id();
-        let r = s.signer.sign_rotation(&next, 1).unwrap();
+        let r = s.signer().unwrap().sign_rotation(&next, 1).unwrap();
         s.append_ledger_event(EV_KEY_ROTATED, "warn", &rotation_payload(&r))
             .unwrap();
         s.checkpoint().unwrap();
@@ -4256,7 +4550,7 @@ mod tests {
             .write_new(&next_path)
             .unwrap();
         let (next, loc) = KeysFile::load(&next_path).unwrap();
-        let r = s.signer.sign_rotation(&next, 1).unwrap();
+        let r = s.signer().unwrap().sign_rotation(&next, 1).unwrap();
         s.append_ledger_event(EV_KEY_ROTATED, "warn", &rotation_payload(&r))
             .unwrap();
         s.promote(next, loc).unwrap();
@@ -4281,6 +4575,15 @@ mod tests {
             .unwrap()
             .write_new(&d.join("keys.json"))
             .unwrap();
+        let before = std::fs::read(d.join(Store::PUBLIC)).unwrap();
+        let e = Store::open(&d, true).err().unwrap();
+        assert!(e.contains("public.json does not match keys.json"), "{e}");
+        assert_eq!(std::fs::read(d.join(Store::PUBLIC)).unwrap(), before);
+        // a reader is not affected: the public key still fits the log
+        let rep = Store::open(&d, false).unwrap().verify();
+        assert!(rep.problems.is_empty(), "{rep:?}");
+        // without public.json (an older store) the log itself gives it away
+        std::fs::remove_file(d.join(Store::PUBLIC)).unwrap();
         let rep = Store::open(&d, false).unwrap().verify();
         assert!(
             rep.problems

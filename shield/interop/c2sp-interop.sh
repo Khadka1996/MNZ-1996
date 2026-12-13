@@ -71,13 +71,13 @@ lw_submit() { # lw_submit OUT
 }
 lw_submit "$D/lw-300"
 mapfile -t args < <(log_vkey_args "$D/vkeys" "$L/vkey")
-"$B/mnz-verify" c2sp "$D/lw-300" "${args[@]}" --quorum 3 > /dev/null
+"$B/mnz-verify" c2sp "$D/lw-300" "${args[@]}" --quorum 2 > /dev/null
 echo "ok  size 300 cosigned by litewitness (first contact, old 0)"
 
 events 300 1100 | "$B/mnz-ledger" append --store "$D/s" --checkpoint-every 400 2> /dev/null
 "$B/mnz-ledger" c2sp-export --store "$D/s" --out "$D/www" 2> /dev/null
 lw_submit "$D/lw-1100"
-"$B/mnz-verify" c2sp "$D/lw-1100" "${args[@]}" --quorum 3
+"$B/mnz-verify" c2sp "$D/lw-1100" "${args[@]}" --quorum 2
 echo "ok  size 1100 cosigned by litewitness (409, then MNZ's consistency proof from 300)"
 
 echo "== Go reads what MNZ-1996 published, and drives mnz-witness"

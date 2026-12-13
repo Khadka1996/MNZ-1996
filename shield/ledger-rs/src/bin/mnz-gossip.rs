@@ -28,7 +28,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::exit;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use mnz1996_ledger::bundle::Bundle;
@@ -134,15 +134,16 @@ fn main() {
         }
         "serve-proofs" => {
             let store = PathBuf::from(req("store"));
-            // every request reads the store: keep the default low
-            Store::open(&store, false).unwrap_or_else(|e| die(2, e));
+            let open = Store::open(&store, false).unwrap_or_else(|e| die(2, e));
+            let open = Mutex::new(Some(open));
+            // requests are answered one at a time: keep the default low
             let (cfg, files) = server(4);
             serve(
                 &req("listen"),
                 files,
                 cfg,
                 None,
-                move |r| proof(&store, r),
+                move |r| proof(&store, &open, r),
                 log,
             )
             .unwrap_or_else(|e| die(2, e));
@@ -202,12 +203,20 @@ fn head(dir: &Path, r: &Request) -> Result<Value, String> {
     serde_json::to_value(h).map_err(|e| e.to_string())
 }
 
-/// serve-proofs: a checkpoint with a consistency proof, never an event.
-fn proof(store: &Path, r: &Request) -> Result<Value, String> {
+/// serve-proofs: a checkpoint with a consistency proof, never an event. The
+/// store stays open, so a request costs what was logged since the last one,
+/// however large the log is.
+fn proof(store: &Path, open: &Mutex<Option<Store>>, r: &Request) -> Result<Value, String> {
     let Request::Prove { counter, from_size } = *r else {
         return Err("this server serves consistency proofs only".into());
     };
-    let s = Store::open(store, false)?;
+    let mut open = open.lock().unwrap_or_else(PoisonError::into_inner);
+    // taken out while it is brought up to date: never left half done
+    let s = match open.take().map(|mut s| s.refresh().map(|()| s)) {
+        Some(Ok(s)) => s,
+        _ => Store::open(store, false)?,
+    };
+    let s = open.insert(s);
     let b = s.prove(Some(counter), None, Some(from_size))?;
     serde_json::from_str(&b.to_json()).map_err(|e| e.to_string())
 }

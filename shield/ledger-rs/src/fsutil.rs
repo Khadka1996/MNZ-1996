@@ -133,17 +133,36 @@ pub struct Lines {
 pub fn for_each_line(
     path: &Path,
     max_line: usize,
+    f: impl FnMut(u64, &str) -> Result<(), String>,
+) -> Result<(u64, usize), String> {
+    for_each_line_from(path, 0, max_line, f)
+}
+
+/// [`for_each_line`], starting at byte `from`, where a line must start. A
+/// file that is shorter than that (or gone) is an error. Line numbers in
+/// errors count from there.
+pub fn for_each_line_from(
+    path: &Path,
+    from: u64,
+    max_line: usize,
     mut f: impl FnMut(u64, &str) -> Result<(), String>,
 ) -> Result<(u64, usize), String> {
-    use std::io::BufRead;
-    let file = match File::open(path) {
+    use std::io::{BufRead, Seek, SeekFrom};
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut file = match File::open(path) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
+        Err(e) if from == 0 && e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(e) => return Err(err(e)),
     };
+    if from > 0 {
+        if file.metadata().map_err(err)?.len() < from {
+            return Err(format!("{}: shorter than it was", path.display()));
+        }
+        file.seek(SeekFrom::Start(from)).map_err(err)?;
+    }
     let mut r = std::io::BufReader::with_capacity(1 << 16, file);
     let mut buf = Vec::new();
-    let (mut offset, mut n) = (0u64, 0usize);
+    let (mut offset, mut n) = (from, 0usize);
     loop {
         buf.clear();
         // never buffer more than one line past the limit

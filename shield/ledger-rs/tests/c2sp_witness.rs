@@ -330,9 +330,45 @@ fn a_log_gets_cosigned_through_the_cli_and_the_result_verifies() {
     ) {
         v.extend(["--vkey".to_string(), k.to_string()]);
     }
-    v.extend(["--quorum".to_string(), "4".to_string()]);
-    let o = run(VERIFY, &v.iter().map(String::as_str).collect::<Vec<_>>());
-    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    v.extend(["--quorum".to_string(), "2".to_string()]);
+    let verify = |v: &[String]| run(VERIFY, &v.iter().map(String::as_str).collect::<Vec<_>>());
+    let o = verify(&v);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    // without the witness's signatures the log's own two keys are one party
+    let alone = d.join("alone");
+    fs::write(
+        &alone,
+        ok(LEDGER, &["c2sp-checkpoint", "--store", s]).as_bytes(),
+    )
+    .unwrap();
+    let mut a = v.clone();
+    a[1] = alone.to_str().unwrap().to_string();
+    let o = verify(&a);
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{said}");
+    assert!(said.contains("1 of the required 2 parties"), "{said}");
+    // a party whose second signature is missing has not signed in full
+    let text = fs::read_to_string(&cosigned).unwrap();
+    let last = text.trim_end().rfind('\n').unwrap();
+    fs::write(&alone, &text[..last + 1]).unwrap();
+    assert_eq!(verify(&a).status.code(), Some(1));
+    // nor can witnesses stand in for the log itself
+    let (body, sigs) = text.split_once("\n\n").unwrap();
+    let wits: String = sigs
+        .lines()
+        .filter(|l| !l.contains(" store.example/log "))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    fs::write(&alone, format!("{body}\n\n{wits}")).unwrap();
+    let n = a.len();
+    a[n - 1] = "1".into();
+    let o = verify(&a);
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{said}");
+    assert!(said.contains("the log itself"), "{said}");
+    // four keys of two parties cannot make a quorum of three
+    v[n - 1] = "3".into();
+    assert_eq!(verify(&v).status.code(), Some(2));
     // the wrong prefix, a key the witness does not hold, a dead witness
     let o = submit(&srv.url(""));
     assert_eq!(o.status.code(), Some(1));

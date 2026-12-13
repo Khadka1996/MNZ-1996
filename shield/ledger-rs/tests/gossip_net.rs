@@ -641,3 +641,82 @@ fn witnesses_gossip_over_mutual_tls() {
     drop((sa, sb, sl, sc, sd));
     let _ = fs::remove_dir_all(&d);
 }
+
+/// The proof server is on the network: it must run where the log's secrets
+/// are out of reach, and a request must not make it read the whole log.
+#[test]
+fn the_proof_server_needs_no_secret_and_reads_each_event_once() {
+    use mnz1996_ledger::gossipnet::{fetch, Request};
+    use mnz1996_ledger::net::client_config;
+    let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("proofs-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    let ca = new_ca(&d, "ca");
+    let store = d.join("store");
+    let grow = |range: std::ops::Range<u64>| {
+        let ev: String = range
+            .map(|i| {
+                format!(
+                    "{{\"version\":1,\"tenant_id\":\"t\",\"host_id\":\"h\",\"seq_no\":{i},\
+                     \"agent_time\":{i},\"type\":\"x\",\"severity\":\"info\",\"payload\":\"line {i}\"}}\n"
+                )
+            })
+            .collect();
+        ok(LEDGER, &["append", "--store", p(&store)], Some(&ev));
+        ok(LEDGER, &["checkpoint", "--store", p(&store)], None);
+    };
+    ok(LEDGER, &["init", "--store", p(&store)], None);
+    grow(0..10);
+    let keys = store.join("keys.json");
+    fs::rename(&keys, d.join("keys.json")).unwrap();
+    let (cert, key) = leaf(&ca, &d, "log");
+    let ca_pem = d.join("ca.pem");
+    let srv = start(&[
+        "serve-proofs",
+        "--store",
+        p(&store),
+        "--ca",
+        p(&ca_pem),
+        "--cert",
+        &cert,
+        "--key",
+        &key,
+    ]);
+    let (cc, ck) = leaf(&ca, &d, "auditor");
+    let tls = client_config(&ca_pem, Path::new(&cc), Path::new(&ck)).unwrap();
+    let ask = |counter, from_size| {
+        let r = Request::Prove { counter, from_size };
+        let t = std::time::Duration::from_secs(10);
+        fetch(&srv.addr, "log", tls.clone(), &r, t)
+    };
+    let first = ask(1, 4).unwrap();
+    assert!(ask(2, 4).unwrap_err().contains("no checkpoint"));
+
+    // the log grows: the server follows
+    fs::rename(d.join("keys.json"), &keys).unwrap();
+    grow(10..20);
+    fs::rename(&keys, d.join("keys.json")).unwrap();
+    let want: serde_json::Value = serde_json::from_str(&ok(
+        LEDGER,
+        &[
+            "prove",
+            "--store",
+            p(&store),
+            "--counter",
+            "2",
+            "--from-size",
+            "10",
+        ],
+        None,
+    ))
+    .unwrap();
+    assert_eq!(ask(2, 10).unwrap(), want);
+
+    // spoil what it has read already: it does not read that again
+    let ev = store.join("events.jsonl");
+    let text = fs::read_to_string(&ev).unwrap();
+    fs::write(&ev, text.replacen('{', "x", 1)).unwrap();
+    assert_eq!(ask(1, 4).unwrap(), first);
+    drop(srv);
+    let _ = fs::remove_dir_all(&d);
+}

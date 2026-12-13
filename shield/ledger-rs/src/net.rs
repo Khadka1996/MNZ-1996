@@ -334,12 +334,20 @@ pub(crate) fn read_line_bounded(
 
 // --------------------------------- server ---------------------------------
 
+const MIB: u64 = 1 << 20;
+
 /// Server settings.
 #[derive(Clone, Debug)]
 pub struct IngestConfig {
     pub require_auth: bool,
     /// lines per second per host, over all its connections (0 = unlimited)
     pub rate: u64,
+    /// bytes of events per day per host (0 = unlimited): what it has not
+    /// used adds up to one day's worth
+    pub host_bytes_per_day: u64,
+    /// take no events while the store's disk has less free space than this,
+    /// so that there is always room to sign, revoke and rotate (0 = off)
+    pub min_free_bytes: u64,
     /// concurrent connections of all hosts; as many again may be waiting to
     /// identify themselves, a quarter of them from one address
     pub max_conns: usize,
@@ -369,6 +377,8 @@ impl Default for IngestConfig {
         IngestConfig {
             require_auth: true,
             rate: 1000,
+            host_bytes_per_day: 1 << 30,
+            min_free_bytes: 512 * MIB,
             max_conns: 256,
             max_conns_per_host: 8,
             max_rejects: 100,
@@ -387,6 +397,8 @@ impl IngestConfig {
     /// The `mnz-ingest serve` options (with a value) that set the config.
     pub const OPTIONS: &'static [&'static str] = &[
         "rate",
+        "host-mb-per-day",
+        "min-free-mb",
         "max-conns",
         "max-conns-per-host",
         "max-rejects",
@@ -407,10 +419,18 @@ impl IngestConfig {
         let secs = |n: &str, d: Duration, min: u64| -> Result<Duration, String> {
             Ok(num(n)?.map_or(d, |v| Duration::from_secs(v.max(min))))
         };
+        let mib = |n: &str, d: u64| -> Result<u64, String> {
+            num(n)?.map_or(Ok(d), |v| {
+                v.checked_mul(MIB)
+                    .ok_or_else(|| format!("--{n} is too large"))
+            })
+        };
         let d = IngestConfig::default();
         Ok(IngestConfig {
             require_auth: !a.flag("allow-unregistered"),
             rate: num("rate")?.unwrap_or(d.rate),
+            host_bytes_per_day: mib("host-mb-per-day", d.host_bytes_per_day)?,
+            min_free_bytes: mib("min-free-mb", d.min_free_bytes)?,
             max_conns: num("max-conns")?.map_or(d.max_conns, |v| v as usize),
             max_conns_per_host: num("max-conns-per-host")?
                 .map_or(d.max_conns_per_host, |v| v as usize)
@@ -449,6 +469,21 @@ enum Work {
     ),
 }
 
+/// Free space for this user on the disk that holds `dir`, where the system
+/// can say.
+fn free_bytes(dir: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let s = rustix::fs::statvfs(dir).ok()?;
+        Some(s.f_bavail.saturating_mul(s.f_frsize))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
 /// Whether the writer should sign a checkpoint now: `since` events arrived
 /// since the last one, `elapsed` time passed, `closing` at shutdown.
 fn checkpoint_due(cfg: &IngestConfig, since: u64, elapsed: Duration, closing: bool) -> bool {
@@ -469,6 +504,7 @@ fn writer(mut store: Store, jobs: mpsc::Receiver<Work>, cfg: IngestConfig, log: 
     for a in store.take_alerts() {
         log(&a);
     }
+    let mut disk_low = false;
     let mut since = 0u64;
     let mut last_cp = Instant::now();
     let tick = if cfg.checkpoint_interval.is_zero() {
@@ -490,7 +526,25 @@ fn writer(mut store: Store, jobs: mpsc::Receiver<Work>, cfg: IngestConfig, log: 
         if let Ok(Work::Event(j)) = &job {
             let peer = &j.peer;
             let check = |s: &Submission| cert_allows(peer, &s.tenant_id, &s.host_id);
-            let out = store.submit_with(&j.line, cfg.require_auth, &check);
+            let free = free_bytes(store.dir()).unwrap_or(u64::MAX);
+            let low = free < cfg.min_free_bytes;
+            if low != disk_low {
+                disk_low = low;
+                log(&if low {
+                    format!(
+                        "DISK NEARLY FULL: {} MiB free, taking no events below {} MiB (--min-free-mb)",
+                        free / MIB,
+                        cfg.min_free_bytes / MIB
+                    )
+                } else {
+                    format!("DISK: {} MiB free, taking events again", free / MIB)
+                });
+            }
+            let out = if low {
+                Err("the server's disk is nearly full".to_string())
+            } else {
+                store.submit_with(&j.line, cfg.require_auth, &check)
+            };
             if let Ok(Outcome::Accepted { .. }) = out {
                 since += 1;
             }
@@ -500,7 +554,7 @@ fn writer(mut store: Store, jobs: mpsc::Receiver<Work>, cfg: IngestConfig, log: 
             for a in store.take_alerts() {
                 log(&a);
             }
-            if let Err(e) = &out {
+            if let (Err(e), false) = (&out, low) {
                 log(&format!("STORAGE ERROR: {e}"));
             }
             let _ = j.reply.send(Reply::from_outcome(out));
@@ -563,6 +617,54 @@ impl Bucket {
     }
 }
 
+const DAY: f64 = 86_400.0;
+
+/// Bytes a host may still send: `per_day` at most, refilled evenly over the
+/// day. One line may overdraw it, so any line fits a small quota; the next
+/// waits until that is made up for.
+struct Quota {
+    per_day: u64,
+    left: f64,
+    at: Instant,
+}
+
+impl Quota {
+    fn new(per_day: u64, now: Instant) -> Self {
+        Quota {
+            per_day,
+            left: per_day as f64,
+            at: now,
+        }
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let passed = now.saturating_duration_since(self.at).as_secs_f64();
+        let full = self.per_day as f64;
+        self.left = (self.left + passed * full / DAY).min(full);
+        self.at = self.at.max(now);
+    }
+
+    /// Take `bytes`, or say after how many seconds to ask again.
+    fn take(&mut self, bytes: usize, now: Instant) -> Result<(), u64> {
+        if self.per_day == 0 {
+            return Ok(());
+        }
+        self.refill(now);
+        if self.left <= 0.0 {
+            let wait = (1.0 - self.left) * DAY / self.per_day as f64;
+            return Err(wait.ceil() as u64);
+        }
+        self.left -= bytes as f64;
+        Ok(())
+    }
+
+    /// Nothing used: forgetting this host changes nothing.
+    fn is_full(&mut self, now: Instant) -> bool {
+        self.refill(now);
+        self.left >= self.per_day as f64
+    }
+}
+
 /// What each connected host is using, shared by all connections.
 #[derive(Default)]
 struct Hosts(Mutex<HashMap<String, HostUse>>);
@@ -570,6 +672,7 @@ struct Hosts(Mutex<HashMap<String, HostUse>>);
 struct HostUse {
     conns: usize,
     bucket: Bucket,
+    quota: Quota,
 }
 
 /// One connection's place among its host's; given back on drop.
@@ -589,15 +692,18 @@ impl Hosts {
         let (max, rate) = (cfg.max_conns_per_host, cfg.rate);
         let now = Instant::now();
         let mut m = self.lock();
-        // a host that left is forgotten only once its bucket would be full
-        // again, so reconnecting does not buy a new burst
-        m.retain(|_, h| h.conns > 0 || now < h.bucket.at + Duration::from_secs(1));
+        // a host that left is forgotten only once its bucket and its quota
+        // would be full again, so reconnecting does not buy a new burst
+        m.retain(|_, h| {
+            h.conns > 0 || now < h.bucket.at + Duration::from_secs(1) || !h.quota.is_full(now)
+        });
         if m.values().map(|h| h.conns).sum::<usize>() >= cfg.max_conns {
             return Err(format!("the server has {} connections open", cfg.max_conns));
         }
         let h = m.entry(name.into()).or_insert_with(|| HostUse {
             conns: 0,
             bucket: Bucket::new(rate, now),
+            quota: Quota::new(cfg.host_bytes_per_day, now),
         });
         if h.conns >= max {
             return Err(format!("{name} already has {max} connections open"));
@@ -616,6 +722,21 @@ impl HostSlot {
         let mut m = self.hosts.lock();
         m.get_mut(&self.name)
             .map_or(Duration::ZERO, |h| h.bucket.take(Instant::now()))
+    }
+
+    /// Take a line of `bytes` from the host's daily quota.
+    fn take_bytes(&self, bytes: usize) -> Result<(), String> {
+        let mut m = self.hosts.lock();
+        let Some(h) = m.get_mut(&self.name) else {
+            return Ok(());
+        };
+        let per_day = h.quota.per_day;
+        h.quota.take(bytes, Instant::now()).map_err(|s| {
+            format!(
+                "{} has sent its {per_day} bytes a day (--host-mb-per-day); try again in {s} s",
+                self.name
+            )
+        })
     }
 }
 
@@ -773,6 +894,9 @@ fn handle(
             checked = (now_tls.generation, Instant::now());
         }
         drop(now_tls);
+        if let Err(e) = slot.take_bytes(line.len()) {
+            return hang_up(r.get_mut(), e);
+        }
         // slow the sender down instead of dropping its events (no-op when
         // a token is available)
         std::thread::sleep(slot.take());
@@ -1061,6 +1185,10 @@ mod tests {
             "--allow-unregistered",
             "--rate",
             "7",
+            "--host-mb-per-day",
+            "3",
+            "--min-free-mb",
+            "4",
             "--max-conns",
             "8",
             "--max-conns-per-host",
@@ -1088,6 +1216,8 @@ mod tests {
             (7, 8, 9, 11)
         );
         assert_eq!(c.max_conns_per_host, 5);
+        assert_eq!((c.host_bytes_per_day, c.min_free_bytes), (3 << 20, 4 << 20));
+        assert!(ingest_cfg(&["--min-free-mb", "99999999999999"]).is_err());
         assert_eq!(c.idle_timeout, s(10));
         assert_eq!(c.checkpoint_interval, s(12));
         assert_eq!(c.reload_interval, s(13));
@@ -1214,6 +1344,28 @@ mod tests {
         };
         assert!(!checkpoint_due(&time_only, 99, s(9), false));
         assert!(checkpoint_due(&time_only, 1, s(10), false));
+    }
+
+    #[test]
+    fn quota_boundaries() {
+        let t = Instant::now();
+        let s = Duration::from_secs;
+        let mut q = Quota::new(86_400, t); // one byte a second
+        assert!(q.is_full(t));
+        assert_eq!(q.take(86_399, t), Ok(()));
+        assert!(!q.is_full(t));
+        // the last byte lets one more line in, whatever its length
+        assert_eq!(q.take(101, t), Ok(()));
+        assert_eq!(q.take(1, t), Err(101));
+        assert_eq!(q.take(1, t + s(100)), Err(1));
+        assert_eq!(q.take(1, t + s(101)), Ok(()));
+        // unused bytes add up to one day's worth, no more
+        assert!(q.is_full(t + s(10 * 86_400)));
+        assert_eq!(q.left, 86_400.0);
+        // 0: no quota
+        let mut q = Quota::new(0, t);
+        assert_eq!(q.take(usize::MAX, t), Ok(()));
+        assert!(q.is_full(t));
     }
 
     #[test]
