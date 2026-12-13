@@ -103,9 +103,9 @@ does not exist as code yet.
 | Item | Status |
 |---|---|
 | SECURITY.md disclosure policy | ✅ |
-| Private vulnerability reporting enabled on GitHub | ❌ |
+| Private vulnerability reporting enabled on GitHub | ✅ |
 | CONTRIBUTING, issue and pull request templates | ✅ |
-| Branch protection | ❌ |
+| Branch protection | 🟡 `main` cannot be force-pushed or deleted; no required review or checks (one maintainer) |
 | Second maintainer / code review | ❌ |
 | Cryptanalysis bounty | ❌ planned |
 
