@@ -422,8 +422,26 @@ fn a_host_cannot_fill_the_disk() {
     assert!(why.contains("bytes a day"), "{why}");
     // reconnecting buys nothing; another host is heard
     assert!(client(&e, &e.good).send(&lines[3]).is_err());
-    let other = client(&e, &e.other_host).send("{}").unwrap();
-    assert_eq!(other.result, "rejected");
+    let mut o = client(&e, &e.other_host);
+    assert_eq!(o.send("{}").unwrap().result, "rejected");
+    // what counts is what is stored, not what is sent: a refused line of two
+    // bytes leaves a record of hundreds, and reconnecting does not help
+    let ev = e.store.join("events.jsonl");
+    let size = || fs::metadata(&ev).unwrap().len();
+    let before = size();
+    let mut refused = None;
+    for _ in 0..2000 {
+        match o.send("{}") {
+            Ok(_) => {}
+            Err(e) if e.contains("bytes a day") => {
+                refused = Some(e);
+                break;
+            }
+            Err(_) => {} // closed after too many refusals: connect again
+        }
+    }
+    assert!(refused.is_some(), "{} bytes stored", size() - before);
+    assert!(size() - before < 102_000);
     let _ = fs::remove_dir_all(&e.d);
 }
 

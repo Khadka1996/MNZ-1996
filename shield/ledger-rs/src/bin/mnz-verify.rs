@@ -8,7 +8,7 @@
 //!   mnz-verify sample-trust        # print the sample log's trust policy
 //!   mnz-verify verify [FILE|-] TRUST...
 //!                                  # verify a bundle (file, or '-' for stdin)
-//!   mnz-verify c2sp [FILE|-] --vkey VKEY [--vkey VKEY ...] [--quorum N]
+//!   mnz-verify c2sp [FILE|-] --vkey VKEY [--vkey VKEY ...] [--quorum N] [--origin LOG]
 //!                                  # verify a C2SP checkpoint (c2sp.org)
 //!
 //! TRUST, for `verify` (at least a trusted Ed25519 log key is required):
@@ -28,7 +28,9 @@
 //! that fails is an error. --quorum N: N parties must have signed, the log
 //! included (default: all). Keys with one name are one party, which has signed
 //! when every key given for it has. If a key of the log is given, the log must
-//! be among those that signed.
+//! be among those that signed. The checkpoint must be of the log named by
+//! --origin, or else by the Ed25519 log key given; with witness keys alone
+//! and no --origin it may be any log's, which is said.
 //!
 //! Exit code: 0 = verified, 1 = failed/invalid, 2 = usage error.
 
@@ -86,7 +88,7 @@ fn main() {
                  mnz-verify sample-trust        print the sample log's trust policy\n  \
                  mnz-verify verify [FILE|-] --trust POLICY.json | --trusted-ed25519 HEX ...\n                                 \
                  verify a bundle (file or stdin) against your trust policy\n  \
-                 mnz-verify c2sp [FILE|-] --vkey VKEY [--vkey VKEY ...] [--quorum N]\n                                 \
+                 mnz-verify c2sp [FILE|-] --vkey VKEY [--vkey VKEY ...] [--quorum N] [--origin LOG]\n                                 \
                  verify a C2SP checkpoint against verifier keys\n"
             );
             exit(2);
@@ -271,9 +273,9 @@ fn usage_error(msg: &str) -> ! {
 
 /// `mnz-verify c2sp [FILE|-] --vkey VKEY ... [--quorum N]`
 fn c2sp(args: &[OsString]) {
-    use mnz1996_ledger::c2sp::{b64, open_checkpoint, parties, Vkey};
+    use mnz1996_ledger::c2sp::{b64, open_checkpoint, parties, Vkey, SIG_ED25519};
 
-    let (mut src, mut vkeys, mut quorum) = (None, Vec::new(), None);
+    let (mut src, mut vkeys, mut quorum, mut origin) = (None, Vec::new(), None, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.to_str() {
@@ -294,6 +296,13 @@ fn c2sp(args: &[OsString]) {
                     .filter(|&n| n > 0)
                     .unwrap_or_else(|| usage_error("--quorum needs a positive number"));
                 quorum = Some(n);
+            }
+            Some("--origin") => {
+                let o = it
+                    .next()
+                    .and_then(|v| v.to_str())
+                    .unwrap_or_else(|| usage_error("--origin needs a log's name"));
+                origin = Some(o.to_string());
             }
             _ if src.is_none() => src = Some(a.clone()),
             _ => usage_error("more than one input given"),
@@ -334,6 +343,26 @@ fn c2sp(args: &[OsString]) {
         };
         let at = v.timestamp.map(|t| format!(" at {t}")).unwrap_or_default();
         eprintln!("  [ok  ] {} ({kind}{at})", v.vkey.name);
+    }
+    // which log this must be is settled by the options, never by the note: a
+    // witness signs for other logs too
+    let logs: Vec<&str> = match &origin {
+        Some(o) => vec![o],
+        None => vkeys
+            .iter()
+            .filter(|k| k.sig_type == SIG_ED25519)
+            .map(|k| k.name.as_str())
+            .collect(),
+    };
+    if logs.is_empty() {
+        eprintln!("  warn: no log key and no --origin given: this may be any log's checkpoint");
+    } else if !logs.contains(&cp.origin.as_str()) {
+        eprintln!(
+            "  => NOT VERIFIED: {} is not the log asked for ({})",
+            cp.origin,
+            logs.join(", ")
+        );
+        exit(1);
     }
     let (signed, _) = parties(&vkeys, &verified);
     if signed.len() < quorum {

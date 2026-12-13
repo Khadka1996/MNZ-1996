@@ -342,7 +342,7 @@ pub struct IngestConfig {
     pub require_auth: bool,
     /// lines per second per host, over all its connections (0 = unlimited)
     pub rate: u64,
-    /// bytes of events per day per host (0 = unlimited): what it has not
+    /// bytes the log may grow by per day for each host (0 = unlimited): what it has not
     /// used adds up to one day's worth
     pub host_bytes_per_day: u64,
     /// take no events while the store's disk has less free space than this,
@@ -457,7 +457,8 @@ impl IngestConfig {
 struct Job {
     line: String,
     peer: CertificateDer<'static>,
-    reply: mpsc::Sender<Reply>,
+    /// the answer, and how many bytes the log grew by
+    reply: mpsc::Sender<(Reply, u64)>,
 }
 
 /// Work for the single writer: an event from a client, or an admin command.
@@ -540,6 +541,7 @@ fn writer(mut store: Store, jobs: mpsc::Receiver<Work>, cfg: IngestConfig, log: 
                     format!("DISK: {} MiB free, taking events again", free / MIB)
                 });
             }
+            let before = store.stored_bytes();
             let out = if low {
                 Err("the server's disk is nearly full".to_string())
             } else {
@@ -557,7 +559,8 @@ fn writer(mut store: Store, jobs: mpsc::Receiver<Work>, cfg: IngestConfig, log: 
             if let (Err(e), false) = (&out, low) {
                 log(&format!("STORAGE ERROR: {e}"));
             }
-            let _ = j.reply.send(Reply::from_outcome(out));
+            let grown = store.stored_bytes().saturating_sub(before);
+            let _ = j.reply.send((Reply::from_outcome(out), grown));
         }
         let closing = matches!(job, Err(mpsc::RecvTimeoutError::Disconnected));
         if checkpoint_due(&cfg, since, last_cp.elapsed(), closing) {
@@ -619,9 +622,10 @@ impl Bucket {
 
 const DAY: f64 = 86_400.0;
 
-/// Bytes a host may still send: `per_day` at most, refilled evenly over the
-/// day. One line may overdraw it, so any line fits a small quota; the next
-/// waits until that is made up for.
+/// Bytes the log may still grow by for a host (refusals are logged too):
+/// `per_day` at most, refilled evenly over the day. What a line costs is
+/// known once it is stored, so one line per connection may overdraw it; the
+/// next waits until that is made up for.
 struct Quota {
     per_day: u64,
     left: f64,
@@ -644,8 +648,8 @@ impl Quota {
         self.at = self.at.max(now);
     }
 
-    /// Take `bytes`, or say after how many seconds to ask again.
-    fn take(&mut self, bytes: usize, now: Instant) -> Result<(), u64> {
+    /// Whether anything is left, or after how many seconds to ask again.
+    fn check(&mut self, now: Instant) -> Result<(), u64> {
         if self.per_day == 0 {
             return Ok(());
         }
@@ -654,8 +658,13 @@ impl Quota {
             let wait = (1.0 - self.left) * DAY / self.per_day as f64;
             return Err(wait.ceil() as u64);
         }
-        self.left -= bytes as f64;
         Ok(())
+    }
+
+    fn spend(&mut self, bytes: u64) {
+        if self.per_day > 0 {
+            self.left -= bytes as f64;
+        }
     }
 
     /// Nothing used: forgetting this host changes nothing.
@@ -724,16 +733,23 @@ impl HostSlot {
             .map_or(Duration::ZERO, |h| h.bucket.take(Instant::now()))
     }
 
-    /// Take a line of `bytes` from the host's daily quota.
-    fn take_bytes(&self, bytes: usize) -> Result<(), String> {
+    /// Charge what the log grew by to the host's daily quota.
+    fn spend(&self, bytes: u64) {
+        if let Some(h) = self.hosts.lock().get_mut(&self.name) {
+            h.quota.spend(bytes);
+        }
+    }
+
+    /// Whether the host has any of its daily quota left.
+    fn check_quota(&self) -> Result<(), String> {
         let mut m = self.hosts.lock();
         let Some(h) = m.get_mut(&self.name) else {
             return Ok(());
         };
         let per_day = h.quota.per_day;
-        h.quota.take(bytes, Instant::now()).map_err(|s| {
+        h.quota.check(Instant::now()).map_err(|s| {
             format!(
-                "{} has sent its {per_day} bytes a day (--host-mb-per-day); try again in {s} s",
+                "{} has used its {per_day} bytes a day (--host-mb-per-day); try again in {s} s",
                 self.name
             )
         })
@@ -894,7 +910,7 @@ fn handle(
             checked = (now_tls.generation, Instant::now());
         }
         drop(now_tls);
-        if let Err(e) = slot.take_bytes(line.len()) {
+        if let Err(e) = slot.check_quota() {
             return hang_up(r.get_mut(), e);
         }
         // slow the sender down instead of dropping its events (no-op when
@@ -907,7 +923,8 @@ fn handle(
             reply: tx,
         }))
         .map_err(|_| "ledger writer stopped")?;
-        let reply = rx.recv().map_err(|_| "ledger writer stopped")?;
+        let (reply, grown) = rx.recv().map_err(|_| "ledger writer stopped")?;
+        slot.spend(grown);
         write_reply(r.get_mut(), &reply)?;
         if reply.result == "rejected" {
             rejects += 1;
@@ -1352,19 +1369,21 @@ mod tests {
         let s = Duration::from_secs;
         let mut q = Quota::new(86_400, t); // one byte a second
         assert!(q.is_full(t));
-        assert_eq!(q.take(86_399, t), Ok(()));
+        q.spend(86_399);
         assert!(!q.is_full(t));
         // the last byte lets one more line in, whatever its length
-        assert_eq!(q.take(101, t), Ok(()));
-        assert_eq!(q.take(1, t), Err(101));
-        assert_eq!(q.take(1, t + s(100)), Err(1));
-        assert_eq!(q.take(1, t + s(101)), Ok(()));
+        assert_eq!(q.check(t), Ok(()));
+        q.spend(101);
+        assert_eq!(q.check(t), Err(101));
+        assert_eq!(q.check(t + s(100)), Err(1));
+        assert_eq!(q.check(t + s(101)), Ok(()));
         // unused bytes add up to one day's worth, no more
         assert!(q.is_full(t + s(10 * 86_400)));
         assert_eq!(q.left, 86_400.0);
         // 0: no quota
         let mut q = Quota::new(0, t);
-        assert_eq!(q.take(usize::MAX, t), Ok(()));
+        q.spend(u64::MAX);
+        assert_eq!(q.check(t), Ok(()));
         assert!(q.is_full(t));
     }
 

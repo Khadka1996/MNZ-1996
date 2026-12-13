@@ -1100,6 +1100,11 @@ impl Store {
         &self.dir
     }
 
+    /// How many bytes events.jsonl holds.
+    pub fn stored_bytes(&self) -> u64 {
+        self.events_len
+    }
+
     /// Where the log's Ed25519 key lives, for messages.
     pub fn key_location(&self) -> String {
         self.key_location.clone()
@@ -2622,6 +2627,10 @@ impl Store {
                 .push("c2sp-checkpoints.jsonl exists but c2sp.json does not".into());
         }
         let Some(vkeys) = self.c2sp_vkeys() else {
+            r.problems.push(
+                "there are C2SP checkpoints but public.json names no C2SP keys: they cannot be checked"
+                    .into(),
+            );
             return;
         };
         let origin = &vkeys[0].name;
@@ -3239,6 +3248,14 @@ mod tests {
         std::fs::remove_file(d.join(Store::C2SP_KEYS)).unwrap();
         assert!(Store::c2sp_init(&d, "mnz.example/test-log", None).is_err());
         assert!(Store::open(&d, false).unwrap().verify().problems.is_empty());
+        // a reader who is not told the C2SP keys must not pass them over
+        let public = std::fs::read(d.join(Store::PUBLIC)).unwrap();
+        let mut v: serde_json::Value = serde_json::from_slice(&public).unwrap();
+        v.as_object_mut().unwrap().remove("c2sp");
+        std::fs::write(d.join(Store::PUBLIC), v.to_string()).unwrap();
+        let p = Store::open(&d, false).unwrap().verify().problems;
+        assert!(p.iter().any(|x| x.contains("no C2SP keys")), "{p:?}");
+        std::fs::write(d.join(Store::PUBLIC), &public).unwrap();
         let p = Store::open(&d, true).unwrap().verify().problems;
         assert!(p.iter().any(|x| x.contains("c2sp.json does not")), "{p:?}");
         std::fs::remove_file(d.join(Store::PUBLIC)).unwrap();

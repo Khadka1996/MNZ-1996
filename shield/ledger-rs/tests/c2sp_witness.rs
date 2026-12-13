@@ -366,6 +366,32 @@ fn a_log_gets_cosigned_through_the_cli_and_the_result_verifies() {
     let said = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(1), "{said}");
     assert!(said.contains("the log itself"), "{said}");
+    // a checkpoint of another log, cosigned by the same witness, is not one
+    // of this log: the note does not choose which log was asked for
+    let foreign = Vkey::new("other.example/log", c2sp::SIG_ED25519, &[7; 32]).unwrap();
+    let pos = a
+        .iter()
+        .position(|x| x.starts_with("store.example/log"))
+        .unwrap();
+    let mut f = a.clone();
+    f[pos] = foreign.encode();
+    let second = f
+        .iter()
+        .position(|x| x.starts_with("store.example/log"))
+        .unwrap();
+    f.drain(second - 1..=second);
+    let o = verify(&f);
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{said}");
+    assert!(said.contains("not the log"), "{said}");
+    // with witness keys only, --origin says which log is meant
+    f.drain(pos - 1..=pos);
+    assert_eq!(verify(&f).status.code(), Some(0));
+    for (origin, code) in [("store.example/log", 0), ("other.example/log", 1)] {
+        let mut f = f.clone();
+        f.extend(["--origin".to_string(), origin.to_string()]);
+        assert_eq!(verify(&f).status.code(), Some(code), "{origin}");
+    }
     // four keys of two parties cannot make a quorum of three
     v[n - 1] = "3".into();
     assert_eq!(verify(&v).status.code(), Some(2));

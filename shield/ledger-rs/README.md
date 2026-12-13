@@ -492,7 +492,7 @@ mnz-agent run --state agent.json --file /var/log/auth.log --follow \
 | Who may send for a host | a certificate for `HOST.TENANT.mnz` may send only that host's events; anything else is rejected **and logged** |
 | What "accepted" means | the event passed every admission rule and is fsynced, before the reply is sent |
 | Retries | `mnz-send` reconnects with backoff and re-sends; an exact re-send of any logged event is a no-op |
-| Abuse limits | connection cap in all (`--max-conns`) and per host (`--max-conns-per-host`, default 8), rate per host over all its connections (`--rate`, the sender is slowed, not dropped), an amount of data per host and day (`--host-mb-per-day`, default 1024; counted anew after a restart of the server), so one compromised host cannot crowd out the others, hang-up after `--max-rejects` rejected lines, one deadline for the whole TLS handshake (10 s), an idle timeout, 1 MiB line limit. Connections that have not shown a certificate are counted apart (again `--max-conns`, a quarter of them from one address), so strangers cannot take a host's place |
+| Abuse limits | connection cap in all (`--max-conns`) and per host (`--max-conns-per-host`, default 8), rate per host over all its connections (`--rate`, the sender is slowed, not dropped), an amount of stored data per host and day, refusals included (`--host-mb-per-day`, default 1024; counted anew after a restart of the server), so one compromised host cannot crowd out the others, hang-up after `--max-rejects` rejected lines, one deadline for the whole TLS handshake (10 s), an idle timeout, 1 MiB line limit. Connections that have not shown a certificate are counted apart (again `--max-conns`, a quarter of them from one address), so strangers cannot take a host's place |
 | A nearly full disk | below `--min-free-mb` (default 512) of free space no events are taken and the log says so; senders keep theirs. Checkpoints, revocations and key rotations still have room |
 | A closed connection | is not a refused event: `mnz-send` keeps the event and tries again until the server has said what became of it |
 | Checkpoints | signed every `--checkpoint-every` events or `--checkpoint-interval` seconds |
@@ -543,7 +543,7 @@ mnz-witness init --dir w/ --log-key-id KEYID \
 - Commands that only read (`verify-store`, `prove`, `c2sp-export`, ...) take
   the keys from `public.json`, never from the secret files, so an auditor can
   check a copy of the store that has none of them. `verify-store` prints the
-  log key's ID: compare it with the one you were given, since a forged store
+  log key's ID and the C2SP keys: compare them with those you were given, since a forged store
   brings its own `public.json`. A store written by 0.1.1 gets the file the
   first time a newer version writes to it.
 - `keys.json` then holds the token reference and the pinned public key, not
@@ -642,7 +642,7 @@ mnz-ledger c2sp-init --store log/ --origin example.org/mnz   # once; prints the 
 mnz-ledger c2sp-vkeys --store log/                           # the verifier keys again
 mnz-ledger c2sp-checkpoint --store log/                      # latest C2SP checkpoint (signed note)
 mnz-ledger c2sp-export --store log/ --out www/               # tlog-tiles: checkpoint, tile/..., tile/entries/...
-mnz-verify c2sp www/checkpoint --vkey VKEY [--vkey VKEY ...] [--quorum N]
+mnz-verify c2sp www/checkpoint --vkey VKEY [--vkey VKEY ...] [--quorum N] [--origin LOG]
 ```
 
 - A **second tree** over the same events, SHA-256 per RFC 6962 (leaf
@@ -652,6 +652,8 @@ mnz-verify c2sp www/checkpoint --vkey VKEY [--vkey VKEY ...] [--quorum N]
 - **`--quorum N` counts parties, the log included,** by the name of their
   keys (default: all). A party has signed when every key given for it has;
   the log's two keys are one party, so they never stand in for a witness.
+  The checkpoint must be of the log whose Ed25519 key is given (or
+  `--origin`): a witness signs for other logs too.
 - Signed with **Ed25519** (C2SP type 0x01) and **ML-DSA-44** (cosignature
   type 0x06, over `subtree/v1`), keys in `c2sp.json` (mode 0600; the
   Ed25519 key can be in a PKCS#11 token). The native checkpoints keep

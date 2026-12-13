@@ -225,6 +225,9 @@ fn main() {
                 "  log key {} (is it the one you were given?)",
                 mnz1996_ledger::bundle::to_hex(&s.key_id())
             );
+            for v in s.c2sp_vkeys().iter().flatten() {
+                eprintln!("  C2SP key {} (likewise)", v.encode());
+            }
             for w in &r.warnings {
                 eprintln!("  warn: {w}");
             }
