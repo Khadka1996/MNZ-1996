@@ -712,8 +712,9 @@ networks. That is an operational step; the protocol is ready for it.
 - A flood of junk input grows the log (each rejection is logged).
   `mnz-ingest` rate-limits and closes noisy connections; `mnz-ledger append`
   (local, trusted input) does not.
-- The whole log is loaded into memory; fine for tests and small deployments,
-  not for billions of events.
+- The hash trees and a small per-event index are held in memory (about 185
+  bytes per event; the events stay on disk), and opening a store replays the
+  whole log. Fine for millions of events, not for billions.
 
 ## Status
 

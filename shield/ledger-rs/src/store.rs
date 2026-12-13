@@ -444,6 +444,8 @@ struct Tracker {
     /// gets a new one, so its new agent's sequence is its own
     host_ids: HashMap<HostId, u32>,
     next_host_id: u32,
+    /// finds the sequence anomalies `verify` reports
+    seq: SeqChecker,
     /// hosts whose enrolment was revoked (and not renewed)
     revoked: std::collections::HashSet<HostId>,
     /// every agent key any host has used: a key is never enrolled twice
@@ -649,6 +651,7 @@ impl Tracker {
                     // sequence; the old key can no longer sign for the host
                     self.last.remove(&key);
                     self.host_ids.remove(&key);
+                    self.seq.restart(&key.0, &key.1);
                 }
                 self.keys_used.insert(pk);
                 self.last_seen.insert(key.clone(), e.ingest_time);
@@ -741,7 +744,6 @@ pub struct Store {
     events_len: u64,
     /// chain tip at each size a checkpoint covers (for verify-store)
     tips_at: HashMap<usize, Hash>,
-    seq: SeqChecker,
     seq_anomalies: Vec<SeqAnomaly>,
     checkpoints: Vec<StoredCheckpoint>,
     cosigs: Vec<StoredCosig>,
@@ -842,7 +844,6 @@ impl Store {
             offsets: Vec::new(),
             events_len: 0,
             tips_at: HashMap::new(),
-            seq: SeqChecker::default(),
             seq_anomalies: Vec::new(),
             checkpoints: Vec::new(),
             cosigs: Vec::new(),
@@ -1062,7 +1063,7 @@ impl Store {
     /// Add an event (already on disk at `offset`) to the in-memory index.
     fn index_event(&mut self, e: &Event, offset: u64) {
         let i = self.ledger.size();
-        if let Some(a) = self.seq.check(i, e) {
+        if let Some(a) = self.tracker.seq.check(i, e) {
             self.seq_anomalies.push(a);
         }
         self.ledger.append(e);
@@ -2847,6 +2848,52 @@ mod tests {
                 Outcome::Rejected(_)
             ));
         }
+    }
+
+    /// Sequence warnings of `verify` after web-1 logged 0..=2, was revoked
+    /// and enrolled again, and its new agent logged `then`.
+    fn sequence_warnings_after_a_new_enrolment(tag: &str, then: &[u64]) -> Vec<String> {
+        let d = tmpdir(tag);
+        Store::init(&d).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        let (old, new) = ([5u8; 32], [6u8; 32]);
+        s.register_host("acme", "web-1", &to_hex(&agent_public_key(&old)))
+            .unwrap();
+        for q in 0..3 {
+            accepted(&mut s, &old, q);
+        }
+        s.revoke_host("acme", "web-1", "stolen").unwrap();
+        s.register_host("acme", "web-1", &to_hex(&agent_public_key(&new)))
+            .unwrap();
+        for q in then {
+            let line = signed_line(&new, 0, *q, "log.line", "x");
+            let r = s.submit(&line, true).unwrap();
+            assert!(matches!(r, Outcome::Accepted { .. }), "{r:?}");
+        }
+        s.checkpoint().unwrap();
+        let live = s.verify();
+        drop(s);
+        let reopened = Store::open(&d, false).unwrap().verify();
+        assert!(live.problems.is_empty(), "{live:?}");
+        assert_eq!(live.warnings, reopened.warnings);
+        live.warnings
+    }
+
+    #[test]
+    fn a_new_enrolment_starts_a_new_sequence_in_verify() {
+        let w = sequence_warnings_after_a_new_enrolment("reenrol-clean", &[0, 1, 2, 3]);
+        assert!(w.is_empty(), "{w:?}");
+    }
+
+    #[test]
+    fn events_lost_at_the_start_of_a_new_enrolment_are_reported() {
+        // 3 follows the old agent's 2, but the new agent's 0..=2 are missing
+        let w = sequence_warnings_after_a_new_enrolment("reenrol-gap", &[3]);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].contains("gap") && w[0].ends_with("expected 0, got 3"),
+            "{w:?}"
+        );
     }
 
     #[test]

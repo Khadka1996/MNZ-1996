@@ -112,6 +112,8 @@ struct Model {
     used: Vec<[u8; 32]>,
     /// every accepted line: host, that host's life, text
     lines: Vec<(usize, u32, String)>,
+    /// the warnings `verify` owes for events that never arrived
+    gaps: Vec<String>,
     /// events in the log, the ledger's own included
     size: usize,
     n: u32,
@@ -146,6 +148,13 @@ impl Model {
         }
         host.last = Some(seq);
         self.lines.push((h, host.life, line.into()));
+        if seq > next {
+            self.gaps.push(format!(
+                "event {}: t/h{h} sequence gap (events missing before they were logged): \
+                 expected {next}, got {seq}",
+                self.size
+            ));
+        }
         Want::Accepted((seq > next).then_some((next, seq)))
     }
 }
@@ -381,7 +390,13 @@ fn run(ops: Vec<Op>) {
     }
 
     s.checkpoint().unwrap();
+    let live = s.verify();
     let s = reopened(s, dir);
+    // verify warns about every gap and nothing else in the sequences
+    for mut r in [live, s.verify()] {
+        r.warnings.retain(|w| w.contains(" sequence "));
+        assert_eq!(r.warnings, m.gaps);
+    }
     // the index equals one built from the events on disk, read here
     let events: Vec<Event> = fs::read_to_string(dir.join("events.jsonl"))
         .unwrap_or_default()

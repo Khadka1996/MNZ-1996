@@ -512,7 +512,7 @@ pub fn genesis_tip() -> Hash {
 /// numbers its events 0, 1, 2, ... ; anything else is reported: a gap
 /// (events deleted before they reached the log), a duplicate (replay), or
 /// a step backwards (reorder). Same rules as `seq_anomalies` in the Python
-/// reference.
+/// reference, which knows no enrolments; see [`SeqChecker::restart`].
 #[derive(Default)]
 pub struct SeqChecker {
     /// highest sequence number seen so far, per host
@@ -548,6 +548,13 @@ impl SeqChecker {
             got: e.seq_no,
             kind,
         })
+    }
+
+    /// Forget a host's sequence: its next event is expected to be number 0.
+    /// For a host enrolled again after a revocation, whose new agent numbers
+    /// its own events.
+    pub fn restart(&mut self, tenant_id: &str, host_id: &str) {
+        self.last.remove(&(tenant_id.into(), host_id.into()));
     }
 }
 

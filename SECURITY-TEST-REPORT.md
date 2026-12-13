@@ -25,7 +25,7 @@ they exist.
 | Wycheproof adversarial signature vectors | **Ed25519 210/210, ML-DSA-65 210/210** |
 | Fuzzing the offline verifier | **10,000+ mutated bundles: 0 crashes, 0 hangs, 0 forgeries accepted** (after fixes) |
 | Coverage-guided fuzzing (`cargo-fuzz`, 8 targets over every parser of untrusted input and the store) | **no crash, hang or broken rule** after bug 25; the targets catch 4 of 4 bugs planted to test them ([fuzz/README.md](shield/ledger-rs/fuzz/README.md)) |
-| Property tests (`proptest`) | **10,000 random operation sequences on the store and 2,000 random cases of each of 16 encoding and tree properties: 0 failures** after bug 26 |
+| Property tests (`proptest`) | **10,000 random operation sequences on the store and 2,000 random cases of each of 16 encoding and tree properties: 0 failures** after bugs 26 and 27 (5,000 sequences re-run after 27) |
 | Mutation testing (`cargo-mutants`) | **every module, 0 unexplained survivors**: core 203 (186 caught, 17 do not compile); store/agent/witness/fsutil/cli 321 (280 caught, 2 timeouts, 35 do not compile); network 81 (69 caught, 11 do not compile); witness with gossip 68 (57 caught, 9 do not compile); HSM keys and revocation 148 (96 caught, 39 do not compile, 13 survivors all killed by new tests: re-run of those functions 54, 47 caught, 7 do not compile); admin socket, rotations in bundles and ingest 215 (163 caught, 37 do not compile, 15 survivors); network gossip and timestamp anchors 168 (126 caught, 2 timeouts, 10 do not compile, 30 survivors); re-run of every survivor and the code changed to fix them 70 (**70 caught**). Each survivor got a test or was reviewed as equivalent and recorded with its reason in `.cargo/mutants.toml` ([§3](#3-bugs-found-and-fixed) #17, #18, #19, #21, #22) |
 | Python ↔ Rust parity | byte-identical on all published vectors |
 | Minimum Rust version | verified on exactly 1.89 (1.89 for `File::try_lock`; dependencies need 1.88) |
@@ -285,6 +285,7 @@ Every fix ships with a regression test, so it cannot silently come back.
 | 24 | Low | **Checkpoint successor with a different chain tip accepted:** `check_progression` accepted a checkpoint over the same tree (same size and root) whose chain tip differed, i.e. a log signing two different event histories for one tree. Not exploitable through the shipped tools: the witness runs `contradiction` (which calls this a fork) against its whole history first, and `verify-store` recomputes every tip | Kani proof `checkpoint_successors_never_roll_back_or_fork` (counterexample) → the rule now refuses it (`NotAppendOnly`); unit test and the proof guard it |
 | 25 | Low | **A hostile C2SP witness server could crash or stall the log's client:** in `read_chunked` (`src/http1.rs`) a chunk size near 2^64 after a first chunk overflowed the response-size check and panicked; and interim (`1xx`) responses were skipped without limit, so a server could hold the client forever. Only `mnz-ledger c2sp-witness` reads such responses, from a witness the operator configured; no stored data was at risk. Now the check cannot overflow, chunk sizes must be plain hex digits, and at most 8 interim responses are skipped (tests `hostile_chunk_sizes_are_refused`, `interim_responses_are_limited`) | code review while writing the fuzz targets, confirmed with the `http1` target |
 | 26 | Low | **A re-enrolled host's retries were refused as replays:** after a host was revoked and enrolled again, the store still held the revoked agent's sequence numbers. A harmless re-send by the new agent (lost reply, restart) was rejected as a replay and logged as such, and a re-send of the revoked agent's old line was answered "already logged" instead of refused. No event was lost, altered or wrongly accepted. Sequence numbers now belong to one enrolment (test `resends_after_a_new_enrolment_are_judged_by_that_enrolment`) | code review while writing the property test, confirmed by `tests/prop_store.rs` |
+| 27 | Medium | **`verify` missed events lost at the start of a new enrolment, and raised false alarms:** the sequence check behind `mnz-ledger verify` did not start again when a host was revoked and enrolled again. If the old agent had stopped at 2 and the first event to arrive from the new one was 3, the new agent's missing 0 to 2 were not reported; a complete new sequence was reported as "duplicate" and "backwards". The gap was still reported when the event was submitted, and the log itself was never affected. The check now starts again with the enrolment (tests `events_lost_at_the_start_of_a_new_enrolment_are_reported`, `a_new_enrolment_starts_a_new_sequence_in_verify`); the store's property test now also compares every sequence warning with the model | code review after bug 26, confirmed by unit tests and `tests/prop_store.rs` |
 
 ## 4. OWASP-style API checklist (shieldfy/API-Security-Checklist)
 
@@ -309,8 +310,9 @@ today. It is adopted as the acceptance checklist for the ingest API
 - **No independent audit or third-party reproduction yet.**
 - **Constant-time / side-channel testing (dudect) not run.** We rely on the
   vetted libraries' own guarantees.
-- **Coverage-guided fuzzing** (cargo-fuzz/libFuzzer) not set up; our fuzzer is
-  black-box and mutation-based.
+- **Coverage-guided fuzzing** (cargo-fuzz/libFuzzer) runs for 30 seconds per
+  target on every push and 10 minutes weekly; no long campaign (days of CPU
+  time, OSS-Fuzz) has been run.
 - **Unbuilt components** (blockchain anchoring, policy engine) have no tests
   because they have no code. The agent, store, ingest and witness are MVPs
   with the limits listed in `shield/ledger-rs/README.md` (ML-DSA half and agent
@@ -327,7 +329,7 @@ today. It is adopted as the acceptance checklist for the ingest API
 least:
 
 1. An independent security audit of the ledger and verifier.
-2. Constant-time testing (dudect) and coverage-guided fuzzing.
+2. Constant-time testing (dudect) and a long fuzzing campaign.
 3. Independently operated witnesses in practice, and an external anchor
    (the mechanism and a network gossip transport exist; nobody runs them yet).
 4. The ML-DSA half in an HSM (Ed25519 in PKCS#11 tokens and log-key
