@@ -48,13 +48,13 @@ use crate::fsutil::{
     now_secs, read_line_at, read_lines, read_secret, sync_file, truncate_to, Lock,
 };
 use crate::keys::{generate_pkcs11, new_seed_hex, parse_seed, KeySource, LazyKey, Pkcs11Ref};
-use crate::seen::Seen;
+use crate::seen::{Seen, SeenSaved};
 use crate::spill::Spill;
 use crate::{
-    agent_signing_bytes, check_progression_with, genesis_tip, verify_agent_sig, verify_replayed,
-    verify_witness_sig, Checkpoint, Event, Hash, HybridCheckpointSigner, HybridSignedCheckpoint,
-    KeyRotation, KeySchedule, LogIndex, SeqAnomaly, SeqAnomalyKind, SeqChecker, AGENT_KEY_EVENT,
-    ALG_HYBRID_ED25519_MLDSA65,
+    agent_signing_bytes, check_progression_with, genesis_tip, sha3, verify_agent_sig,
+    verify_replayed, verify_snapshot, verify_witness_sig, Checkpoint, Event, Hash,
+    HybridCheckpointSigner, HybridSignedCheckpoint, KeyRotation, KeySchedule, LogIndex, SeqAnomaly,
+    SeqAnomalyKind, SeqChecker, AGENT_KEY_EVENT, ALG_HYBRID_ED25519_MLDSA65,
 };
 
 /// Tenant and host id of events the ledger writes itself. Ids starting
@@ -558,9 +558,71 @@ struct Replayed {
     mldsa_sig: String,
 }
 
+/// The writer's saved index (`index/`): the files beside `snapshot.json`
+/// (both trees' leaves and tile roots, the event offsets, the re-send
+/// index) hold the first `size` events' index, and this the rest of the
+/// state the admission rules built from them. Opening starts from it and
+/// reads only the events after `events_len`, so it takes time for what is
+/// new, not for the size of the log.
+///
+/// It is signed with the log's ML-DSA key, like [`Replayed`], and used only
+/// if its roots match the trees rebuilt from its files (they cover every
+/// tile root, and each tile is checked against its root whenever its leaves
+/// are read) and events.jsonl still holds the last event it covers where it
+/// says. Edits to older events are not looked for when opening: an event is
+/// checked against its leaf whenever it is read, so a changed one is never
+/// served, and [`Store::verify`] reads and checks the whole log.
+///
+/// Readers read the files but never write them (new leaves go to scratch
+/// files); the writer cuts them back to what the snapshot it opened says
+/// before going on, and makes them anew, not in place, for a full replay.
+#[derive(Serialize)]
+struct SnapshotOut<'a> {
+    version: u64,
+    size: usize,
+    events_len: u64,
+    tip: Hash,
+    root: Hash,
+    rfc6962_root: Hash,
+    tracker: &'a Tracker,
+    seen: SeenSaved,
+    tips_at: Vec<(usize, Hash)>,
+    seq_anomalies: &'a [SeqAnomaly],
+    replay_problems: &'a [String],
+    touched: Vec<(&'a (String, HostId), &'a u64)>,
+}
+
+/// [`SnapshotOut`] as read back.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotIn {
+    version: u64,
+    size: usize,
+    events_len: u64,
+    tip: Hash,
+    root: Hash,
+    rfc6962_root: Hash,
+    tracker: Tracker,
+    seen: SeenSaved,
+    tips_at: Vec<(usize, Hash)>,
+    seq_anomalies: Vec<SeqAnomaly>,
+    replay_problems: Vec<String>,
+    touched: Vec<((String, HostId), u64)>,
+}
+
+/// `index/snapshot.json`: the body and the log's ML-DSA signature over its
+/// SHA3-256 digest.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotFile {
+    version: u64,
+    body: String,
+    mldsa_sig: String,
+}
+
 // ----------------------------- admission rules -----------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct HostKey {
     epoch: u64,
     pubkey: [u8; 32],
@@ -568,22 +630,29 @@ struct HostKey {
 
 type HostId = (String, String);
 
-/// The state the admission rules need, rebuilt by replaying the log.
-#[derive(Default)]
+/// The state the admission rules need, rebuilt by replaying the log, or
+/// read from a saved index ([`Snapshot`]; `seen` is saved apart).
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Tracker {
+    #[serde(with = "crate::pairs")]
     hosts: HashMap<HostId, HostKey>,
     /// highest seq seen per host, and the digest of that event
+    #[serde(with = "crate::pairs")]
     last: HashMap<HostId, (u64, Hash)>,
     /// last ingest time per host (for silence detection)
+    #[serde(with = "crate::pairs")]
     last_seen: HashMap<HostId, u64>,
     /// the first logged event for each host and sequence number, as an
     /// index into the log, so an exact re-send (agent restart, network
     /// retry) is recognised by comparing it with that event on disk. Hosts
     /// are numbered in `host_ids`; the pairs are mostly in a scratch file
     /// (see [`Seen`]).
+    #[serde(skip)]
     seen: Seen,
     /// one number per enrolment: a host enrolled again after a revocation
     /// gets a new one, so its new agent's sequence is its own
+    #[serde(with = "crate::pairs")]
     host_ids: HashMap<HostId, u32>,
     next_host_id: u32,
     /// finds the sequence anomalies `verify` reports
@@ -1057,7 +1126,29 @@ pub struct Store {
     batch: Option<u64>,
     /// why the store must be opened again before it is written to
     broken: Option<String>,
+    /// the writer's saved index (`index/`), kept up to date; `None` for a
+    /// reader, which never writes there
+    index: Option<PathBuf>,
+    /// tile roots already in the saved index's files
+    tiles_saved: usize,
+    /// events the saved index covered when the store was opened: they were
+    /// not read again ([`Store::verify`] reads them)
+    from_snapshot: usize,
+    /// events the saved index covers now
+    saved_at: usize,
+    /// a checkpoint saves the index once this many events are new
+    save_every: usize,
     _lock: Option<Lock>,
+}
+
+/// A writer closed normally saves its index, so the next opening reads
+/// nothing again (not after a failed batch, nor with a batch open).
+impl Drop for Store {
+    fn drop(&mut self) {
+        if self.ledger.size() != self.saved_at {
+            let _ = self.save_snapshot();
+        }
+    }
 }
 
 fn read_record(dir: &Path, offsets: &Spill<8>, i: usize) -> Result<Record, String> {
@@ -1084,6 +1175,16 @@ impl Store {
     const COSIGS: &'static str = "cosigs.jsonl";
     const ANCHORS: &'static str = "anchors.jsonl";
     const REPLAYED: &'static str = "replayed.json";
+    /// the saved index (see [`SnapshotIn`])
+    const INDEX: &'static str = "index";
+    const SNAPSHOT: &'static str = "snapshot.json";
+    /// Events after which a checkpoint saves the index again: opening reads
+    /// at most about this many (about a second's work); saving costs some
+    /// 60 ms on a SATA SSD, mostly syncing files.
+    const SAVE_EVERY: usize = 65_536;
+    const OFFSETS: &'static str = "offsets";
+    const SEEN_BLOCKS: &'static str = "seen.blocks";
+    const SEEN_DIR: &'static str = "seen.dir";
     const DECOYS: &'static str = "decoys.json";
     const C2SP_KEYS: &'static str = "c2sp.json";
     const C2SP_CHECKPOINTS: &'static str = "c2sp-checkpoints.jsonl";
@@ -1140,17 +1241,20 @@ impl Store {
         } else {
             None
         };
-        Self::open_with(dir, lock)
+        Self::open_with(dir, lock, true)
     }
 
     /// Open the store again from its files, keeping its lock: after a
     /// failed batch, the only way to go on.
     pub fn reopen(&mut self) -> Result<(), String> {
+        // the old store, dropped once the new one is open, must not save
+        // over the files the new one has taken on
+        self.index = None;
         let lock = match self._lock.take() {
             Some(l) => l,
             None => Lock::acquire(&self.dir)?,
         };
-        *self = Self::open_with(&self.dir.clone(), Some(lock))?;
+        *self = Self::open_with(&self.dir.clone(), Some(lock), true)?;
         Ok(())
     }
 
@@ -1192,7 +1296,8 @@ impl Store {
         }
     }
 
-    fn open_with(dir: &Path, lock: Option<Lock>) -> Result<Store, String> {
+    /// `use_index`: start from the saved index, if it checks out.
+    fn open_with(dir: &Path, lock: Option<Lock>, use_index: bool) -> Result<Store, String> {
         let write = lock.is_some();
         let (signer, key_location, c2sp, public) = match PublicKeys::load(&dir.join(Self::PUBLIC))?
         {
@@ -1262,6 +1367,11 @@ impl Store {
             torn,
             batch: None,
             broken: None,
+            index: None,
+            tiles_saved: 0,
+            from_snapshot: 0,
+            saved_at: 0,
+            save_every: Self::SAVE_EVERY,
             _lock: lock,
         };
         for (i, l) in cp_lines.iter().enumerate() {
@@ -1292,38 +1402,58 @@ impl Store {
             s.decoys.push((d.commitment()?, d));
         }
         let ev_path = dir.join(Self::EVENTS);
-        let mut note = s.replayed();
-        let (complete, torn_bytes) = loop {
-            let covered = note.map_or(0, |(n, _)| n);
-            let mut differs = false;
-            let read = for_each_line(&ev_path, MAX_LINE, |offset, l| {
+        let restored = use_index && s.restore_snapshot(write).is_ok();
+        let (complete, torn_bytes) = if restored {
+            // only what was logged after the saved index
+            let n = s.ledger.size();
+            if want.contains(&n) {
+                s.tips_at.insert(n, s.ledger.chain_tip());
+            }
+            for_each_line_from(&ev_path, s.events_len, MAX_LINE, |offset, l| {
                 let i = s.offsets.len();
                 let rec: Record = serde_json::from_str(l).map_err(|e| parse(Self::EVENTS, i, e))?;
-                s.replay(i, rec, offset, i >= covered);
+                s.replay(i, rec, offset, true);
                 if want.contains(&s.ledger.size()) {
                     s.tips_at.insert(s.ledger.size(), s.ledger.chain_tip());
                 }
-                if note.is_some_and(|(n, root)| n == i + 1 && s.ledger.try_root_at(n) != Ok(root)) {
-                    differs = true;
-                    return Err("not the events the note covers".into());
-                }
                 Ok(())
-            });
-            if differs || (read.is_ok() && s.ledger.size() < covered) {
-                // not the events the note is about: check everything
-                note = None;
-                s.ledger = LogIndex::on_disk(dir);
-                s.offsets = Spill::on_disk(dir).unwrap_or_default();
-                s.tips_at.retain(|n, _| *n == 0);
-                s.seq_anomalies.clear();
-                s.tracker = Tracker::on_disk(dir);
-                s.replay_problems.clear();
-                s.touched.clear();
-                s.owed.clear();
-                continue;
+            })?
+        } else {
+            s.empty_indexes(write)?;
+            let mut note = s.replayed();
+            loop {
+                let covered = note.map_or(0, |(n, _)| n);
+                let mut differs = false;
+                let read = for_each_line(&ev_path, MAX_LINE, |offset, l| {
+                    let i = s.offsets.len();
+                    let rec: Record =
+                        serde_json::from_str(l).map_err(|e| parse(Self::EVENTS, i, e))?;
+                    s.replay(i, rec, offset, i >= covered);
+                    if want.contains(&s.ledger.size()) {
+                        s.tips_at.insert(s.ledger.size(), s.ledger.chain_tip());
+                    }
+                    if note
+                        .is_some_and(|(n, root)| n == i + 1 && s.ledger.try_root_at(n) != Ok(root))
+                    {
+                        differs = true;
+                        return Err("not the events the note covers".into());
+                    }
+                    Ok(())
+                });
+                if differs || (read.is_ok() && s.ledger.size() < covered) {
+                    // not the events the note is about: check everything
+                    note = None;
+                    s.empty_indexes(write)?;
+                    s.tips_at.retain(|n, _| *n == 0);
+                    s.seq_anomalies.clear();
+                    s.replay_problems.clear();
+                    s.touched.clear();
+                    s.owed.clear();
+                    continue;
+                }
+                s.unchecked = covered;
+                break read?;
             }
-            s.unchecked = covered;
-            break read?;
         };
         s.events_len = complete;
         if torn_bytes > 0 {
@@ -1360,6 +1490,10 @@ impl Store {
             s.log_owed_alerts()?;
             s.finish_rotation()?;
             s.publish_keys()?;
+            if !restored || s.ledger.size() > s.from_snapshot {
+                // not being able to only costs time at the next opening
+                let _ = s.save_snapshot();
+            }
         }
         Ok(s)
     }
@@ -1511,6 +1645,7 @@ impl Store {
         self.public = public;
         self.key_location = location;
         self.note_replayed(); // the old key's note no longer counts
+        let _ = self.save_snapshot(); // nor its saved index
         Ok(())
     }
 
@@ -1551,6 +1686,148 @@ impl Store {
                 let text = serde_json::to_string(&note).map_err(|e| e.to_string())?;
                 atomic_write(&self.dir.join(Self::REPLAYED), text.as_bytes(), false)
             });
+    }
+
+    /// Empty indexes for a full replay: the writer's saved index, made
+    /// anew (the old saved index is removed first, and its files are
+    /// replaced, not emptied, so readers using them are not disturbed), or
+    /// a reader's scratch files.
+    fn empty_indexes(&mut self, write: bool) -> Result<(), String> {
+        if !write {
+            self.ledger = LogIndex::on_disk(&self.dir);
+            self.offsets = Spill::on_disk(&self.dir).unwrap_or_default();
+            self.tracker = Tracker::on_disk(&self.dir);
+            return Ok(());
+        }
+        let d = self.dir.join(Self::INDEX);
+        std::fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+        match std::fs::remove_file(d.join(Self::SNAPSHOT)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("{}: {e}", d.join(Self::SNAPSHOT).display()))
+            }
+            _ => {}
+        }
+        self.ledger = LogIndex::create(&d)?;
+        self.offsets = Spill::create(&d.join(Self::OFFSETS))?;
+        self.tracker = Tracker {
+            seen: Seen::create(&d.join(Self::SEEN_BLOCKS), &d.join(Self::SEEN_DIR))?,
+            ..Tracker::default()
+        };
+        self.tiles_saved = 0;
+        self.index = Some(d);
+        Ok(())
+    }
+
+    /// Save the index for what is logged now (see [`SnapshotIn`]): the
+    /// writer's files are synced, then the signed snapshot replaces the old
+    /// one. Not while a batch is open, nor while a decoy alert is owed
+    /// (what the decoys found is not kept in the saved index, which every
+    /// reader may read). A failure only costs time at the next opening: the
+    /// old snapshot still describes a prefix of the files.
+    fn save_snapshot(&mut self) -> Result<(), String> {
+        let Some(dir) = self.index.clone() else {
+            return Ok(());
+        };
+        if self.batch.is_some() || self.broken.is_some() || !self.owed.is_empty() {
+            return Ok(());
+        }
+        let size = self.ledger.size();
+        self.tiles_saved = self.ledger.save(&dir, self.tiles_saved)?;
+        if self.offsets.save()? != size {
+            return Err("the offsets do not match the tree".into());
+        }
+        let mut tips_at: Vec<(usize, Hash)> = self.tips_at.iter().map(|(n, t)| (*n, *t)).collect();
+        tips_at.sort_unstable();
+        let mut touched: Vec<_> = self.touched.iter().collect();
+        touched.sort_unstable();
+        let body = serde_json::to_string(&SnapshotOut {
+            version: 1,
+            size,
+            events_len: self.events_len,
+            tip: self.ledger.chain_tip(),
+            root: self.ledger.try_root_at(size)?,
+            rfc6962_root: self.ledger.try_rfc6962_root_at(size)?,
+            tracker: &self.tracker,
+            seen: self.tracker.seen.save()?,
+            tips_at,
+            seq_anomalies: &self.seq_anomalies,
+            replay_problems: &self.replay_problems,
+            touched,
+        })
+        .map_err(|e| e.to_string())?;
+        let sig = self.signer()?.sign_snapshot(&sha3(&[body.as_bytes()]))?;
+        let file = serde_json::to_string(&SnapshotFile {
+            version: 1,
+            body,
+            mldsa_sig: to_hex(&sig),
+        })
+        .map_err(|e| e.to_string())?;
+        atomic_write(&dir.join(Self::SNAPSHOT), file.as_bytes(), false)?;
+        self.saved_at = size;
+        Ok(())
+    }
+
+    /// Take the state from the saved index, if it is signed by this log's
+    /// key, its files hold what it says (its roots cover every tile and
+    /// root read), and events.jsonl still holds its last event where it
+    /// says. Otherwise nothing is taken and the log is read in full.
+    fn restore_snapshot(&mut self, write: bool) -> Result<(), String> {
+        let d = self.dir.join(Self::INDEX);
+        let text = std::fs::read(d.join(Self::SNAPSHOT)).map_err(|e| e.to_string())?;
+        let f: SnapshotFile = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
+        let sig = from_hex(&f.mldsa_sig)?;
+        if f.version != 1 || !verify_snapshot(&self.public.mldsa, &sha3(&[f.body.as_bytes()]), &sig)
+        {
+            return Err("the saved index is not signed by this log's key".into());
+        }
+        let sn: SnapshotIn = serde_json::from_str(&f.body).map_err(|e| e.to_string())?;
+        let ev = self.dir.join(Self::EVENTS);
+        let ev_len = std::fs::metadata(&ev).map_or(0, |m| m.len());
+        if sn.version != 1 || ev_len < sn.events_len {
+            return Err("events.jsonl is shorter than the saved index".into());
+        }
+        let scratch = self.dir.clone();
+        let ledger = LogIndex::restore(&d, sn.size, sn.tip, write, &scratch)?;
+        if ledger.try_root_at(sn.size)? != sn.root
+            || ledger.try_rfc6962_root_at(sn.size)? != sn.rfc6962_root
+        {
+            return Err("the saved index's trees do not match its roots".into());
+        }
+        let offsets = Spill::restore(&d.join(Self::OFFSETS), sn.size, write, &scratch)?;
+        let seen = Seen::restore(
+            &d.join(Self::SEEN_BLOCKS),
+            &d.join(Self::SEEN_DIR),
+            sn.seen,
+            write,
+            &scratch,
+        )?;
+        if let Some(last) = sn.size.checked_sub(1) {
+            let at = u64::from_be_bytes(offsets.get(last)?);
+            let line = read_line_at(&ev, at, MAX_LINE)?;
+            let rec: Record = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+            if at + line.len() as u64 + 1 != sn.events_len
+                || Event::from(&rec.event).leaf_hash() != ledger.try_leaf(last)?
+            {
+                return Err("events.jsonl does not hold the saved index's last event".into());
+            }
+        } else if sn.events_len != 0 {
+            return Err("an empty saved index past the start of events.jsonl".into());
+        }
+        self.ledger = ledger;
+        self.offsets = offsets;
+        self.tracker = sn.tracker;
+        self.tracker.seen = seen;
+        self.tips_at = sn.tips_at.into_iter().collect();
+        self.seq_anomalies = sn.seq_anomalies;
+        self.replay_problems = sn.replay_problems;
+        self.touched = sn.touched.into_iter().collect();
+        self.events_len = sn.events_len;
+        self.tiles_saved = sn.size / crate::spill::CHUNK;
+        self.from_snapshot = sn.size;
+        self.saved_at = sn.size;
+        self.unchecked = sn.size;
+        self.index = write.then_some(d);
+        Ok(())
     }
 
     /// What the admission rules say about every stored event, with every
@@ -1667,8 +1944,18 @@ impl Store {
     }
 
     /// Logged event `i`, read back from events.jsonl.
+    /// It must be the event the log's tree holds: an event changed on disk
+    /// after it was logged is an error, never served.
     fn read_record(&self, i: usize) -> Result<Record, String> {
-        read_record(&self.dir, &self.offsets, i)
+        let r = read_record(&self.dir, &self.offsets, i)?;
+        if Event::from(&r.event).leaf_hash() != self.ledger.try_leaf(i)? {
+            return Err(format!(
+                "event {i} in {} is not the event the log holds there (changed after it was \
+                 logged?): run verify-store",
+                Self::EVENTS
+            ));
+        }
+        Ok(r)
     }
 
     /// Digest of logged event `i` as stored (for re-send detection).
@@ -2139,6 +2426,9 @@ impl Store {
             self.c2sp_checkpoints.push(c2);
         }
         self.note_replayed();
+        if self.ledger.size() - self.saved_at >= self.save_every {
+            let _ = self.save_snapshot();
+        }
         Ok(sc)
     }
 
@@ -2545,7 +2835,7 @@ impl Store {
     /// Key rotations: keys.json holds the key in force, and each rotation is
     /// covered by its handover checkpoint (the old key's last) once the new
     /// key has signed anything.
-    fn verify_rotations(&self, schedule: &KeySchedule, r: &mut StoreReport) {
+    fn verify_rotations(&self, ev: &Store, schedule: &KeySchedule, r: &mut StoreReport) {
         let pending = self.dir.join(Self::NEXT_KEYS).exists();
         if schedule.current() != self.key_id() {
             if pending {
@@ -2565,7 +2855,7 @@ impl Store {
                     .into(),
             );
         }
-        for (idx, w) in &self.tracker.rotations {
+        for (idx, w) in &ev.tracker.rotations {
             let h = w.handover_counter;
             if !self.checkpoints.iter().any(|c| c.checkpoint.counter > h) {
                 continue; // the new key has not signed yet
@@ -2585,23 +2875,56 @@ impl Store {
     /// Check the whole store: every record against the admission rules,
     /// every checkpoint's signatures, key, prefix root and chain tip, the
     /// progression between consecutive checkpoints, and every cosignature.
+    /// A store opened from its saved index is read again in full for this,
+    /// and the saved index must match what that finds.
     pub fn verify(&self) -> StoreReport {
+        if self.from_snapshot == 0 {
+            return self.verify_with(self);
+        }
+        let full = match Self::open_with(&self.dir, None, false) {
+            Ok(full) => full,
+            Err(e) => {
+                return StoreReport {
+                    problems: vec![format!("reading the whole store: {e}")],
+                    ..Default::default()
+                }
+            }
+        };
+        let mut r = self.verify_with(&full);
+        let n = self.ledger.size();
+        let differs = full.ledger.size() < n
+            || full.ledger.try_root_at(n) != self.ledger.try_root_at(n)
+            || full.ledger.try_rfc6962_root_at(n) != self.ledger.try_rfc6962_root_at(n);
+        if differs {
+            r.problems.push(format!(
+                "the saved index ({}/) does not match {}: logged events were changed, \
+                 removed or reordered",
+                Self::INDEX,
+                Self::EVENTS
+            ));
+        }
+        r
+    }
+
+    /// [`Store::verify`] of this store's keys and files, with what `ev` (this
+    /// store, or one that read the whole log) found in the events.
+    fn verify_with(&self, ev: &Store) -> StoreReport {
         let mut r = StoreReport {
-            events: self.ledger.size(),
+            events: ev.ledger.size(),
             checkpoints: self.checkpoints.len(),
             ..Default::default()
         };
-        r.problems.extend(self.admission_problems());
+        r.problems.extend(ev.admission_problems());
         r.warnings.extend(self.torn.iter().cloned());
-        r.warnings.extend(self.decoy_notes.iter().cloned());
-        r.warnings.extend(self.owed.values().map(|a| {
+        r.warnings.extend(ev.decoy_notes.iter().cloned());
+        r.warnings.extend(ev.owed.values().map(|a| {
             format!(
                 "event {} touches a decoy ({}) and no alert was logged",
                 a.log.event, a.name
             )
         }));
-        let entries = self.ledger.size();
-        let schedule = self.schedule();
+        let entries = ev.ledger.size();
+        let schedule = ev.schedule();
         let mut prev: Option<Checkpoint> = None;
         for sc in &self.checkpoints {
             let c = sc.checkpoint.counter;
@@ -2619,14 +2942,14 @@ impl Store {
             }
             match usize::try_from(cp.size) {
                 Ok(n) if n <= entries => {
-                    let root = self.ledger.try_root_at(n);
+                    let root = ev.ledger.try_root_at(n);
                     if let Err(e) = &root {
                         r.problems.push(format!("checkpoint {c}: {e}"));
                     } else if root != Ok(cp.root) {
                         r.problems.push(format!(
                             "checkpoint {c}: the first {n} stored events do not match its root (events edited, removed or reordered)"
                         ));
-                    } else if self.tips_at.get(&n) != Some(&cp.chain_tip) {
+                    } else if ev.tips_at.get(&n) != Some(&cp.chain_tip) {
                         r.problems
                             .push(format!("checkpoint {c}: chain tip does not match"));
                     }
@@ -2656,8 +2979,8 @@ impl Store {
             }
             prev = Some(cp);
         }
-        self.verify_rotations(&schedule, &mut r);
-        self.verify_c2sp(&mut r);
+        self.verify_rotations(ev, &schedule, &mut r);
+        self.verify_c2sp(ev, &mut r);
         for a in &self.anchors {
             if !self
                 .checkpoints
@@ -2692,7 +3015,7 @@ impl Store {
                 ));
             }
         }
-        for a in &self.seq_anomalies {
+        for a in &ev.seq_anomalies {
             let what = match a.kind {
                 SeqAnomalyKind::Gap => "gap (events missing before they were logged)",
                 SeqAnomalyKind::Duplicate => "duplicate",
@@ -2704,10 +3027,10 @@ impl Store {
             ));
         }
         let covered = prev.as_ref().map_or(0, |p| p.size);
-        if (self.ledger.size() as u64) > covered {
+        if (ev.ledger.size() as u64) > covered {
             r.warnings.push(format!(
                 "{} event(s) not yet covered by a checkpoint",
-                self.ledger.size() as u64 - covered
+                ev.ledger.size() as u64 - covered
             ));
         }
         r
@@ -2719,7 +3042,7 @@ impl Store {
     /// name the log's origin, match the MNZ-1996 checkpoint it was signed
     /// with (same size), and have the RFC 6962 root of exactly the stored
     /// events it covers; sizes never decrease.
-    fn verify_c2sp(&self, r: &mut StoreReport) {
+    fn verify_c2sp(&self, ev: &Store, r: &mut StoreReport) {
         if self.c2sp_checkpoints.is_empty() {
             return;
         }
@@ -2735,7 +3058,7 @@ impl Store {
             return;
         };
         let origin = &vkeys[0].name;
-        let entries = self.ledger.size();
+        let entries = ev.ledger.size();
         let mut prev: Option<(u64, u64)> = None; // (counter, size)
         for c2 in &self.c2sp_checkpoints {
             let c = c2.counter;
@@ -2768,7 +3091,7 @@ impl Store {
             }
             match usize::try_from(cp.size) {
                 Ok(n) if n <= entries => {
-                    let root = self.ledger.try_rfc6962_root_at(n);
+                    let root = ev.ledger.try_rfc6962_root_at(n);
                     if let Err(e) = &root {
                         r.problems.push(format!("C2SP checkpoint {c}: {e}"));
                     } else if root != Ok(cp.root) {
@@ -3989,6 +4312,13 @@ mod tests {
         d
     }
 
+    /// Open without the saved index: the whole log is read, as when there
+    /// is none (the `replayed.json` note is about such openings).
+    fn open_full(d: &Path, write: bool) -> Result<Store, String> {
+        let lock = write.then(|| Lock::acquire(d).unwrap());
+        Store::open_with(d, lock, false)
+    }
+
     /// Replace `from` by `to` in line `n` of a store's file.
     fn edit_line(d: &Path, file: &str, n: usize, from: &str, to: &str) {
         let text = std::fs::read_to_string(d.join(file)).unwrap();
@@ -4004,18 +4334,18 @@ mod tests {
         let d = checked_store("note", &seed);
         let note = d.join(Store::REPLAYED);
         // all four events are covered: their signatures are not checked again
-        let mut s = Store::open(&d, true).unwrap();
+        let mut s = open_full(&d, true).unwrap();
         assert_eq!((s.unchecked, s.ledger.size()), (4, 4));
         // later ones are
         accepted(&mut s, &seed, 3);
         drop(s);
-        let s = Store::open(&d, false).unwrap();
+        let s = open_full(&d, false).unwrap();
         assert_eq!((s.unchecked, s.ledger.size()), (4, 5));
         assert!(s.verify().problems.is_empty());
         // the state is the one a full check gives
         let hosts = s.tracker.hosts.clone();
         std::fs::remove_file(&note).unwrap();
-        let full = Store::open(&d, false).unwrap();
+        let full = open_full(&d, false).unwrap();
         assert_eq!(full.unchecked, 0);
         assert_eq!(full.ledger.root(), s.ledger.root());
         assert_eq!(full.tips_at, s.tips_at);
@@ -4032,7 +4362,7 @@ mod tests {
         let d = checked_store("note-bad", &[5; 32]);
         let file = d.join(Store::REPLAYED);
         let genuine = std::fs::read_to_string(&file).unwrap();
-        let unchecked = || Store::open(&d, false).unwrap().unchecked;
+        let unchecked = || open_full(&d, false).unwrap().unchecked;
         assert_eq!(unchecked(), 4);
         let mut v: serde_json::Value = serde_json::from_str(&genuine).unwrap();
         // not signed for this size or root, another version, not a note
@@ -4053,7 +4383,7 @@ mod tests {
         let events = std::fs::read_to_string(&ev).unwrap();
         let three: String = events.split_inclusive('\n').take(3).collect();
         std::fs::write(&ev, three).unwrap();
-        let s = Store::open(&d, false).unwrap();
+        let s = open_full(&d, false).unwrap();
         assert_eq!((s.unchecked, s.ledger.size()), (0, 3));
         assert_eq!(s.tracker.seen.entries().len(), 2);
         std::fs::write(&ev, events).unwrap();
@@ -4064,7 +4394,7 @@ mod tests {
             "\"payload\":\"x\"",
             "\"payload\":\"y\"",
         );
-        let s = Store::open(&d, false).unwrap();
+        let s = open_full(&d, false).unwrap();
         assert_eq!((s.unchecked, s.ledger.size()), (0, 4));
         assert_eq!(s.replay_problems.len(), 1, "{:?}", s.replay_problems);
         assert!(s.replay_problems[0].contains("does not verify"));
@@ -4078,13 +4408,13 @@ mod tests {
         let rec: Record = serde_json::from_str(text.lines().nth(2).unwrap()).unwrap();
         let sig = rec.auth.unwrap().sig;
         edit_line(&d, Store::EVENTS, 2, &sig, &"0".repeat(128));
-        let s = Store::open(&d, false).unwrap();
+        let s = open_full(&d, false).unwrap();
         assert_eq!((s.unchecked, s.replay_problems.len()), (4, 0));
         let fast = s.verify().problems;
         assert_eq!(fast.len(), 1, "{fast:?}");
         assert!(fast[0].starts_with("event 2 ") && fast[0].contains("does not verify"));
         std::fs::remove_file(d.join(Store::REPLAYED)).unwrap();
-        assert_eq!(Store::open(&d, false).unwrap().verify().problems, fast);
+        assert_eq!(open_full(&d, false).unwrap().verify().problems, fast);
         // events removed while a store is open
         std::fs::write(d.join(Store::EVENTS), "").unwrap();
         assert!(s.verify().problems[0].contains("changed while"));
@@ -4113,13 +4443,13 @@ mod tests {
             &serde_json::to_string(&rec).unwrap(),
         )
         .unwrap();
-        let mut s = Store::open(&d, true).unwrap();
+        let mut s = open_full(&d, true).unwrap();
         assert_eq!(s.replay_problems.len(), 1);
         s.checkpoint().unwrap();
         drop(s);
         // no note covers the forged event, so it is found every time
         assert_eq!(std::fs::read(d.join(Store::REPLAYED)).unwrap(), note);
-        let s = Store::open(&d, false).unwrap();
+        let s = open_full(&d, false).unwrap();
         // nor does a note of the right size and root by any other key
         let (size, root) = (s.ledger.size() as u64, s.ledger.root());
         let other = HybridCheckpointSigner::from_seeds(&thief, &thief);
@@ -4131,10 +4461,10 @@ mod tests {
         };
         let forged = serde_json::to_string(&forged).unwrap();
         std::fs::write(d.join(Store::REPLAYED), forged).unwrap();
-        let s = Store::open(&d, false).unwrap();
+        let s = open_full(&d, false).unwrap();
         assert_eq!((s.unchecked, s.replay_problems.len()), (0, 1));
         std::fs::write(d.join(Store::REPLAYED), note).unwrap();
-        let mut s = Store::open(&d, true).unwrap();
+        let mut s = open_full(&d, true).unwrap();
         assert_eq!((s.unchecked, s.replay_problems.len()), (4, 1));
         assert_eq!(s.verify().problems.len(), 1);
         let stolen = s.submit(&signed_line(&thief, 1, 4, "log.line", "x"), true);
@@ -4362,6 +4692,291 @@ mod tests {
         let r = Store::open(&d, false).unwrap().verify();
         assert!(r.problems.is_empty(), "{:?}", r.problems);
         assert_eq!((r.events, r.checkpoints), (n, 2));
+    }
+
+    /// An event of host `h` (several hosts, so the re-send index has many).
+    fn of_host(h: u64, seq: u64) -> String {
+        format!(
+            "{{\"version\":1,\"tenant_id\":\"t\",\"host_id\":\"h{h}\",\"seq_no\":{seq},\
+             \"agent_time\":1,\"type\":\"x\",\"severity\":\"info\",\"payload\":\"p{seq}\"}}"
+        )
+    }
+
+    /// The state opening built, compared with what reading everything gives.
+    fn same_as_full(s: &Store) {
+        let full = open_full(&s.dir, false).unwrap();
+        let n = full.ledger.size();
+        assert_eq!(s.ledger.size(), n);
+        assert_eq!(s.ledger.try_root_at(n), full.ledger.try_root_at(n));
+        assert_eq!(
+            s.ledger.try_rfc6962_root_at(n),
+            full.ledger.try_rfc6962_root_at(n)
+        );
+        assert_eq!(s.ledger.chain_tip(), full.ledger.chain_tip());
+        assert_eq!(s.events_len, full.events_len);
+        assert_eq!(s.tips_at, full.tips_at);
+        assert_eq!(s.offsets.read(0, n), full.offsets.read(0, n));
+        assert_eq!(s.tracker.seen.entries(), full.tracker.seen.entries());
+        let t = (&s.tracker, &full.tracker);
+        assert_eq!(t.0.hosts, t.1.hosts);
+        assert_eq!(t.0.last, t.1.last);
+        assert_eq!(t.0.last_seen, t.1.last_seen);
+        assert_eq!(t.0.host_ids, t.1.host_ids);
+        assert_eq!(t.0.revoked, t.1.revoked);
+        assert_eq!(t.0.keys_used, t.1.keys_used);
+        assert_eq!(t.0.ledger_seq, t.1.ledger_seq);
+        assert_eq!(t.0.schedule, t.1.schedule);
+        assert_eq!(t.0.rotations, t.1.rotations);
+        assert_eq!(s.seq_anomalies, full.seq_anomalies);
+        assert_eq!(s.replay_problems, full.replay_problems);
+        for i in [0, n / 2, n - 1] {
+            let json = |s: &Store| serde_json::to_string(&s.read_record(i).unwrap()).unwrap();
+            assert_eq!(json(s), json(&full));
+        }
+    }
+
+    /// A store of several hosts, with gaps, a replay, more than one tile and
+    /// checkpoints; returns it open for writing.
+    fn indexed_store(name: &str) -> Store {
+        let d = tmpdir(name);
+        Store::init(&d).unwrap();
+        Store::c2sp_init(&d, "mnz.example/test-log", None).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        s.save_every = 1; // at every checkpoint
+        for k in 0..300u64 {
+            for h in 0..3 {
+                let seq = if h == 2 { 2 * k } else { k };
+                s.submit(&of_host(h, seq), false).unwrap();
+            }
+            if k == 100 {
+                s.submit(&of_host(0, 50), false).unwrap(); // a replay
+                s.checkpoint().unwrap();
+            }
+        }
+        s.checkpoint().unwrap();
+        s
+    }
+
+    #[test]
+    fn opening_starts_from_the_saved_index() {
+        let mut s = indexed_store("index");
+        let d = s.dir.clone();
+        let n = s.ledger.size();
+        // more after the last saved index, never saved (as in a crash):
+        // read on opening
+        for k in 300..400u64 {
+            s.submit(&of_host(1, k), false).unwrap();
+        }
+        s.index = None;
+        drop(s);
+        let r = Store::open(&d, false).unwrap();
+        assert_eq!(r.from_snapshot, n);
+        same_as_full(&r);
+        assert!(r.verify().problems.is_empty(), "{:?}", r.verify().problems);
+        // a re-send of an early event is still known
+        let mut w = Store::open(&d, true).unwrap();
+        assert_eq!(w.from_snapshot, n);
+        same_as_full(&w);
+        assert_eq!(
+            w.submit(&of_host(0, 3), false).unwrap(),
+            Outcome::AlreadyLogged
+        );
+        assert!(matches!(
+            w.submit(&of_host(0, 3).replace("p3", "other"), false)
+                .unwrap(),
+            Outcome::Rejected(_)
+        ));
+        drop(w);
+        // the writer saved again when it closed: nothing is left to read
+        let w = Store::open(&d, true).unwrap();
+        assert_eq!(w.from_snapshot, w.ledger.size());
+        same_as_full(&w);
+        assert!(w.verify().problems.is_empty());
+    }
+
+    /// Anything wrong with the saved index: it is not used, and the whole
+    /// log is read instead.
+    #[test]
+    fn a_saved_index_that_does_not_check_out_is_not_used() {
+        let s = indexed_store("index-bad");
+        let d = s.dir.clone();
+        let n = s.ledger.size();
+        drop(s);
+        let idx = d.join(Store::INDEX);
+        let snap = idx.join(Store::SNAPSHOT);
+        let genuine = std::fs::read_to_string(&snap).unwrap();
+        let used = || {
+            let s = Store::open(&d, false).unwrap();
+            same_as_full(&s);
+            s.from_snapshot
+        };
+        assert_eq!(used(), n);
+        let file: SnapshotFile = serde_json::from_str(&genuine).unwrap();
+        // the body changed, or signed by another key
+        let changed = SnapshotFile {
+            body: file
+                .body
+                .replacen("\"ledger_seq\":0", "\"ledger_seq\":1", 1),
+            ..serde_json::from_str(&genuine).unwrap()
+        };
+        assert_ne!(changed.body, file.body);
+        std::fs::write(&snap, serde_json::to_string(&changed).unwrap()).unwrap();
+        assert_eq!(used(), 0);
+        let other = HybridCheckpointSigner::from_seeds(&[7; 32], &[7; 32]);
+        let sig = other.sign_snapshot(&sha3(&[file.body.as_bytes()])).unwrap();
+        let forged = SnapshotFile {
+            mldsa_sig: to_hex(&sig),
+            ..serde_json::from_str(&genuine).unwrap()
+        };
+        std::fs::write(&snap, serde_json::to_string(&forged).unwrap()).unwrap();
+        assert_eq!(used(), 0);
+        std::fs::write(&snap, &genuine).unwrap();
+        assert_eq!(used(), n);
+        // its files damaged or cut short
+        for (name, at) in [
+            ("sha3.tiles", 40),
+            ("rfc6962.tiles", 0),
+            ("sha3.leaves", 32 * (n - 1)),
+            ("rfc6962.leaves", 32 * (n - 3)),
+        ] {
+            let f = idx.join(name);
+            let good = std::fs::read(&f).unwrap();
+            let mut bad = good.clone();
+            bad[at] ^= 1;
+            std::fs::write(&f, &bad).unwrap();
+            assert_eq!(used(), 0, "{name}");
+            std::fs::write(&f, &good[..good.len() - 32]).unwrap();
+            assert_eq!(used(), 0, "{name} cut");
+            std::fs::write(&f, &good).unwrap();
+        }
+        let f = idx.join(Store::OFFSETS);
+        let good = std::fs::read(&f).unwrap();
+        let mut bad = good.clone();
+        bad[good.len() - 1] ^= 1;
+        std::fs::write(&f, &bad).unwrap();
+        assert_eq!(used(), 0, "offsets");
+        std::fs::write(&f, &good).unwrap();
+        assert_eq!(used(), n);
+        // events.jsonl cut short, or its last saved event changed
+        let ev = d.join(Store::EVENTS);
+        let events = std::fs::read_to_string(&ev).unwrap();
+        let fewer: String = events.split_inclusive('\n').take(n - 1).collect();
+        std::fs::write(&ev, fewer).unwrap();
+        assert_eq!(used(), 0, "shorter");
+        std::fs::write(&ev, &events).unwrap();
+        edit_line(
+            &d,
+            Store::EVENTS,
+            n - 1,
+            "\"payload\":\"p",
+            "\"payload\":\"q",
+        );
+        assert_eq!(used(), 0, "last changed");
+        std::fs::write(&ev, &events).unwrap();
+        assert_eq!(used(), n);
+        // the writer that read everything saves a good one again
+        std::fs::remove_file(&snap).unwrap();
+        drop(Store::open(&d, true).unwrap());
+        assert_eq!(used(), n);
+    }
+
+    /// The index is saved by a checkpoint once `save_every` events are new,
+    /// and when the writer closes; not by a store given up for a new one.
+    #[test]
+    fn the_index_is_saved_now_and_then_and_on_closing() {
+        let d = tmpdir("index-when");
+        Store::init(&d).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        s.save_every = 10;
+        let mut seq = 0;
+        let mut add = |s: &mut Store, n: usize| {
+            for _ in 0..n {
+                s.submit(&of_host(0, seq), false).unwrap();
+                seq += 1;
+            }
+            s.checkpoint().unwrap();
+        };
+        add(&mut s, 5);
+        assert_eq!(s.saved_at, 0);
+        add(&mut s, 5);
+        assert_eq!(s.saved_at, 10);
+        add(&mut s, 3);
+        assert_eq!(s.saved_at, 10);
+        // a failed batch: the store is opened again, the old one saves nothing
+        s.begin_batch().unwrap();
+        s.submit(&of_host(0, seq), false).unwrap();
+        s.broken = Some("test".into());
+        s.reopen().unwrap();
+        assert_eq!((s.from_snapshot, s.ledger.size()), (10, 14));
+        drop(s);
+        let s = Store::open(&d, false).unwrap();
+        assert_eq!(s.from_snapshot, 14);
+        same_as_full(&s);
+    }
+
+    /// An event changed in events.jsonl after the index was saved: opening
+    /// does not read it, but it is never served, and verify finds it.
+    #[test]
+    fn an_event_changed_after_it_was_saved_is_never_served() {
+        let s = indexed_store("index-edit");
+        let d = s.dir.clone();
+        let n = s.ledger.size();
+        drop(s);
+        edit_line(&d, Store::EVENTS, 10, "\"payload\":\"p", "\"payload\":\"q");
+        let s = Store::open(&d, false).unwrap();
+        assert_eq!(s.from_snapshot, n);
+        let e = s.prove(None, Some(10), None).err().unwrap();
+        assert!(e.contains("not the event the log holds"), "{e}");
+        assert!(s.prove(None, Some(11), None).is_ok());
+        let p = s.verify().problems;
+        assert!(p.iter().any(|x| x.contains("saved index")), "{p:?}");
+        assert!(
+            p.iter().any(|x| x.contains("do not match its root")),
+            "{p:?}"
+        );
+    }
+
+    /// A reader starts from the writer's saved index, never writes to its
+    /// files, and goes on with what the writer adds.
+    #[test]
+    fn readers_never_write_the_writers_index() {
+        let mut w = indexed_store("index-readers");
+        let d = w.dir.clone();
+        let idx = d.join(Store::INDEX);
+        let files = || -> Vec<(String, Vec<u8>)> {
+            let mut v: Vec<_> = std::fs::read_dir(&idx)
+                .unwrap()
+                .map(|e| e.unwrap())
+                .map(|e| {
+                    (
+                        e.file_name().into_string().unwrap(),
+                        std::fs::read(e.path()).unwrap(),
+                    )
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        let mut r = Store::open(&d, false).unwrap();
+        assert!(r.from_snapshot > 0);
+        let before = files();
+        for k in 300..700u64 {
+            w.submit(&of_host(0, k), false).unwrap();
+        }
+        let at_writer = files();
+        r.refresh().unwrap();
+        assert_eq!(files(), at_writer, "the reader wrote");
+        same_as_full(&r);
+        assert_ne!(before, at_writer);
+        // the writer opened again cuts back to its saved index and goes on
+        drop(w);
+        let mut w = Store::open(&d, true).unwrap();
+        w.submit(&of_host(0, 700), false).unwrap();
+        w.checkpoint().unwrap();
+        r.refresh().unwrap();
+        same_as_full(&r);
+        same_as_full(&w);
+        assert!(r.verify().problems.is_empty());
     }
 
     /// Events written in one batch are judged one after another as usual,

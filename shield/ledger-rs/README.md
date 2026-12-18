@@ -157,18 +157,17 @@ Measured on a 2015 laptop (Intel i5-5200U, 2 cores, 8 GB):
 - **Memory does not grow with the log** (5 MB at 1 million events, also
   with signed events). Events stay in `events.jsonl`. The trees, each
   event's file offset and the re-send index (which event first used each
-  host's sequence number) go to scratch files in the store's directory in
-  blocks of 256 tree leaves or 32 index entries; memory holds the tree
-  levels above them (one node per 256 events) and the newest unfinished
-  blocks, about 1 KB per host. A tree node below that level is hashed
-  again from at most 128 leaves read from disk, so proofs take 0.2-0.5 ms
-  instead of 0.1. The scratch files are removed from the directory as soon
-  as they are created, so they are never left behind or shared: each open
-  store has its own (about 88 bytes per event on disk while it is open) and
-  rebuilds them from `events.jsonl` when it opens. A store that cannot
-  create files in its directory (a reader without write access) uses the
-  system's temporary directory, and failing that memory. Before: 185 bytes
-  per event in memory, and before that 1.4 KB.
+  host's sequence number) go to files in blocks of 256 tree leaves or 32
+  index entries; memory holds the tree levels above them (one node per 256
+  events) and the newest unfinished blocks, about 1 KB per host. A tree
+  node below that level is hashed again from the 256 leaves of its tile,
+  read from disk and checked against the tile's root, so proofs take
+  0.3-0.9 ms instead of 0.1. The writer keeps these files in `index/`
+  (about 88 bytes per event); readers read them and put what they add
+  themselves in scratch files, which are removed from the directory as soon
+  as they are created (a reader that cannot create files in the store's
+  directory uses the system's temporary directory, and failing that
+  memory). Before: 185 bytes per event in memory, and before that 1.4 KB.
 - **Writes:** about 1,500 events a second on this laptop's SATA SSD with
   an fsync per event. Written in batches with one fsync each (group
   commit, as `mnz-ingest` and `mnz-ledger append` do), about 29,500 a
@@ -176,18 +175,30 @@ Measured on a 2015 laptop (Intel i5-5200U, 2 cores, 8 GB):
   With agent signatures to check, about 950 one by one and 4,200 in
   batches, where checking the signatures is then the limit
   (`BATCH=256 SIGNED=1 cargo run --release --example scale`).
-- **Opening** reads, hashes and re-judges every stored event, but checks
-  each agent signature only once. With each checkpoint the log signs a note
-  of how many events it has fully checked (`replayed.json`); the next start
-  skips the signatures of those events if their root is the one in the note.
-  200,000 signed events open in 3.4 s (about 17 s per million); without the
-  note, 33 s. A missing, damaged or foreign note only means that everything
-  is checked again, and no note is written while a stored event fails the
-  checks. `verify-store` never relies on it: it always checks every
-  signature (28 s for those 200,000 events).
+- **Opening takes milliseconds** (13 ms at 1 million events, 3 ms at
+  200,000 signed; it was 15 s and 3.4 s): it starts from the saved index
+  and reads only the events logged after it. The writer saves the index
+  (`index/snapshot.json`, signed with the log's ML-DSA key, and the files
+  beside it) when it opens, when it closes, and with a checkpoint once
+  65,536 events are new, so opening after a crash reads at most about that
+  many (about a second). A checkpoint that saves takes about 35-60 ms on a
+  SATA SSD, mostly syncing files; the others still take 5-9 ms. The saved
+  index is used only if its signature, its roots (which cover every tile
+  read) and the last event it covers in `events.jsonl` all check out;
+  otherwise the whole log is read, as before.
+- **What opening no longer checks:** an edit to an event older than the
+  saved index is not looked for when the store opens. Every event the store
+  reads is checked against its leaf in the tree, so a changed event is
+  refused, never served, and `verify-store` always reads and checks the
+  whole log (and says so if the saved index does not match it). A full
+  read checks each agent signature only once: with each checkpoint the log
+  signs a note of how many events it has fully checked (`replayed.json`),
+  and the next full read skips their signatures if their root is the one in
+  the note. `verify-store` never relies on either: 20 s for 1 million
+  events, 32 s for 200,000 signed ones.
 - **On disk:** 381 bytes per event, 536 with agent signatures.
 
-Not yet done: opening without reading every event.
+Not yet done: archiving or deleting old events (retention).
 
 ## Dependency policy
 
@@ -311,7 +322,9 @@ opened again, so a batch is kept whole or not at all. When that happens,
 `mnz-ledger append` stops with exit code 2 and names the last input line
 that is stored, so the lines after it can be sent again. Nothing is rewritten in place; one writer at a time (OS file lock,
 released automatically if the process dies). A line cut off by a crash is
-removed on the next write and the repair is itself logged.
+removed on the next write and the repair is itself logged. The writer's
+saved index is in `index/` (see "Scale"); deleting that directory is
+safe: the store is then read in full and the index made again.
 
 Admission rules, applied when an event arrives and re-checked by
 `verify-store`:
@@ -808,10 +821,9 @@ networks. That is an operational step; the protocol is ready for it.
 - A flood of junk input grows the log (each rejection is logged).
   `mnz-ingest` rate-limits and closes noisy connections; `mnz-ledger append`
   (local, trusted input) does not.
-- Opening a store replays the whole log (about 15 s per million events,
-  17 s signed), and while it is open its scratch indexes take about 88
-  bytes per event on disk. Fine for millions of events, not yet for
-  billions.
+- The saved index takes about 88 bytes per event on disk, and
+  `verify-store` reads the whole log (about 20 s per million events).
+  Nothing is archived or deleted yet: disk grows with the log.
 
 ## Status
 

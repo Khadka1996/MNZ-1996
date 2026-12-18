@@ -10,6 +10,7 @@
 //! a plain map.
 
 use crate::spill::Spill;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -30,16 +31,91 @@ struct Host {
 #[derive(Default)]
 pub(crate) struct Seen {
     blocks: Spill<BLOCK>,
+    /// whose each block is, and its first sequence number (host, seq), so
+    /// that the hosts' lists can be rebuilt from a saved index
+    dir: Spill<12>,
     hosts: HashMap<u32, Host>,
     odd: HashMap<(u32, u64), usize>,
+}
+
+/// A host's unfinished block and last seq: (host, pairs, last).
+type HostSaved = (u32, Vec<(u64, u64)>, Option<u64>);
+
+/// What [`Seen`] keeps in memory only, for a saved index; the full blocks
+/// are in its files.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SeenSaved {
+    blocks: usize,
+    hosts: Vec<HostSaved>,
+    odd: Vec<((u32, u64), usize)>,
 }
 
 impl Seen {
     pub(crate) fn on_disk(dir: &Path) -> Self {
         Self {
             blocks: Spill::on_disk(dir).unwrap_or_default(),
+            dir: Spill::on_disk(dir).unwrap_or_default(),
             ..Self::default()
         }
+    }
+
+    /// An empty index kept in the files `blocks` and `dir`.
+    pub(crate) fn create(blocks: &Path, dir: &Path) -> Result<Self, String> {
+        Ok(Self {
+            blocks: Spill::create(blocks)?,
+            dir: Spill::create(dir)?,
+            ..Self::default()
+        })
+    }
+
+    /// Write the blocks to their files and return the rest.
+    pub(crate) fn save(&self) -> Result<SeenSaved, String> {
+        let blocks = self.blocks.save()?;
+        if self.dir.save()? != blocks {
+            return Err("the re-send index's files differ in length".into());
+        }
+        let mut hosts: Vec<_> = self
+            .hosts
+            .iter()
+            .map(|(h, x)| (*h, x.tail.clone(), x.last))
+            .collect();
+        hosts.sort_unstable_by_key(|h| h.0);
+        let mut odd: Vec<_> = self.odd.iter().map(|(k, v)| (*k, *v)).collect();
+        odd.sort_unstable();
+        Ok(SeenSaved { blocks, hosts, odd })
+    }
+
+    /// The index saved by [`Seen::save`] (see [`Spill::restore`] for
+    /// `write` and `scratch`).
+    pub(crate) fn restore(
+        blocks: &Path,
+        dir: &Path,
+        saved: SeenSaved,
+        write: bool,
+        scratch: &Path,
+    ) -> Result<Self, String> {
+        let mut s = Self {
+            blocks: Spill::restore(blocks, saved.blocks, write, scratch)?,
+            dir: Spill::restore(dir, saved.blocks, write, scratch)?,
+            ..Self::default()
+        };
+        for (k, e) in s.dir.read(0, saved.blocks)?.iter().enumerate() {
+            let h = u32::from_be_bytes(e[..4].try_into().expect("4 bytes"));
+            let first = u64::from_be_bytes(e[4..].try_into().expect("8 bytes"));
+            let host = s.hosts.entry(h).or_default();
+            host.firsts.push(first);
+            host.blocks.push(k as u64);
+        }
+        for (h, tail, last) in saved.hosts {
+            if tail.len() >= PER {
+                return Err("a saved unfinished block is full".into());
+            }
+            let host = s.hosts.entry(h).or_default();
+            (host.tail, host.last) = (tail, last);
+        }
+        s.odd = saved.odd.into_iter().collect();
+        Ok(s)
     }
 
     /// Record that host `h` logged `seq` as event `index`, unless it
@@ -62,9 +138,14 @@ impl Seen {
             }
             host.firsts.push(host.tail[0].0);
             host.blocks.push(self.blocks.len() as u64);
+            let mut d = [0u8; 12];
+            d[..4].copy_from_slice(&h.to_be_bytes());
+            d[4..].copy_from_slice(&host.tail[0].0.to_be_bytes());
             host.tail.clear();
             self.blocks.push(b);
             self.blocks.spill();
+            self.dir.push(d);
+            self.dir.spill();
         }
     }
 
@@ -161,6 +242,22 @@ mod tests {
         let mut all: Vec<_> = want.into_iter().collect();
         all.sort_unstable();
         assert_eq!(s.entries(), all);
+        // saved and restored, by a reader and by the writer
+        let saved = dir.join("saved");
+        std::fs::create_dir_all(&saved).unwrap();
+        let (bp, dp) = (saved.join("blocks"), saved.join("dir"));
+        let mut w = Seen::create(&bp, &dp).unwrap();
+        let mut pairs: Vec<_> = s.entries();
+        pairs.sort_by_key(|&(_, i)| i);
+        for &((h, seq), i) in &pairs {
+            w.insert(h, seq, i);
+        }
+        let state = serde_json::to_string(&w.save().unwrap()).unwrap();
+        for write in [false, true] {
+            let r = Seen::restore(&bp, &dp, serde_json::from_str(&state).unwrap(), write, &dir)
+                .unwrap();
+            assert_eq!(r.entries(), s.entries(), "write {write}");
+        }
         // 12,000 pairs in order: all but the newest 256 blocks are on disk
         assert!(s.blocks.spilled() >= 256);
         assert!(

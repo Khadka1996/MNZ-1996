@@ -17,6 +17,7 @@ use crate::spill::{Spill, CHUNK};
 use crate::{largest_pow2_below, Hash, TreeHash};
 use std::marker::PhantomData;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 /// Levels below this one are kept in memory only for the leaves not yet
 /// in the file; a node there is recomputed from at most 2^LOW leaves.
@@ -28,14 +29,24 @@ pub(crate) struct Tree<T: TreeHash> {
     /// `up[l - 1]` holds level `l`; below [`LOW`] only the nodes over
     /// leaves still in memory: from index `leaves.spilled() >> l`
     up: Vec<Vec<Hash>>,
+    /// levels `0..LOW` of the tiles last read from a file (already checked
+    /// against their roots): a proof asks for several nodes of one tile
+    cache: Mutex<Vec<(usize, TileLevels)>>,
     _t: PhantomData<T>,
 }
+
+/// Levels `0..LOW` of one tile, shared with whoever asked for them.
+type TileLevels = Arc<Vec<Vec<Hash>>>;
+
+/// Tiles kept in [`Tree::cache`]: a consistency proof touches two.
+const CACHED: usize = 2;
 
 impl<T: TreeHash> Default for Tree<T> {
     fn default() -> Self {
         Self {
             leaves: Spill::default(),
             up: Vec::new(),
+            cache: Mutex::default(),
             _t: PhantomData,
         }
     }
@@ -122,6 +133,11 @@ impl<T: TreeHash> Tree<T> {
 
     /// Node `k` of `level`: the root of leaves `k·2^level .. (k+1)·2^level`.
     fn node(&self, level: usize, k: usize) -> Result<Hash, String> {
+        if level < LOW && k < self.base(level) {
+            // over leaves in a file
+            let t = (k << level) / CHUNK;
+            return Ok(self.tile(t)?[level][k - t * (CHUNK >> level)]);
+        }
         if level == 0 {
             return self.leaves.get(k);
         }
@@ -134,8 +150,44 @@ impl<T: TreeHash> Tree<T> {
                 .copied()
                 .ok_or_else(|| format!("no node {k} at level {level}"));
         }
-        // over leaves in the file: hash them up again
-        let mut v = self.leaves.read(k << level, (k + 1) << level)?;
+        unreachable!("a node below LOW over leaves in a file is taken from its tile")
+    }
+
+    /// Levels `0..LOW` of complete tile `t`, read from the file, hashed up
+    /// and checked against the tile's root.
+    fn tile(&self, t: usize) -> Result<TileLevels, String> {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, lv)) = cache.iter().find(|(n, _)| *n == t) {
+            return Ok(lv.clone());
+        }
+        let mut lv = vec![self.leaves.read(t * CHUNK, (t + 1) * CHUNK)?];
+        for l in 1..=LOW {
+            let next = lv[l - 1]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[a, b]| T::node(a, b))
+                .collect();
+            lv.push(next);
+        }
+        let root = lv.pop().expect("level LOW");
+        if self.tiles().get(t) != root.first() {
+            return Err(format!(
+                "the store's index is damaged: leaves {}..{} do not match their tile",
+                t * CHUNK,
+                (t + 1) * CHUNK
+            ));
+        }
+        let lv = Arc::new(lv);
+        if cache.len() == CACHED {
+            cache.remove(0);
+        }
+        cache.push((t, lv.clone()));
+        Ok(lv)
+    }
+
+    /// The root of a perfect subtree over these leaves.
+    fn hash_up(mut v: Vec<Hash>) -> Hash {
         while v.len() > 1 {
             v = v
                 .as_chunks::<2>()
@@ -144,15 +196,111 @@ impl<T: TreeHash> Tree<T> {
                 .map(|[l, r]| T::node(l, r))
                 .collect();
         }
-        Ok(v[0])
+        v[0]
+    }
+
+    /// Leaves `lo..hi`. Those read from a file are read a whole tile at a
+    /// time and checked against the tile's root, which is in memory: a
+    /// damaged or edited index file is an error, never a wrong answer.
+    fn leaves_checked(&self, lo: usize, hi: usize) -> Result<Vec<Hash>, String> {
+        let spilled = self.leaves.spilled();
+        if lo >= spilled || lo >= hi {
+            return self.leaves.read(lo, hi);
+        }
+        let a = lo / CHUNK * CHUNK;
+        let b = if hi <= spilled {
+            hi.div_ceil(CHUNK) * CHUNK
+        } else {
+            hi
+        };
+        let v = self.leaves.read(a, b)?;
+        let tiles = self.up.get(LOW - 1).map_or(&[][..], Vec::as_slice);
+        for (t, tile) in v.chunks(CHUNK).enumerate() {
+            let n = a / CHUNK + t;
+            if (n + 1) * CHUNK > spilled {
+                break;
+            }
+            if tiles.get(n) != Some(&Self::hash_up(tile.to_vec())) {
+                return Err(format!(
+                    "the store's index is damaged: leaves {}..{} do not match their tile",
+                    n * CHUNK,
+                    (n + 1) * CHUNK
+                ));
+            }
+        }
+        Ok(v[lo - a..hi - a].to_vec())
     }
 
     /// Nodes `from..to` of `level`.
     pub(crate) fn nodes(&self, level: usize, from: usize, to: usize) -> Result<Vec<Hash>, String> {
         if level == 0 {
-            return self.leaves.read(from, to);
+            return self.leaves_checked(from, to);
         }
         (from..to).map(|k| self.node(level, k)).collect()
+    }
+
+    /// The roots of the complete tiles (level 8), all held in memory.
+    pub(crate) fn tiles(&self) -> &[Hash] {
+        self.up.get(LOW - 1).map_or(&[], Vec::as_slice)
+    }
+
+    #[cfg(feature = "tools")]
+    /// An empty tree whose leaves are kept in the file at `path`.
+    pub(crate) fn create(path: &Path) -> Result<Self, String> {
+        Ok(Self {
+            leaves: Spill::create(path)?,
+            ..Self::default()
+        })
+    }
+
+    #[cfg(feature = "tools")]
+    /// Write the leaves to their file (see [`Spill::save`]).
+    pub(crate) fn save(&self) -> Result<usize, String> {
+        self.leaves.save()
+    }
+
+    #[cfg(feature = "tools")]
+    /// A tree from its restored leaves and the roots of their complete
+    /// tiles; the levels above and the unfinished tile are hashed again.
+    /// Check its root before trusting it.
+    pub(crate) fn restore(leaves: Spill<32>, tiles: Vec<Hash>) -> Result<Self, String> {
+        let full = leaves.len() / CHUNK;
+        if tiles.len() != full || leaves.spilled() != full * CHUNK {
+            return Err("the saved tiles do not match the saved leaves".into());
+        }
+        let mut v: Vec<Hash> = (leaves.spilled()..leaves.len())
+            .filter_map(|i| leaves.held_item(i).copied())
+            .collect();
+        let mut up = Vec::new();
+        for _ in 1..LOW {
+            v = v
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[l, r]| T::node(l, r))
+                .collect();
+            up.push(v.clone());
+        }
+        let mut v = tiles;
+        loop {
+            let next: Vec<Hash> = v
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[l, r]| T::node(l, r))
+                .collect();
+            up.push(v);
+            if next.is_empty() {
+                break;
+            }
+            v = next;
+        }
+        Ok(Self {
+            leaves,
+            up,
+            cache: Mutex::default(),
+            _t: PhantomData,
+        })
     }
 
     /// Merkle Tree Hash of the `n` leaves starting at `lo`.
@@ -354,6 +502,74 @@ mod tests {
                 "level {level}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "tools")]
+    /// A saved tree restored by the writer (which goes on adding leaves)
+    /// or by a reader answers as one never saved; a damaged leaf file
+    /// gives an error, not a wrong proof.
+    #[test]
+    fn a_saved_tree_is_restored_and_checked() {
+        use crate::spill::Spill;
+        let dir = std::env::temp_dir().join(format!("mnz-tree-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("leaves");
+        let leaf = |i: usize| crate::sha3(&[&(i as u32).to_be_bytes()]);
+        let mut mem = Tree::<Sha3Tree>::default();
+        let mut t = Tree::<Sha3Tree>::create(&path).unwrap();
+        let n = 3 * 256 + 77;
+        for i in 0..n {
+            mem.push(leaf(i));
+            t.push(leaf(i));
+        }
+        assert_eq!(t.save().unwrap(), n);
+        let tiles = t.tiles().to_vec();
+        assert_eq!(tiles.len(), 3);
+        drop(t);
+        let same = |t: &Tree<Sha3Tree>, mem: &Tree<Sha3Tree>| {
+            for size in [1, 256, 300, 700, t.len()] {
+                assert_eq!(t.try_root(size).unwrap(), mem.root(size), "root {size}");
+                assert_eq!(
+                    t.try_inclusion_proof(size / 3, size).unwrap(),
+                    mem.inclusion_proof(size / 3, size)
+                );
+                assert_eq!(
+                    t.try_consistency_proof(size / 2, size).unwrap(),
+                    mem.consistency_proof(size / 2, size)
+                );
+            }
+            assert_eq!(t.nodes(0, 0, t.len()).unwrap(), mem.level(0));
+        };
+        let reader = |tiles: Vec<Hash>| {
+            Tree::<Sha3Tree>::restore(Spill::restore(&path, n, false, &dir).unwrap(), tiles)
+        };
+        let r = reader(tiles.clone()).unwrap();
+        same(&r, &mem);
+        assert!(reader(tiles[..2].to_vec()).is_err());
+
+        let mut w =
+            Tree::<Sha3Tree>::restore(Spill::restore(&path, n, true, &dir).unwrap(), tiles.clone())
+                .unwrap();
+        for i in n..n + 600 {
+            mem.push(leaf(i));
+            w.push(leaf(i));
+        }
+        same(&w, &mem);
+
+        // one byte of a leaf in the second tile changed on disk
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[(256 + 5) * 32] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        let r = reader(tiles).unwrap();
+        let e = r.try_inclusion_proof(300, n).unwrap_err();
+        assert!(e.contains("damaged"), "{e}");
+        assert!(r.nodes(0, 256, 512).is_err());
+        assert_eq!(
+            r.try_root(n).unwrap(),
+            mem.root(n),
+            "the root needs no leaf"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

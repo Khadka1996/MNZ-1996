@@ -44,6 +44,7 @@ pub mod keys;
 pub mod net;
 #[cfg(kani)]
 mod proofs;
+#[cfg(feature = "tools")]
 mod seen;
 mod spill;
 #[cfg(feature = "tools")]
@@ -63,6 +64,31 @@ const DOMAIN_EVENT: &[u8] = b"SHIELD-v1-EVENT";
 
 /// A 32-byte SHA3-256 digest.
 pub type Hash = [u8; 32];
+
+/// A map with keys JSON cannot use as names (tuples), written as a list
+/// of (key, value) pairs: `#[serde(with = "pairs")]`.
+#[cfg(feature = "bundle")]
+pub(crate) mod pairs {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::HashMap;
+    use std::hash::Hash;
+
+    pub fn serialize<K: Serialize, V: Serialize, S: Serializer>(
+        m: &HashMap<K, V>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        s.collect_seq(m.iter())
+    }
+
+    pub fn deserialize<'de, K, V, D>(d: D) -> Result<HashMap<K, V>, D::Error>
+    where
+        K: Deserialize<'de> + Eq + Hash,
+        V: Deserialize<'de>,
+        D: Deserializer<'de>,
+    {
+        Ok(Vec::<(K, V)>::deserialize(d)?.into_iter().collect())
+    }
+}
 
 fn sha3(parts: &[&[u8]]) -> Hash {
     let mut h = Sha3_256::new();
@@ -365,6 +391,7 @@ pub fn verify_consistency(
 
 /// What went wrong with a host's sequence numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bundle", derive(serde::Serialize, serde::Deserialize))]
 pub enum SeqAnomalyKind {
     /// seq_no jumped ahead: events are missing (deleted before logging).
     Gap,
@@ -376,6 +403,7 @@ pub enum SeqAnomalyKind {
 
 /// One sequence-number anomaly, located by its position in the log.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bundle", derive(serde::Serialize, serde::Deserialize))]
 pub struct SeqAnomaly {
     pub index: usize,
     pub tenant_id: String,
@@ -430,6 +458,88 @@ impl LogIndex {
         both(dir)
             .or_else(|_| both(&std::env::temp_dir()))
             .unwrap_or_default()
+    }
+
+    /// An empty index whose leaves are kept in files in `dir` (the
+    /// store's saved index, see `store::Snapshot`).
+    #[cfg(feature = "tools")]
+    pub(crate) fn create(dir: &std::path::Path) -> Result<Self, String> {
+        Ok(Self {
+            sha3: tree::Tree::create(&dir.join(Self::SHA3_LEAVES))?,
+            rfc6962: tree::Tree::create(&dir.join(Self::RFC6962_LEAVES))?,
+            tip: genesis_tip(),
+        })
+    }
+
+    #[cfg(feature = "tools")]
+    const SHA3_LEAVES: &'static str = "sha3.leaves";
+    #[cfg(feature = "tools")]
+    const SHA3_TILES: &'static str = "sha3.tiles";
+    #[cfg(feature = "tools")]
+    const RFC6962_LEAVES: &'static str = "rfc6962.leaves";
+    #[cfg(feature = "tools")]
+    const RFC6962_TILES: &'static str = "rfc6962.tiles";
+
+    /// Write both trees to their files in `dir` and sync them: the leaves,
+    /// and the tile roots from number `tiles` on (those before are there).
+    /// Returns how many tile roots the files hold now.
+    #[cfg(feature = "tools")]
+    pub(crate) fn save(&self, dir: &std::path::Path, tiles: usize) -> Result<usize, String> {
+        self.sha3.save()?;
+        self.rfc6962.save()?;
+        for (name, all) in [
+            (Self::SHA3_TILES, self.sha3.tiles()),
+            (Self::RFC6962_TILES, self.rfc6962.tiles()),
+        ] {
+            let path = dir.join(name);
+            let io = |e: std::io::Error| format!("{}: {e}", path.display());
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .map_err(io)?;
+            let new = all.get(tiles..).ok_or("fewer tiles than saved before")?;
+            spill::write_at(&f, &new.concat(), (tiles * 32) as u64).map_err(io)?;
+            f.set_len((all.len() * 32) as u64).map_err(io)?;
+            f.sync_data().map_err(io)?;
+        }
+        Ok(self.sha3.tiles().len())
+    }
+
+    /// The index saved by [`LogIndex::save`] for the first `size` events,
+    /// whose chain tip was `tip`; with `write` it goes on in those files,
+    /// without, new leaves go to scratch files in `scratch`. Check its
+    /// roots before trusting it: they cover every tile root read here.
+    #[cfg(feature = "tools")]
+    pub(crate) fn restore(
+        dir: &std::path::Path,
+        size: usize,
+        tip: Hash,
+        write: bool,
+        scratch: &std::path::Path,
+    ) -> Result<Self, String> {
+        let tiles = |name: &str| -> Result<Vec<Hash>, String> {
+            let path = dir.join(name);
+            let b = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let n = size / spill::CHUNK;
+            let b = b.get(..n * 32).ok_or("fewer tile roots than saved")?;
+            Ok(b.as_chunks::<32>().0.to_vec())
+        };
+        let leaves = |name: &str| spill::Spill::restore(&dir.join(name), size, write, scratch);
+        Ok(Self {
+            sha3: tree::Tree::restore(leaves(Self::SHA3_LEAVES)?, tiles(Self::SHA3_TILES)?)?,
+            rfc6962: tree::Tree::restore(
+                leaves(Self::RFC6962_LEAVES)?,
+                tiles(Self::RFC6962_TILES)?,
+            )?,
+            tip,
+        })
+    }
+
+    /// SHA3-256 leaf `i`, checked against its tile when read from a file.
+    pub fn try_leaf(&self, i: usize) -> Result<Hash, String> {
+        Ok(self.sha3.nodes(0, i, i + 1)?[0])
     }
 
     /// Tree hashes held in memory (both trees).
@@ -590,8 +700,10 @@ pub fn genesis_tip() -> Hash {
 /// a step backwards (reorder). Same rules as `seq_anomalies` in the Python
 /// reference, which knows no enrolments; see [`SeqChecker::restart`].
 #[derive(Default)]
+#[cfg_attr(feature = "bundle", derive(serde::Serialize, serde::Deserialize))]
 pub struct SeqChecker {
     /// highest sequence number seen so far, per host
+    #[cfg_attr(feature = "bundle", serde(with = "pairs"))]
     last: std::collections::HashMap<(String, String), u64>,
 }
 
@@ -962,6 +1074,20 @@ fn replayed_bytes(size: u64, root: &Hash) -> Vec<u8> {
     b
 }
 
+#[cfg(feature = "tools")]
+fn snapshot_bytes(digest: &Hash) -> Vec<u8> {
+    let mut b = b"SHIELD-v1-SNAPSHOT".to_vec();
+    b.extend_from_slice(digest);
+    b
+}
+
+/// Whether `sig` is the [`HybridCheckpointSigner::sign_snapshot`] of the
+/// signer with this ML-DSA public key.
+#[cfg(feature = "tools")]
+pub(crate) fn verify_snapshot(mldsa_pub: &[u8], digest: &Hash, sig: &[u8]) -> bool {
+    verify_mldsa65_sig(mldsa_pub, &snapshot_bytes(digest), sig, b"")
+}
+
 /// Whether `sig` is the [`HybridCheckpointSigner::sign_replayed`] of the
 /// signer with this ML-DSA public key.
 #[cfg(feature = "tools")]
@@ -1032,6 +1158,16 @@ impl HybridCheckpointSigner {
     pub(crate) fn sign_replayed(&self, size: u64, root: &Hash) -> Result<Vec<u8>, String> {
         self.ml_sk
             .try_sign(&replayed_bytes(size, root), b"")
+            .map(|s| s.to_vec())
+            .map_err(|e| format!("ml-dsa signing failed: {e}"))
+    }
+
+    /// The store's saved index (see `store::Snapshot`), by the SHA3-256
+    /// digest of its contents. ML-DSA half only, like `sign_replayed`.
+    #[cfg(feature = "tools")]
+    pub(crate) fn sign_snapshot(&self, digest: &Hash) -> Result<Vec<u8>, String> {
+        self.ml_sk
+            .try_sign(&snapshot_bytes(digest), b"")
             .map(|s| s.to_vec())
             .map_err(|e| format!("ml-dsa signing failed: {e}"))
     }
@@ -1219,6 +1355,7 @@ impl KeyRotation {
 /// Which log key is in force at each checkpoint counter: the first key,
 /// then each successor after its predecessor's handover counter.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bundle", derive(serde::Serialize, serde::Deserialize))]
 pub struct KeySchedule {
     first: Hash,
     /// (handover counter, key in force after it), handovers increasing
