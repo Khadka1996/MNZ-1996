@@ -488,8 +488,25 @@ fn read_all(src: &str) -> String {
 
 /// Stream JSON lines from stdin into the store. Each accepted event is on
 /// disk (fsync) before the next line is read.
+/// Lines written as one batch by `append`, with one sync.
+const APPEND_BATCH: u64 = 256;
+
+/// A write failed: the open batch is gone, input up to line `stored` is kept.
+fn batch_lost(e: impl std::fmt::Display, stored: u64) -> ! {
+    if stored == 0 {
+        die(2, format!("{e}; no line is stored; send them all again"))
+    }
+    die(
+        2,
+        format!("{e}; lines 1 to {stored} are stored; send the lines after line {stored} again"),
+    )
+}
+
 fn append(dir: &Path, require_auth: bool, every: u64) {
     let mut s = open_to_write(dir);
+    let mut batched = 0u64;
+    // input line number up to which everything is synced to disk
+    let mut stored = 0u64;
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
     let (mut ok, mut dup, mut rej, mut gaps, mut since) = (0u64, 0u64, 0u64, 0u64, 0u64);
@@ -516,7 +533,17 @@ fn append(dir: &Path, require_auth: bool, every: u64) {
         if line.trim().is_empty() {
             continue;
         }
-        let outcome = s.submit(line, require_auth).unwrap_or_else(|e| die(2, e));
+        if batched == 0 {
+            s.begin_batch().unwrap_or_else(|e| batch_lost(e, stored));
+        }
+        let outcome = s
+            .submit(line, require_auth)
+            .unwrap_or_else(|e| batch_lost(e, stored));
+        batched += 1;
+        if batched == APPEND_BATCH {
+            s.commit_batch().unwrap_or_else(|e| batch_lost(e, stored));
+            (batched, stored) = (0, lineno);
+        }
         for a in s.take_alerts() {
             eprintln!("line {lineno}: {a}");
         }
@@ -538,9 +565,16 @@ fn append(dir: &Path, require_auth: bool, every: u64) {
             }
         }
         if every > 0 && since >= every {
+            if batched > 0 {
+                s.commit_batch().unwrap_or_else(|e| batch_lost(e, stored));
+                (batched, stored) = (0, lineno);
+            }
             s.checkpoint().unwrap_or_else(|e| die(2, e));
             since = 0;
         }
+    }
+    if batched > 0 {
+        s.commit_batch().unwrap_or_else(|e| batch_lost(e, stored));
     }
     if every > 0 && since > 0 {
         s.checkpoint().unwrap_or_else(|e| die(2, e));

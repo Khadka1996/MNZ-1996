@@ -44,8 +44,8 @@ use crate::bundle::{
 use crate::c2sp::{self, LogSigner, Vkey};
 use crate::decoy::{self, Decoy, Kind, MAX_DECOYS};
 use crate::fsutil::{
-    append_line, append_line_at, atomic_write, create_secret, for_each_line, for_each_line_from,
-    now_secs, read_line_at, read_lines, read_secret, truncate_to, Lock,
+    append_line, append_line_with, atomic_write, create_secret, for_each_line, for_each_line_from,
+    now_secs, read_line_at, read_lines, read_secret, sync_file, truncate_to, Lock,
 };
 use crate::keys::{generate_pkcs11, new_seed_hex, parse_seed, KeySource, LazyKey, Pkcs11Ref};
 use crate::{
@@ -1040,6 +1040,10 @@ pub struct Store {
     /// the log's [`Replayed`] note covers them
     unchecked: usize,
     torn: Vec<String>,
+    /// while a batch is open: how long events.jsonl was when it began
+    batch: Option<u64>,
+    /// why the store must be opened again before it is written to
+    broken: Option<String>,
     _lock: Option<Lock>,
 }
 
@@ -1120,6 +1124,60 @@ impl Store {
         } else {
             None
         };
+        Self::open_with(dir, lock)
+    }
+
+    /// Open the store again from its files, keeping its lock: after a
+    /// failed batch, the only way to go on.
+    pub fn reopen(&mut self) -> Result<(), String> {
+        let lock = match self._lock.take() {
+            Some(l) => l,
+            None => Lock::acquire(&self.dir)?,
+        };
+        *self = Self::open_with(&self.dir.clone(), Some(lock))?;
+        Ok(())
+    }
+
+    /// Begin a batch: events are written as usual but synced to disk only by
+    /// [`commit_batch`](Self::commit_batch), all at once. Tell no sender that
+    /// its event was accepted before then. If a write fails, the whole batch
+    /// is removed from the file, and the store must be opened again.
+    pub fn begin_batch(&mut self) -> Result<(), String> {
+        self.usable()?;
+        if self.batch.is_some() {
+            return Err("a batch is open already".into());
+        }
+        self.batch = Some(self.events_len);
+        Ok(())
+    }
+
+    /// Make the batch's events durable with one sync.
+    pub fn commit_batch(&mut self) -> Result<(), String> {
+        self.usable()?;
+        let start = self.batch.take().ok_or("no batch is open")?;
+        sync_file(&self.dir.join(Self::EVENTS)).map_err(|e| self.fail_batch(start, e))
+    }
+
+    /// Remove a failed batch from the file; the store stops taking writes.
+    fn fail_batch(&mut self, start: u64, why: String) -> String {
+        let undo = truncate_to(&self.dir.join(Self::EVENTS), start);
+        let why = match undo {
+            Ok(()) => format!("{why}; the batch was removed"),
+            Err(u) => format!("{why}; removing the batch failed too: {u}"),
+        };
+        self.broken = Some(why.clone());
+        why
+    }
+
+    fn usable(&self) -> Result<(), String> {
+        match &self.broken {
+            Some(why) => Err(format!("the store must be opened again: {why}")),
+            None => Ok(()),
+        }
+    }
+
+    fn open_with(dir: &Path, lock: Option<Lock>) -> Result<Store, String> {
+        let write = lock.is_some();
         let (signer, key_location, c2sp, public) = match PublicKeys::load(&dir.join(Self::PUBLIC))?
         {
             Some(public) if !write => (None, "not read".to_string(), None, public),
@@ -1186,6 +1244,8 @@ impl Store {
             replay_problems: Vec::new(),
             unchecked: 0,
             torn,
+            batch: None,
+            broken: None,
             _lock: lock,
         };
         for (i, l) in cp_lines.iter().enumerate() {
@@ -1597,8 +1657,16 @@ impl Store {
     }
 
     fn write_record(&mut self, rec: Record) -> Result<(), String> {
+        self.usable()?;
         let line = serde_json::to_string(&rec).map_err(|e| e.to_string())?;
-        append_line_at(&self.dir.join(Self::EVENTS), Some(self.events_len), &line)?;
+        let path = self.dir.join(Self::EVENTS);
+        if let Err(e) = append_line_with(&path, Some(self.events_len), &line, self.batch.is_none())
+        {
+            return Err(match self.batch.take() {
+                Some(start) => self.fail_batch(start, e),
+                None => e,
+            });
+        }
         let offset = self.events_len;
         self.events_len += line.len() as u64 + 1;
         let e: Event = (&rec.event).into();
@@ -1651,6 +1719,7 @@ impl Store {
         require_auth: bool,
         check: &dyn Fn(&Submission) -> Result<(), String>,
     ) -> Result<Outcome, String> {
+        self.usable()?;
         let parsed = if line.len() > MAX_LINE {
             Err(format!("line longer than {MAX_LINE} bytes"))
         } else {
@@ -1979,6 +2048,10 @@ impl Store {
     /// one more than the last, the time never goes backwards, and the new
     /// checkpoint must pass `check_progression` against the previous one.
     pub fn checkpoint(&mut self) -> Result<StoredCheckpoint, String> {
+        self.usable()?;
+        if self.batch.is_some() {
+            return Err("a batch is open: commit it before signing a checkpoint".into());
+        }
         let prev: Option<Checkpoint> = match self.checkpoints.last() {
             Some(sc) => Some(sc.verified()?.checkpoint),
             None => None,
@@ -4166,6 +4239,47 @@ mod tests {
         drop(s);
         let s = Store::open(&d, false).unwrap();
         assert_eq!(s.revoked_hosts().len(), 1);
+    }
+
+    fn plain(seq: u64, payload: &str) -> String {
+        format!(
+            "{{\"version\":1,\"tenant_id\":\"t\",\"host_id\":\"h\",\"seq_no\":{seq},\
+             \"agent_time\":1,\"type\":\"x\",\"severity\":\"info\",\"payload\":\"{payload}\"}}"
+        )
+    }
+
+    /// Events written in one batch are judged one after another as usual,
+    /// and reach the disk with one sync.
+    #[test]
+    fn a_batch_is_judged_in_order_and_kept() {
+        let d = tmpdir("batch");
+        Store::init(&d).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        s.submit(&plain(0, "a"), false).unwrap();
+        s.begin_batch().unwrap();
+        assert!(s.begin_batch().is_err(), "one batch at a time");
+        let got: Vec<Outcome> = [plain(1, "b"), plain(1, "b"), plain(5, "c"), plain(2, "x")]
+            .iter()
+            .map(|l| s.submit(l, false).unwrap())
+            .collect();
+        assert_eq!(
+            got,
+            [
+                Outcome::Accepted { gap: None },
+                Outcome::AlreadyLogged,
+                Outcome::Accepted { gap: Some((2, 5)) },
+                Outcome::Rejected("sequence number 2 is behind 5 (replay or reorder)".into()),
+            ]
+        );
+        // nothing unsynced may be covered by a checkpoint
+        assert!(s.checkpoint().unwrap_err().contains("batch"));
+        s.commit_batch().unwrap();
+        assert!(s.commit_batch().is_err(), "no batch open");
+        s.checkpoint().unwrap();
+        drop(s);
+        let r = Store::open(&d, false).unwrap().verify();
+        assert!(r.problems.is_empty(), "{:?}", r.problems);
+        assert_eq!(r.events, 4); // three accepted, and the record of the refusal
     }
 
     /// A store kept open and refreshed answers like one opened afresh.

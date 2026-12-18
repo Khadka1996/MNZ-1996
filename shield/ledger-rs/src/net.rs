@@ -496,8 +496,16 @@ fn checkpoint_due(cfg: &IngestConfig, since: u64, elapsed: Duration, closing: bo
     by_count || by_time || closing
 }
 
+/// Most events written as one batch, with one disk sync for all of them.
+const MAX_BATCH: usize = 256;
+
+/// Events of the open batch, each waiting for its answer.
+type Pending = Vec<(mpsc::Sender<(Reply, u64)>, Result<Outcome, String>, u64)>;
+
 /// The single writer: owns the store, applies jobs in arrival order, signs
-/// checkpoints on count or time.
+/// checkpoints on count or time. The events waiting when it looks are
+/// written as one batch and made durable with one sync; only then are their
+/// senders told what became of them.
 fn writer(mut store: Store, jobs: mpsc::Receiver<Work>, cfg: IngestConfig, log: impl Fn(&str)) {
     for m in store.decoy_notes() {
         log(&format!("WARNING: {m}"));
@@ -514,55 +522,71 @@ fn writer(mut store: Store, jobs: mpsc::Receiver<Work>, cfg: IngestConfig, log: 
         cfg.checkpoint_interval.min(Duration::from_secs(1))
     };
     loop {
-        let job = jobs.recv_timeout(tick);
-        if let Ok(Work::Admin(req, reply)) = &job {
-            let r = crate::admin::apply(&mut store, req);
-            log(&format!(
-                "admin {}: {}",
-                if r.ok { "done" } else { "REFUSED" },
-                r.message.lines().next().unwrap_or("")
-            ));
-            let _ = reply.send(r);
+        let first = jobs.recv_timeout(tick);
+        let closing = matches!(first, Err(mpsc::RecvTimeoutError::Disconnected));
+        let mut work: Vec<Work> = first.into_iter().collect();
+        while work.len() < MAX_BATCH {
+            match jobs.try_recv() {
+                Ok(w) => work.push(w),
+                Err(_) => break,
+            }
         }
-        if let Ok(Work::Event(j)) = &job {
-            let peer = &j.peer;
-            let check = |s: &Submission| cert_allows(peer, &s.tenant_id, &s.host_id);
-            let free = free_bytes(store.dir()).unwrap_or(u64::MAX);
-            let low = free < cfg.min_free_bytes;
-            if low != disk_low {
-                disk_low = low;
-                log(&if low {
-                    format!(
-                        "DISK NEARLY FULL: {} MiB free, taking no events below {} MiB (--min-free-mb)",
-                        free / MIB,
-                        cfg.min_free_bytes / MIB
-                    )
-                } else {
-                    format!("DISK: {} MiB free, taking events again", free / MIB)
-                });
+        let mut pending = Pending::new();
+        for w in work {
+            match w {
+                Work::Admin(req, reply) => {
+                    // the events before it are on disk first
+                    since += commit(&mut store, &mut pending, &log);
+                    let r = crate::admin::apply(&mut store, &req);
+                    log(&format!(
+                        "admin {}: {}",
+                        if r.ok { "done" } else { "REFUSED" },
+                        r.message.lines().next().unwrap_or("")
+                    ));
+                    let _ = reply.send(r);
+                }
+                Work::Event(j) => {
+                    if pending.is_empty() && store.begin_batch().is_err() {
+                        // a failed batch whose store could not be opened again
+                        if let Err(e) = store.reopen() {
+                            log(&format!("STORAGE ERROR: opening the store again: {e}"));
+                        }
+                        let _ = store.begin_batch();
+                    }
+                    let peer = &j.peer;
+                    let check = |s: &Submission| cert_allows(peer, &s.tenant_id, &s.host_id);
+                    let free = free_bytes(store.dir()).unwrap_or(u64::MAX);
+                    let low = free < cfg.min_free_bytes;
+                    if low != disk_low {
+                        disk_low = low;
+                        log(&if low {
+                            format!(
+                                "DISK NEARLY FULL: {} MiB free, taking no events below {} MiB (--min-free-mb)",
+                                free / MIB,
+                                cfg.min_free_bytes / MIB
+                            )
+                        } else {
+                            format!("DISK: {} MiB free, taking events again", free / MIB)
+                        });
+                    }
+                    let before = store.stored_bytes();
+                    let out = if low {
+                        Err("the server's disk is nearly full".to_string())
+                    } else {
+                        store.submit_with(&j.line, cfg.require_auth, &check)
+                    };
+                    if let Ok(Outcome::Rejected(r)) = &out {
+                        log(&format!("rejected: {r}"));
+                    }
+                    for a in store.take_alerts() {
+                        log(&a);
+                    }
+                    let grown = store.stored_bytes().saturating_sub(before);
+                    pending.push((j.reply, out, grown));
+                }
             }
-            let before = store.stored_bytes();
-            let out = if low {
-                Err("the server's disk is nearly full".to_string())
-            } else {
-                store.submit_with(&j.line, cfg.require_auth, &check)
-            };
-            if let Ok(Outcome::Accepted { .. }) = out {
-                since += 1;
-            }
-            if let Ok(Outcome::Rejected(r)) = &out {
-                log(&format!("rejected: {r}"));
-            }
-            for a in store.take_alerts() {
-                log(&a);
-            }
-            if let (Err(e), false) = (&out, low) {
-                log(&format!("STORAGE ERROR: {e}"));
-            }
-            let grown = store.stored_bytes().saturating_sub(before);
-            let _ = j.reply.send((Reply::from_outcome(out), grown));
         }
-        let closing = matches!(job, Err(mpsc::RecvTimeoutError::Disconnected));
+        since += commit(&mut store, &mut pending, &log);
         if checkpoint_due(&cfg, since, last_cp.elapsed(), closing) {
             match store.checkpoint() {
                 Ok(c) => log(&format!(
@@ -578,6 +602,42 @@ fn writer(mut store: Store, jobs: mpsc::Receiver<Work>, cfg: IngestConfig, log: 
             return;
         }
     }
+}
+
+/// Make the open batch durable, then answer its senders. If that fails,
+/// nothing of it is kept and every sender is told to send again (an
+/// "error" answer); the store is opened again from its files. Returns how
+/// many events were accepted.
+fn commit(store: &mut Store, pending: &mut Pending, log: &impl Fn(&str)) -> u64 {
+    if pending.is_empty() {
+        return 0;
+    }
+    let done = store.commit_batch();
+    let mut accepted = 0;
+    for (reply, out, grown) in pending.drain(..) {
+        let (out, grown) = match &done {
+            Ok(()) => (out, grown),
+            Err(e) => (Err(e.clone()), 0),
+        };
+        match &out {
+            Ok(Outcome::Accepted { .. }) => accepted += 1,
+            Err(e) if done.is_ok() && !e.contains("disk is nearly full") => {
+                log(&format!("STORAGE ERROR: {e}"))
+            }
+            _ => {}
+        }
+        let _ = reply.send((Reply::from_outcome(out), grown));
+    }
+    if let Err(e) = done {
+        log(&format!(
+            "STORAGE ERROR: {e}; none of the batch was kept, its senders send again"
+        ));
+        match store.reopen() {
+            Ok(()) => log("store opened again"),
+            Err(e) => log(&format!("STORAGE ERROR: opening the store again: {e}")),
+        }
+    }
+    accepted
 }
 
 /// Token bucket: `rate` lines per second, bursts up to one second's worth

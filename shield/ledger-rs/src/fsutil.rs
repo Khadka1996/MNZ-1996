@@ -288,6 +288,17 @@ pub fn append_line(path: &Path, line: &str) -> Result<(), String> {
 /// [`append_line`], refusing if the file is not `expected` bytes long: the
 /// caller's picture of it would no longer be true.
 pub fn append_line_at(path: &Path, expected: Option<u64>, line: &str) -> Result<(), String> {
+    append_line_with(path, expected, line, true)
+}
+
+/// [`append_line_at`], without the fsync when `sync` is false: for a batch
+/// of lines that are made durable together ([`sync_file`]).
+pub fn append_line_with(
+    path: &Path,
+    expected: Option<u64>,
+    line: &str,
+    sync: bool,
+) -> Result<(), String> {
     use std::io::{Seek, SeekFrom};
     if line.contains('\n') {
         return Err("internal error: line contains a newline".into());
@@ -320,12 +331,19 @@ pub fn append_line_at(path: &Path, expected: Option<u64>, line: &str) -> Result<
     let mut buf = Vec::with_capacity(line.len() + 1);
     buf.extend_from_slice(line.as_bytes());
     buf.push(b'\n');
-    f.write_all(&buf).and_then(|_| f.sync_data()).map_err(|e| {
-        match f.set_len(len).and_then(|_| f.sync_all()) {
+    f.write_all(&buf)
+        .and_then(|_| if sync { f.sync_data() } else { Ok(()) })
+        .map_err(|e| match f.set_len(len).and_then(|_| f.sync_all()) {
             Ok(()) => err(e),
             Err(undo) => format!("{}; undoing the write failed too: {undo}", err(e)),
-        }
-    })
+        })
+}
+
+/// Make what was written to `path` durable (its data, not its metadata).
+pub fn sync_file(path: &Path) -> Result<(), String> {
+    File::open(path)
+        .and_then(|f| f.sync_data())
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Exclusive lock on a directory: an OS advisory lock (`flock`/`LockFileEx`)

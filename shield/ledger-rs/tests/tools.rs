@@ -1318,3 +1318,154 @@ fn a_store_is_read_without_its_secrets() {
     }
     let _ = fs::remove_dir_all(&w.base);
 }
+
+/// When a write in a batch fails, none of the batch is kept: its senders
+/// were not told "accepted", and they send again. The store refuses to go
+/// on until it is opened again.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_batch_leaves_nothing_behind() {
+    use mnz1996_ledger::store::{Outcome, Store, Submission};
+    use mnz1996_ledger::Event;
+
+    let Some(store) = std::env::var_os("MNZ_FAILED_BATCH_STORE") else {
+        let d = tmp("failed-batch");
+        let o = Command::new("sh")
+            .args(["-c", "trap '' XFSZ; ulimit -S -f 8; exec \"$@\"", "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "a_failed_batch_leaves_nothing_behind"])
+            .env("MNZ_FAILED_BATCH_STORE", d.join("log"))
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        let _ = fs::remove_dir_all(&d);
+        return;
+    };
+    let store = PathBuf::from(store);
+    let line = |seq_no: u64| {
+        let e = Event {
+            version: 1,
+            tenant_id: "acme".into(),
+            host_id: "web-1".into(),
+            seq_no,
+            agent_time: 1,
+            ingest_time: 0,
+            event_type: "log.line".into(),
+            severity: "info".into(),
+            payload: "x".repeat(1000),
+        };
+        serde_json::to_string(&Submission::from_event(&e, None)).unwrap()
+    };
+    Store::init(&store).unwrap();
+    let mut s = Store::open(&store, true).unwrap();
+    // a signed checkpoint is larger than the limit: none before it is lifted
+    s.submit(&line(0), false).unwrap();
+    let before = fs::read(store.join("events.jsonl")).unwrap();
+    s.begin_batch().unwrap();
+    let mut n = 1;
+    while s.submit(&line(n), false).is_ok() {
+        n += 1;
+        assert!(n < 10, "the limit never took effect");
+    }
+    assert!(n > 2, "the batch held events before it failed");
+    assert_eq!(fs::read(store.join("events.jsonl")).unwrap(), before);
+    let e = s.submit(&line(n), false).unwrap_err();
+    assert!(e.contains("open"), "{e}");
+    assert!(s.commit_batch().is_err());
+    assert!(s.checkpoint().is_err());
+
+    let pid = std::process::id().to_string();
+    let lifted = Command::new("prlimit")
+        .args(["--pid", &pid, "--fsize=unlimited"])
+        .status()
+        .unwrap();
+    assert!(lifted.success());
+    s.reopen().unwrap();
+    for i in 1..4 {
+        assert_eq!(
+            s.submit(&line(i), false).unwrap(),
+            Outcome::Accepted { gap: None }
+        );
+    }
+    s.checkpoint().unwrap();
+    drop(s);
+    let r = Store::open(&store, false).unwrap().verify();
+    assert!(r.problems.is_empty(), "{:?}", r.problems);
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    assert_eq!(r.events, 4);
+}
+
+/// `mnz-ledger append` writes in batches with one sync each. When a write
+/// fails, the batch it was in is cut off whole, and the command says how
+/// far the input is stored, so the rest can be sent again.
+#[cfg(target_os = "linux")]
+#[test]
+fn append_says_where_to_resume_after_a_failed_batch() {
+    use mnz1996_ledger::store::Submission;
+    use mnz1996_ledger::Event;
+
+    let d = tmp("append-resume");
+    let store = d.join("log");
+    ok(LEDGER, &["init", "--store", p(&store)], None);
+    let input: String = (0..600)
+        .map(|seq_no| {
+            let e = Event {
+                version: 1,
+                tenant_id: "acme".into(),
+                host_id: "web-1".into(),
+                seq_no,
+                agent_time: 1,
+                ingest_time: 0,
+                event_type: "log.line".into(),
+                severity: "info".into(),
+                payload: "x".repeat(1000),
+            };
+            serde_json::to_string(&Submission::from_event(&e, None)).unwrap() + "\n"
+        })
+        .collect();
+    // room for the first batch of 256 lines, not for the second
+    let mut child = Command::new("sh")
+        .args([
+            "-c",
+            "trap '' XFSZ; exec prlimit --fsize=450000 -- \"$@\"",
+            "sh",
+            LEDGER,
+            "append",
+            "--store",
+            p(&store),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // the command may stop before reading everything
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    let o = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(code(&o), 2, "{err}");
+    assert!(
+        err.contains("lines 1 to 256 are stored; send the lines after line 256 again"),
+        "{err}"
+    );
+    let stored = fs::read_to_string(store.join("events.jsonl")).unwrap();
+    assert_eq!(stored.lines().count(), 256);
+    assert!(stored.ends_with('\n'));
+
+    // sending the rest again completes the log
+    let rest: String = input
+        .lines()
+        .skip(256)
+        .map(|l| l.to_owned() + "\n")
+        .collect();
+    run(LEDGER, &["append", "--store", p(&store)], Some(&rest));
+    ok(LEDGER, &["verify-store", "--store", p(&store)], None);
+    let stored = fs::read_to_string(store.join("events.jsonl")).unwrap();
+    assert_eq!(stored.lines().count(), 600);
+    let _ = fs::remove_dir_all(&d);
+}

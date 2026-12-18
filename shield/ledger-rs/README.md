@@ -156,9 +156,13 @@ Measured on a 2015 laptop (Intel i5-5200U, 2 cores, 8 GB):
   `events.jsonl`; memory holds the trees (about 130 bytes per event), each
   event's file offset, and the re-send index. Proofs and tile export read
   events from disk. Before: about 1.4 KB per event, every event held twice.
-- **Writes:** about 1,500 events a second on this laptop's SSD with an
-  fsync per event (about 130 million a day); 48,000 a second when the
-  disk is not the limit. With agent signatures to check, about 4,200.
+- **Writes:** about 1,500 events a second on this laptop's SATA SSD with
+  an fsync per event. Written in batches with one fsync each (group
+  commit, as `mnz-ingest` and `mnz-ledger append` do), about 29,500 a
+  second (batches of 256); 48,000 a second when the disk is not the limit.
+  With agent signatures to check, about 950 one by one and 4,200 in
+  batches, where checking the signatures is then the limit
+  (`BATCH=256 SIGNED=1 cargo run --release --example scale`).
 - **Opening** reads, hashes and re-judges every stored event, but checks
   each agent signature only once. With each checkpoint the log signs a note
   of how many events it has fully checked (`replayed.json`); the next start
@@ -287,8 +291,13 @@ mnz-ledger rotate-key  --store log/                  # hand the log over to a ne
 ### `mnz-ledger` — persistent store
 
 A directory of append-only JSON-lines files (`events.jsonl`,
-`checkpoints.jsonl`, `cosigs.jsonl`). Every line is one `write` followed by
-`fsync`; nothing is rewritten in place; one writer at a time (OS file lock,
+`checkpoints.jsonl`, `cosigs.jsonl`). Every line is one `write`, and
+nothing counts as stored before its `fsync`: one per line, or one per batch
+of events (up to 256) in `mnz-ingest` and `mnz-ledger append`. If any part
+of a batch fails, the whole batch is cut from the file and the store must be
+opened again, so a batch is kept whole or not at all. When that happens,
+`mnz-ledger append` stops with exit code 2 and names the last input line
+that is stored, so the lines after it can be sent again. Nothing is rewritten in place; one writer at a time (OS file lock,
 released automatically if the process dies). A line cut off by a crash is
 removed on the next write and the repair is itself logged.
 
@@ -490,7 +499,7 @@ mnz-agent run --state agent.json --file /var/log/auth.log --follow \
 | Who may connect | only clients with a certificate from your CA; wrong CA, expired, or no certificate: handshake fails |
 | Certificate lifetime | a client chain still valid `--max-cert-days` from now (default 7; 0 = off) is refused before anything is read, so a stolen certificate dies on its own |
 | Who may send for a host | a certificate for `HOST.TENANT.mnz` may send only that host's events; anything else is rejected **and logged** |
-| What "accepted" means | the event passed every admission rule and is fsynced, before the reply is sent |
+| What "accepted" means | the event passed every admission rule and is fsynced, before the reply is sent. Events that arrive together are written as one batch with one fsync; if the write fails, every sender in the batch is told "error" and sends again, and the server opens the store again |
 | Retries | `mnz-send` reconnects with backoff and re-sends; an exact re-send of any logged event is a no-op |
 | Abuse limits | connection cap in all (`--max-conns`) and per host (`--max-conns-per-host`, default 8), rate per host over all its connections (`--rate`, the sender is slowed, not dropped), an amount of stored data per host and day, refusals included (`--host-mb-per-day`, default 1024; counted anew after a restart of the server), so one compromised host cannot crowd out the others, hang-up after `--max-rejects` rejected lines, one deadline for the whole TLS handshake (10 s), an idle timeout, 1 MiB line limit. Connections that have not shown a certificate are counted apart (again `--max-conns`, a quarter of them from one address), so strangers cannot take a host's place |
 | A nearly full disk | below `--min-free-mb` (default 512) of free space no events are taken and the log says so; senders keep theirs. Checkpoints, revocations and key rotations still have room |

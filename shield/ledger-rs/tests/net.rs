@@ -1098,3 +1098,124 @@ fn long_lived_client_certificates_are_refused() {
     );
     let _ = fs::remove_dir_all(&e.d);
 }
+
+/// The server writes the events that wait as one batch. When the disk
+/// refuses a write, none of that batch is kept and its senders are told to
+/// send again; once there is room, everything arrives, once.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_batch_is_sent_again_and_nothing_is_lost() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if std::env::var_os("MNZ_NET_BATCH_CHILD").is_none() {
+        let o = Command::new("sh")
+            .args(["-c", "trap '' XFSZ; ulimit -S -f 24; exec \"$@\"", "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_failed_batch_is_sent_again_and_nothing_is_lost",
+            ])
+            .env("MNZ_NET_BATCH_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        return;
+    }
+    let e = start(
+        "batch-fail",
+        IngestConfig {
+            require_auth: false,
+            ..Default::default()
+        },
+    );
+    const N: u64 = 20;
+    let line = |host: &str, seq: u64| {
+        format!(
+            "{{\"version\":1,\"tenant_id\":\"acme\",\"host_id\":\"{host}\",\"seq_no\":{seq},\
+             \"agent_time\":1,\"type\":\"log.line\",\"severity\":\"info\",\"payload\":\"{}\"}}",
+            "x".repeat(1000)
+        )
+    };
+    // web-1 is enrolled: its agent signs; web-2 is not
+    let mut agent = Agent::open(&e.agent).unwrap();
+    let signed: Vec<String> = (0..N)
+        .flat_map(|_| {
+            agent
+                .event("log.line", "info", &"x".repeat(1000), 1, 1000)
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(signed.len() as u64, N);
+    let lines = |host: &str| -> Vec<String> {
+        match host {
+            "web-1" => signed.clone(),
+            _ => (0..N).map(|seq| line(host, seq)).collect(),
+        }
+    };
+    let refused = AtomicUsize::new(0);
+    let ev = e.store.join("events.jsonl");
+    std::thread::scope(|sc| {
+        for (host, cert) in [("web-1", &e.good), ("web-2", &e.other_host)] {
+            let (e, refused, todo) = (&e, &refused, lines(host));
+            sc.spawn(move || {
+                let mut c = client(e, cert);
+                for (seq, l) in todo.iter().enumerate() {
+                    loop {
+                        match c.send(l) {
+                            Ok(r) => {
+                                assert!(
+                                    r.result == "accepted" || r.result == "already_logged",
+                                    "{host} {seq}: {r:?}"
+                                );
+                                break;
+                            }
+                            Err(_) => {
+                                refused.fetch_add(1, Ordering::SeqCst);
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        eventually("both hosts are refused", || {
+            refused.load(Ordering::SeqCst) >= 4
+        });
+        // only whole lines, and nothing of a failed batch
+        let text = fs::read_to_string(&ev).unwrap();
+        assert!(text.ends_with('\n'));
+        for l in text.lines() {
+            serde_json::from_str::<serde_json::Value>(l).unwrap();
+        }
+        let pid = std::process::id().to_string();
+        let lifted = Command::new("prlimit")
+            .args(["--pid", &pid, "--fsize=unlimited"])
+            .status()
+            .unwrap();
+        assert!(lifted.success());
+    });
+    let s = Store::open(&e.store, false).unwrap();
+    let r = s.verify();
+    assert!(r.problems.is_empty(), "{:?}", r.problems);
+    let text = fs::read_to_string(&ev).unwrap();
+    for host in ["web-1", "web-2"] {
+        let seqs: Vec<u64> = text
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|v| v["event"]["host_id"] == host)
+            .map(|v| v["event"]["seq_no"].as_u64().unwrap())
+            .collect();
+        assert_eq!(seqs, (0..N).collect::<Vec<_>>(), "{host}");
+    }
+    assert!(e
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|l| l.contains("store opened again")));
+    let _ = fs::remove_dir_all(&e.d);
+}

@@ -12,7 +12,9 @@
 //! Events are unauthenticated (no agent signature), so the numbers are the
 //! store's own cost. With SIGNED=1 in the environment, eight enrolled agents
 //! sign them, as in real use, and reopening is also timed without the log's
-//! note of what it has already checked (`replayed.json`).
+//! note of what it has already checked (`replayed.json`). With BATCH=N,
+//! events are written in batches of N with one sync each, as `mnz-ingest`
+//! does with the events that wait.
 
 use mnz1996_ledger::bundle::to_hex;
 use mnz1996_ledger::store::{Outcome, Store, Submission, WireAuth};
@@ -55,6 +57,8 @@ fn main() {
         s.register_host("acme", &format!("web-{h}"), &key).unwrap();
     }
 
+    let batch: u64 = std::env::var("BATCH").map_or(1, |b| b.parse().expect("BATCH"));
+    let mut open = 0u64;
     println!("events  append/s  checkpoint_ms  inclusion_ms  consistency_ms  rss_mb");
     let payload = "x".repeat(200); // a typical log line
     let mut t = Instant::now();
@@ -75,7 +79,15 @@ fn main() {
             sig: to_hex(&agent_sign(&seed(i % 8), &e, 0)),
         });
         let line = serde_json::to_string(&Submission::from_event(&e, auth)).unwrap();
+        if batch > 1 && open == 0 {
+            s.begin_batch().unwrap();
+        }
         let r = s.submit(&line, signed).unwrap();
+        open += 1;
+        if batch > 1 && (open == batch || (i + 1) % step == 0 || i + 1 == n) {
+            s.commit_batch().unwrap();
+            open = 0;
+        }
         assert!(matches!(r, Outcome::Accepted { gap: None }), "{r:?}");
         if (i + 1) % step == 0 {
             let rate = step as f64 / t.elapsed().as_secs_f64();
