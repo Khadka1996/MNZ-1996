@@ -26,8 +26,8 @@ confidence-threshold = 0.9
 [bans]
 # Duplicate versions are reported (they grow the audit surface), not fatal.
 # Known and reviewed: digest/sha2/block-buffer/crypto-common/cpufeatures 0.10
-# vs 0.11 come from fips204 0.4 (pinned: it is the version Wycheproof-verified
-# 420/420) using the older RustCrypto stack while ed25519-dalek 3 uses the
+# vs 0.11 come from fips204 0.5 (checked here against the Wycheproof ML-DSA
+# vectors) using the older RustCrypto stack while ed25519-dalek 3 uses the
 # newer one; syn 2 vs 3 is serde_derive (build-time only). Upgrading our own
 # sha3 would ADD a copy, since fips204 shares sha3 0.10 with us.
 multiple-versions = "warn"

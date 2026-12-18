@@ -12,7 +12,7 @@ publish = false
 # Tier A: vetted, audited crypto — never hand-rolled. See ../../DEPENDENCY-POLICY.md
 sha3 = "0.10"
 ed25519-dalek = "3"
-fips204 = "0.4"   # ML-DSA (FIPS 204), pure Rust, validated against NIST vectors
+fips204 = "0.5.1"   # ML-DSA (FIPS 204), pure Rust, validated against NIST vectors
 # C2SP interop (src/c2sp.rs): the standard RFC 6962 SHA-256 tree and the
 # base64 of signed notes. Both crates were already in the tree (sha2 via
 # fips204, base64ct via der); base64ct is constant-time and rejects

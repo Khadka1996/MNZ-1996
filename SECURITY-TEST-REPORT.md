@@ -336,7 +336,7 @@ today. It is adopted as the acceptance checklist for the ingest API
   insiders, and kernel-level attackers are outside what the ledger alone can
   stop (THREAT-MODEL.md, "Residual loopholes").
 - Known, reviewed: duplicate crate versions (two RustCrypto generations, from
-  `fips204` 0.4). Not vulnerabilities; tracked in `deny.toml`.
+  `fips204` 0.5). Not vulnerabilities; tracked in `deny.toml`.
 
 ## Production readiness
 

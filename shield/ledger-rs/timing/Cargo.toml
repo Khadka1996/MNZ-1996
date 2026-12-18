@@ -12,7 +12,7 @@ publish = false
 # our own command line, never in the released crate)
 dudect-bencher = "0.7"
 # the same ML-DSA as the crate, plus its own constant-time test entry point
-fips204 = { version = "0.4", features = ["dudect"] }
+fips204 = { version = "0.5.1", features = ["dudect"] }
 # random bytes for it
 rand_core = "0.6"
 sha3 = "0.10"
