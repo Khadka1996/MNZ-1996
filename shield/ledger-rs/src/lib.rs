@@ -44,6 +44,8 @@ pub mod keys;
 pub mod net;
 #[cfg(kani)]
 mod proofs;
+mod seen;
+mod spill;
 #[cfg(feature = "tools")]
 pub mod store;
 #[cfg(any(feature = "tools", kani))]
@@ -386,9 +388,12 @@ pub struct SeqAnomaly {
 // ---------------- the append-only ledger ----------------
 /// Everything a log needs to sign checkpoints and answer proofs, without
 /// the events themselves: the SHA3-256 tree, the RFC 6962 SHA-256 tree
-/// kept alongside it for C2SP, and the chain tip. About 130 bytes per
-/// event; each event is encoded and hashed once, on append. The store
-/// (`mnz-ledger`) keeps only this in memory and reads events from disk.
+/// kept alongside it for C2SP, and the chain tip. Each event is encoded
+/// and hashed once, on append. In memory ([`LogIndex::new`]) about 130
+/// bytes per event; with [`LogIndex::on_disk`], as the store (`mnz-ledger`)
+/// uses it, under one byte per event, the leaves being in a scratch file.
+/// On a disk-backed index use the `try_` methods, which return read errors;
+/// the others panic on one.
 pub struct LogIndex {
     sha3: tree::Tree<Sha3Tree>,
     rfc6962: tree::Tree<c2sp::Rfc6962>,
@@ -408,6 +413,28 @@ impl LogIndex {
             rfc6962: tree::Tree::default(),
             tip: genesis_tip(),
         }
+    }
+
+    /// An index whose full tiles of leaves (256 each) live in scratch
+    /// files in `dir`, removed from it at once and rebuilt on every open.
+    /// If `dir` takes no new file (a reader without write access), the
+    /// system's temporary directory is used, and failing that memory.
+    pub fn on_disk(dir: &std::path::Path) -> Self {
+        let both = |d: &std::path::Path| -> Result<Self, String> {
+            Ok(Self {
+                sha3: tree::Tree::on_disk(d)?,
+                rfc6962: tree::Tree::on_disk(d)?,
+                tip: genesis_tip(),
+            })
+        };
+        both(dir)
+            .or_else(|_| both(&std::env::temp_dir()))
+            .unwrap_or_default()
+    }
+
+    /// Tree hashes held in memory (both trees).
+    pub fn held_hashes(&self) -> usize {
+        self.sha3.held() + self.rfc6962.held()
     }
 
     pub fn append(&mut self, e: &Event) {
@@ -460,6 +487,47 @@ impl LogIndex {
         self.sha3.consistency_proof(m, n)
     }
 
+    /// [`LogIndex::root_at`], with read errors returned.
+    pub fn try_root_at(&self, size: usize) -> Result<Hash, String> {
+        self.sha3.try_root(size)
+    }
+
+    /// [`LogIndex::inclusion_proof_at`], with read errors returned.
+    pub fn try_inclusion_proof_at(&self, i: usize, size: usize) -> Result<Vec<Hash>, String> {
+        self.sha3.try_inclusion_proof(i, size)
+    }
+
+    /// [`LogIndex::consistency_proof_between`], with read errors returned.
+    pub fn try_consistency_proof_between(&self, m: usize, n: usize) -> Result<Vec<Hash>, String> {
+        self.sha3.try_consistency_proof(m, n)
+    }
+
+    /// [`LogIndex::rfc6962_root_at`], with read errors returned.
+    pub fn try_rfc6962_root_at(&self, size: usize) -> Result<Hash, String> {
+        self.rfc6962.try_root(size)
+    }
+
+    /// [`LogIndex::rfc6962_consistency_proof`], with read errors returned.
+    pub fn try_rfc6962_consistency_proof(&self, m: usize, n: usize) -> Result<Vec<Hash>, String> {
+        self.rfc6962.try_consistency_proof(m, n)
+    }
+
+    /// Nodes `from..to` of the RFC 6962 tree at `level`, which C2SP tiles
+    /// hold; works on a disk-backed index too.
+    pub fn rfc6962_nodes(&self, level: usize, from: usize, to: usize) -> Result<Vec<Hash>, String> {
+        self.rfc6962.nodes(level, from, to)
+    }
+
+    /// [`LogIndex::checkpoint_hybrid`], with read errors returned.
+    pub fn try_checkpoint_hybrid(
+        &self,
+        counter: u64,
+        timestamp: u64,
+    ) -> Result<Checkpoint, String> {
+        let root = self.try_root_at(self.size())?;
+        Ok(self.checkpoint_over(root, counter, timestamp, ALG_HYBRID_ED25519_MLDSA65))
+    }
+
     /// Root of the RFC 6962 SHA-256 tree over the first `size` events.
     pub fn rfc6962_root_at(&self, size: usize) -> Hash {
         self.rfc6962.root(size)
@@ -493,13 +561,17 @@ impl LogIndex {
     }
 
     fn checkpoint_with_alg(&self, counter: u64, timestamp: u64, alg: &str) -> Checkpoint {
+        self.checkpoint_over(self.root(), counter, timestamp, alg)
+    }
+
+    fn checkpoint_over(&self, root: Hash, counter: u64, timestamp: u64, alg: &str) -> Checkpoint {
         Checkpoint {
             version: 1,
             alg: alg.to_string(),
             key_id: [0u8; 32], // filled in by the signer
             counter,
             size: self.size() as u64,
-            root: self.root(),
+            root,
             chain_tip: self.chain_tip(),
             timestamp,
         }

@@ -48,6 +48,8 @@ use crate::fsutil::{
     now_secs, read_line_at, read_lines, read_secret, sync_file, truncate_to, Lock,
 };
 use crate::keys::{generate_pkcs11, new_seed_hex, parse_seed, KeySource, LazyKey, Pkcs11Ref};
+use crate::seen::Seen;
+use crate::spill::Spill;
 use crate::{
     agent_signing_bytes, check_progression_with, genesis_tip, verify_agent_sig, verify_replayed,
     verify_witness_sig, Checkpoint, Event, Hash, HybridCheckpointSigner, HybridSignedCheckpoint,
@@ -576,10 +578,10 @@ struct Tracker {
     last_seen: HashMap<HostId, u64>,
     /// the first logged event for each host and sequence number, as an
     /// index into the log, so an exact re-send (agent restart, network
-    /// retry) is recognised by comparing it with that event on disk. About
-    /// 30 bytes per event (hosts are numbered in `host_ids`), where the
-    /// digest and the host's names took about 150.
-    seen: HashMap<(u32, u64), usize>,
+    /// retry) is recognised by comparing it with that event on disk. Hosts
+    /// are numbered in `host_ids`; the pairs are mostly in a scratch file
+    /// (see [`Seen`]).
+    seen: Seen,
     /// one number per enrolment: a host enrolled again after a revocation
     /// gets a new one, so its new agent's sequence is its own
     host_ids: HashMap<HostId, u32>,
@@ -597,6 +599,16 @@ struct Tracker {
     decoys: HashMap<String, Hash>,
     /// logged key rotations and the index of the event that carries each
     rotations: Vec<(usize, WireKeyRotation)>,
+}
+
+impl Tracker {
+    /// With the re-send index's full blocks in a scratch file in `dir`.
+    fn on_disk(dir: &Path) -> Self {
+        Self {
+            seen: Seen::on_disk(dir),
+            ..Self::default()
+        }
+    }
 }
 
 /// Outcome of offering an event to the admission rules.
@@ -703,8 +715,8 @@ impl Tracker {
         let first = self
             .host_ids
             .get(&key)
-            .and_then(|h| self.seen.get(&(*h, e.seq_no)));
-        if let Some(&i) = first {
+            .and_then(|h| self.seen.get(*h, e.seq_no).ok().flatten());
+        if let Some(i) = first {
             if stored(i) == Some(event_digest(e, auth)) {
                 return Verdict::AlreadyLogged;
             }
@@ -781,7 +793,7 @@ impl Tracker {
             self.next_host_id += 1;
             self.next_host_id
         });
-        self.seen.entry((h, e.seq_no)).or_insert(index);
+        self.seen.insert(h, e.seq_no, index);
         if key_change && e.event_type == AGENT_KEY_EVENT {
             if let Some(k) = self.hosts.get(&key).copied() {
                 if let Ok(pk) = parse_key_payload(&e.payload, k.epoch) {
@@ -1009,8 +1021,9 @@ pub struct Store {
     key_location: String,
     /// The trees and chain tip; the events stay on disk.
     pub ledger: LogIndex,
-    /// where each event's line starts in events.jsonl
-    offsets: Vec<u64>,
+    /// where each event's line starts in events.jsonl (big-endian; the
+    /// older ones in a scratch file)
+    offsets: Spill<8>,
     /// length of events.jsonl (the offset of the next event)
     events_len: u64,
     /// how much of each other file has been read (for [`Store::refresh`])
@@ -1047,14 +1060,17 @@ pub struct Store {
     _lock: Option<Lock>,
 }
 
-fn read_record(dir: &Path, offsets: &[u64], i: usize) -> Result<Record, String> {
-    let offset = *offsets.get(i).ok_or_else(|| format!("no event {i}"))?;
+fn read_record(dir: &Path, offsets: &Spill<8>, i: usize) -> Result<Record, String> {
+    if i >= offsets.len() {
+        return Err(format!("no event {i}"));
+    }
+    let offset = u64::from_be_bytes(offsets.get(i)?);
     let path = dir.join(Store::EVENTS);
     let line = read_line_at(&path, offset, MAX_LINE)?;
     serde_json::from_str(&line).map_err(|e| format!("{} event {i}: {e}", path.display()))
 }
 
-fn stored_digest(dir: &Path, offsets: &[u64], i: usize) -> Option<Hash> {
+fn stored_digest(dir: &Path, offsets: &Spill<8>, i: usize) -> Option<Hash> {
     let r = read_record(dir, offsets, i).ok()?;
     Some(event_digest(&(&r.event).into(), r.auth.as_ref()))
 }
@@ -1225,8 +1241,8 @@ impl Store {
             public,
             key_location,
             taken,
-            ledger: LogIndex::new(),
-            offsets: Vec::new(),
+            ledger: LogIndex::on_disk(dir),
+            offsets: Spill::on_disk(dir).unwrap_or_default(),
             events_len: 0,
             tips_at: HashMap::new(),
             seq_anomalies: Vec::new(),
@@ -1235,7 +1251,7 @@ impl Store {
             anchors: Vec::new(),
             c2sp,
             c2sp_checkpoints: Vec::new(),
-            tracker: Tracker::default(),
+            tracker: Tracker::on_disk(dir),
             decoys: Vec::new(),
             decoy_notes: Vec::new(),
             touched: HashMap::new(),
@@ -1287,7 +1303,7 @@ impl Store {
                 if want.contains(&s.ledger.size()) {
                     s.tips_at.insert(s.ledger.size(), s.ledger.chain_tip());
                 }
-                if note.is_some_and(|(n, root)| n == i + 1 && root != s.ledger.root()) {
+                if note.is_some_and(|(n, root)| n == i + 1 && s.ledger.try_root_at(n) != Ok(root)) {
                     differs = true;
                     return Err("not the events the note covers".into());
                 }
@@ -1296,11 +1312,11 @@ impl Store {
             if differs || (read.is_ok() && s.ledger.size() < covered) {
                 // not the events the note is about: check everything
                 note = None;
-                s.ledger = LogIndex::new();
-                s.offsets.clear();
+                s.ledger = LogIndex::on_disk(dir);
+                s.offsets = Spill::on_disk(dir).unwrap_or_default();
                 s.tips_at.retain(|n, _| *n == 0);
                 s.seq_anomalies.clear();
-                s.tracker = Tracker::default();
+                s.tracker = Tracker::on_disk(dir);
                 s.replay_problems.clear();
                 s.touched.clear();
                 s.owed.clear();
@@ -1412,7 +1428,7 @@ impl Store {
         // these are still the files that were opened, not others in their place
         if let Some(c) = checkpoints.last() {
             let n = usize::try_from(c.checkpoint.size).map_err(|_| "size overflow")?;
-            if n > self.ledger.size() || to_hex(&self.ledger.root_at(n)) != c.checkpoint.root {
+            if n > self.ledger.size() || to_hex(&self.ledger.try_root_at(n)?) != c.checkpoint.root {
                 return Err("the new checkpoint is not over the events read before it".into());
             }
         }
@@ -1518,7 +1534,10 @@ impl Store {
         if !self.replay_problems.is_empty() {
             return;
         }
-        let (size, root) = (self.ledger.size() as u64, self.ledger.root());
+        let size = self.ledger.size() as u64;
+        let Ok(root) = self.ledger.try_root_at(self.ledger.size()) else {
+            return;
+        };
         let _ = self
             .signer()
             .and_then(|s| s.sign_replayed(size, &root))
@@ -1540,7 +1559,7 @@ impl Store {
         if self.unchecked == 0 {
             return self.replay_problems.clone();
         }
-        let (mut tracker, mut i, mut out) = (Tracker::default(), 0, Vec::new());
+        let (mut tracker, mut i, mut out) = (Tracker::on_disk(&self.dir), 0, Vec::new());
         let stored = |j: usize| stored_digest(&self.dir, &self.offsets, j);
         let read = for_each_line(&self.dir.join(Self::EVENTS), MAX_LINE, |_, l| {
             if i < self.ledger.size() {
@@ -1642,7 +1661,8 @@ impl Store {
             self.seq_anomalies.push(a);
         }
         self.ledger.append(e);
-        self.offsets.push(offset);
+        self.offsets.push(offset.to_be_bytes());
+        self.offsets.spill();
         self.watch_decoys(i, e);
     }
 
@@ -2074,7 +2094,7 @@ impl Store {
         }
         let signed = self
             .signer()?
-            .try_sign(self.ledger.checkpoint_hybrid(counter, ts))
+            .try_sign(self.ledger.try_checkpoint_hybrid(counter, ts)?)
             .map_err(|e| format!("signing with the {} failed: {e}", self.key_location))?;
         if let Some(p) = &prev {
             let size = usize::try_from(p.size).map_err(|_| "size overflow")?;
@@ -2085,7 +2105,9 @@ impl Store {
                 &schedule,
                 p,
                 &signed.checkpoint,
-                &self.ledger.consistency_proof(size),
+                &self
+                    .ledger
+                    .try_consistency_proof_between(size, self.ledger.size())?,
             )
             .map_err(|e| format!("refusing to sign: {e:?} against the previous checkpoint"))?;
         }
@@ -2094,7 +2116,7 @@ impl Store {
         let c2 = match &self.c2sp {
             Some(log) => {
                 let n = usize::try_from(signed.checkpoint.size).map_err(|_| "size overflow")?;
-                let root = self.ledger.rfc6962_root_at(n);
+                let root = self.ledger.try_rfc6962_root_at(n)?;
                 let note = log
                     .sign(signed.checkpoint.size, root, ts)
                     .map_err(|e| format!("signing the C2SP checkpoint failed: {e}"))?;
@@ -2158,17 +2180,16 @@ impl Store {
     /// RFC 6962 consistency proof between two sizes of this log's C2SP
     /// tree, for a C2SP witness (`old` <= `new` <= the number of entries).
     pub fn c2sp_consistency_proof(&self, old: u64, new: u64) -> Result<Vec<Hash>, String> {
-        let leaves = self.ledger.rfc6962_leaves();
+        let entries = self.ledger.size();
         let (Ok(m), Ok(n)) = (usize::try_from(old), usize::try_from(new)) else {
             return Err("tree size out of range".into());
         };
-        if m > n || n > leaves.len() {
+        if m > n || n > entries {
             return Err(format!(
-                "no consistency proof from size {old} to {new}: the log has {} entries",
-                leaves.len()
+                "no consistency proof from size {old} to {new}: the log has {entries} entries"
             ));
         }
-        Ok(self.ledger.rfc6962_consistency_proof(m, n))
+        self.ledger.try_rfc6962_consistency_proof(m, n)
     }
 
     /// Every C2SP checkpoint, oldest first.
@@ -2203,11 +2224,15 @@ impl Store {
             let Some(count) = max.checked_shr(shift).filter(|&c| c > 0) else {
                 break;
             };
-            let hashes = self.ledger.rfc6962_level(shift as usize);
+            let nodes = |from: usize, to: usize| {
+                self.ledger
+                    .rfc6962_nodes(shift as usize, from, to)
+                    .map(|h| h.concat())
+            };
             for n in 0..count / W {
                 f(
                     tile_path(Some(level), n as u64, W),
-                    hashes[n * W..(n + 1) * W].concat(),
+                    nodes(n * W, (n + 1) * W)?,
                 )?;
             }
             let partial: std::collections::BTreeSet<usize> = sizes
@@ -2217,10 +2242,7 @@ impl Store {
                 .collect();
             for c in partial {
                 let n = c / W;
-                f(
-                    tile_path(Some(level), n as u64, c % W),
-                    hashes[n * W..c].concat(),
-                )?;
+                f(tile_path(Some(level), n as u64, c % W), nodes(n * W, c)?)?;
             }
         }
         // entry bundles, in one pass: emitted at each full bundle and at
@@ -2282,7 +2304,7 @@ impl Store {
                 format!("{} is not a checkpoint of this log: {e}", cp_path.display())
             })?;
             let n = usize::try_from(cp.size).unwrap_or(usize::MAX);
-            if n > self.ledger.size() || self.ledger.rfc6962_root_at(n) != cp.root {
+            if n > self.ledger.size() || self.ledger.try_rfc6962_root_at(n)? != cp.root {
                 return Err(format!(
                     "{} holds a tree of size {} that this log does not contain: refusing to overwrite it",
                     cp_path.display(),
@@ -2377,7 +2399,7 @@ impl Store {
                     leaf: None,
                     proof: self
                         .ledger
-                        .inclusion_proof_at(i, size)
+                        .try_inclusion_proof_at(i, size)?
                         .iter()
                         .map(|h| to_hex(h))
                         .collect(),
@@ -2395,10 +2417,10 @@ impl Store {
                 }
                 Some(WireConsistency {
                     old_size: m as u64,
-                    old_root: to_hex(&self.ledger.root_at(m)),
+                    old_root: to_hex(&self.ledger.try_root_at(m)?),
                     proof: self
                         .ledger
-                        .consistency_proof_between(m, size)
+                        .try_consistency_proof_between(m, size)?
                         .iter()
                         .map(|h| to_hex(h))
                         .collect(),
@@ -2578,7 +2600,7 @@ impl Store {
                 a.log.event, a.name
             )
         }));
-        let leaves = self.ledger.leaves();
+        let entries = self.ledger.size();
         let schedule = self.schedule();
         let mut prev: Option<Checkpoint> = None;
         for sc in &self.checkpoints {
@@ -2596,8 +2618,11 @@ impl Store {
                 ));
             }
             match usize::try_from(cp.size) {
-                Ok(n) if n <= leaves.len() => {
-                    if self.ledger.root_at(n) != cp.root {
+                Ok(n) if n <= entries => {
+                    let root = self.ledger.try_root_at(n);
+                    if let Err(e) = &root {
+                        r.problems.push(format!("checkpoint {c}: {e}"));
+                    } else if root != Ok(cp.root) {
                         r.problems.push(format!(
                             "checkpoint {c}: the first {n} stored events do not match its root (events edited, removed or reordered)"
                         ));
@@ -2607,16 +2632,19 @@ impl Store {
                     }
                 }
                 _ => r.problems.push(format!(
-                    "checkpoint {c} covers {} events but only {} are stored (truncated)",
-                    cp.size,
-                    leaves.len()
+                    "checkpoint {c} covers {} events but only {entries} are stored (truncated)",
+                    cp.size
                 )),
             }
             if let Some(p) = &prev {
                 let proof = match (usize::try_from(p.size), usize::try_from(cp.size)) {
-                    (Ok(m), Ok(n)) if m <= n && n <= leaves.len() => {
-                        self.ledger.consistency_proof_between(m, n)
-                    }
+                    (Ok(m), Ok(n)) if m <= n && n <= entries => self
+                        .ledger
+                        .try_consistency_proof_between(m, n)
+                        .unwrap_or_else(|e| {
+                            r.problems.push(format!("checkpoint {c}: {e}"));
+                            Vec::new()
+                        }),
                     _ => Vec::new(),
                 };
                 if let Err(e) = check_progression_with(&schedule, p, &cp, &proof) {
@@ -2707,7 +2735,7 @@ impl Store {
             return;
         };
         let origin = &vkeys[0].name;
-        let leaves = self.ledger.rfc6962_leaves();
+        let entries = self.ledger.size();
         let mut prev: Option<(u64, u64)> = None; // (counter, size)
         for c2 in &self.c2sp_checkpoints {
             let c = c2.counter;
@@ -2739,17 +2767,19 @@ impl Store {
                     .push(format!("C2SP checkpoint {c}: there is no checkpoint {c}")),
             }
             match usize::try_from(cp.size) {
-                Ok(n) if n <= leaves.len() => {
-                    if self.ledger.rfc6962_root_at(n) != cp.root {
+                Ok(n) if n <= entries => {
+                    let root = self.ledger.try_rfc6962_root_at(n);
+                    if let Err(e) = &root {
+                        r.problems.push(format!("C2SP checkpoint {c}: {e}"));
+                    } else if root != Ok(cp.root) {
                         r.problems.push(format!(
                             "C2SP checkpoint {c}: the first {n} stored events do not match its RFC 6962 root"
                         ));
                     }
                 }
                 _ => r.problems.push(format!(
-                    "C2SP checkpoint {c} covers {} events but only {} are stored (truncated)",
-                    cp.size,
-                    leaves.len()
+                    "C2SP checkpoint {c} covers {} events but only {entries} are stored (truncated)",
+                    cp.size
                 )),
             }
             if let Some((pc, ps)) = prev {
@@ -3235,7 +3265,7 @@ mod tests {
         let s = Store::open(&d, false).unwrap();
         assert_eq!(s.c2sp_vkeys(), Some(vkeys.clone()));
         assert_eq!(s.c2sp_checkpoints().len(), 2);
-        let leaves = s.ledger.rfc6962_leaves();
+        let leaves = s.ledger.rfc6962_nodes(0, 0, s.ledger.size()).unwrap();
         for (c2, sc) in s.c2sp_checkpoints().iter().zip(s.checkpoints()) {
             assert_eq!(c2.counter, sc.checkpoint.counter);
             // any C2SP client with the two vkeys accepts it
@@ -3425,7 +3455,7 @@ mod tests {
             assert!(out.join(p).is_file(), "{p}");
         }
         let tile = std::fs::read(out.join("tile/0/000.p/3")).unwrap();
-        let leaves = s.ledger.rfc6962_leaves();
+        let leaves = s.ledger.rfc6962_nodes(0, 0, s.ledger.size()).unwrap();
         assert_eq!(tile, leaves.concat());
         // again: nothing to write
         assert_eq!(s.c2sp_export(&out).unwrap(), (0, w));
@@ -3989,9 +4019,12 @@ mod tests {
         assert_eq!(full.unchecked, 0);
         assert_eq!(full.ledger.root(), s.ledger.root());
         assert_eq!(full.tips_at, s.tips_at);
-        assert_eq!(full.offsets, s.offsets);
+        assert_eq!(
+            full.offsets.read(0, full.offsets.len()),
+            s.offsets.read(0, s.offsets.len())
+        );
         assert_eq!(full.tracker.hosts, hosts);
-        assert_eq!(full.tracker.seen, s.tracker.seen);
+        assert_eq!(full.tracker.seen.entries(), s.tracker.seen.entries());
     }
 
     #[test]
@@ -4022,7 +4055,7 @@ mod tests {
         std::fs::write(&ev, three).unwrap();
         let s = Store::open(&d, false).unwrap();
         assert_eq!((s.unchecked, s.ledger.size()), (0, 3));
-        assert_eq!(s.tracker.seen.len(), 2);
+        assert_eq!(s.tracker.seen.entries().len(), 2);
         std::fs::write(&ev, events).unwrap();
         edit_line(
             &d,
@@ -4246,6 +4279,89 @@ mod tests {
             "{{\"version\":1,\"tenant_id\":\"t\",\"host_id\":\"h\",\"seq_no\":{seq},\
              \"agent_time\":1,\"type\":\"x\",\"severity\":\"info\",\"payload\":\"{payload}\"}}"
         )
+    }
+
+    /// With the tree's full tiles and the event offsets in scratch files,
+    /// a log of several tiles gives the same roots, proofs and C2SP tiles
+    /// as one kept in memory, and memory holds only a tile or so.
+    #[test]
+    fn a_long_log_answers_from_disk_as_from_memory() {
+        let d = tmpdir("long");
+        Store::init(&d).unwrap();
+        Store::c2sp_init(&d, "mnz.example/test-log", None).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        let n = 3 * 256 + 41;
+        for i in 0..n as u64 {
+            s.submit(&plain(i, &format!("e{i}")), false).unwrap();
+            if i == 299 {
+                s.checkpoint().unwrap();
+            }
+        }
+        s.checkpoint().unwrap();
+        assert!(
+            s.ledger.held_hashes() < 2 * (2 * 256 + 16),
+            "{}",
+            s.ledger.held_hashes()
+        );
+        assert!(s.offsets.held() < 256, "{}", s.offsets.held());
+        assert!(
+            s.tracker.seen.held() < 256 * 512 + 4096,
+            "{}",
+            s.tracker.seen.held()
+        );
+        // an early event sent again is still recognised, a changed one is not
+        assert_eq!(
+            s.submit(&plain(5, "e5"), false).unwrap(),
+            Outcome::AlreadyLogged
+        );
+        assert!(matches!(
+            s.submit(&plain(5, "changed"), false).unwrap(),
+            Outcome::Rejected(_)
+        ));
+        let n = n + 1; // the rejection is logged too
+
+        let events: Vec<Event> = (0..n)
+            .map(|i| (&s.read_record(i).unwrap().event).into())
+            .collect();
+        let mut mem = LogIndex::new();
+        for e in &events {
+            mem.append(e);
+        }
+        for size in [1, 255, 256, 300, 513, n] {
+            assert_eq!(s.ledger.try_root_at(size).unwrap(), mem.root_at(size));
+            assert_eq!(
+                s.ledger.try_rfc6962_root_at(size).unwrap(),
+                mem.rfc6962_root_at(size)
+            );
+            assert_eq!(
+                s.ledger.try_inclusion_proof_at(size / 3, size).unwrap(),
+                mem.inclusion_proof_at(size / 3, size)
+            );
+            assert_eq!(
+                s.ledger
+                    .try_consistency_proof_between(size / 2, size)
+                    .unwrap(),
+                mem.consistency_proof_between(size / 2, size)
+            );
+        }
+        let entries: Vec<Vec<u8>> = events.iter().map(Event::canonical).collect();
+        let refs: Vec<&[u8]> = entries.iter().map(Vec::as_slice).collect();
+        let mut want = std::collections::BTreeMap::new();
+        for size in [300, n] {
+            want.extend(c2sp::tlog_tiles(&refs, size).unwrap());
+        }
+        let mut got = std::collections::BTreeMap::new();
+        s.each_tile(&[300, n], &mut |p, b| {
+            got.insert(p, b);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got, want);
+
+        drop(s);
+        let r = Store::open(&d, false).unwrap().verify();
+        assert!(r.problems.is_empty(), "{:?}", r.problems);
+        assert_eq!((r.events, r.checkpoints), (n, 2));
     }
 
     /// Events written in one batch are judged one after another as usual,

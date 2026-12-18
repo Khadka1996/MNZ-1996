@@ -144,18 +144,31 @@ Measured on a 2015 laptop (Intel i5-5200U, 2 cores, 8 GB):
 
 | Events | Checkpoint | Inclusion proof | Consistency proof | Memory |
 |---|---|---|---|---|
-| 200,000 | 1.4 ms | 0.1 ms | < 0.1 ms | 37 MB |
-| 1,000,000 | 2.6 ms | 0.1 ms | < 0.1 ms | 185 MB |
+| 200,000 | 1.7 ms | 0.2 ms | 0.4 ms | 5 MB |
+| 1,000,000 | 2.7 ms | 0.4 ms | 0.4 ms | 5 MB |
+
+(Before the indexes moved to disk: 37 MB and 185 MB, proofs 0.1 ms.)
 
 - **Checkpoints and proofs do not grow with the log.** The store keeps the
   node hashes of both trees (SHA3-256 and the RFC 6962 SHA-256 tree for
   C2SP), so a root or proof for any size is O(log² n) lookups
   (`src/tree.rs`). Before this, each checkpoint rehashed every event:
   174 ms at 20,000 events, projected at about 90 s at 10 million.
-- **Memory is about 185 bytes per event.** Events stay in
-  `events.jsonl`; memory holds the trees (about 130 bytes per event), each
-  event's file offset, and the re-send index. Proofs and tile export read
-  events from disk. Before: about 1.4 KB per event, every event held twice.
+- **Memory does not grow with the log** (5 MB at 1 million events, also
+  with signed events). Events stay in `events.jsonl`. The trees, each
+  event's file offset and the re-send index (which event first used each
+  host's sequence number) go to scratch files in the store's directory in
+  blocks of 256 tree leaves or 32 index entries; memory holds the tree
+  levels above them (one node per 256 events) and the newest unfinished
+  blocks, about 1 KB per host. A tree node below that level is hashed
+  again from at most 128 leaves read from disk, so proofs take 0.2-0.5 ms
+  instead of 0.1. The scratch files are removed from the directory as soon
+  as they are created, so they are never left behind or shared: each open
+  store has its own (about 88 bytes per event on disk while it is open) and
+  rebuilds them from `events.jsonl` when it opens. A store that cannot
+  create files in its directory (a reader without write access) uses the
+  system's temporary directory, and failing that memory. Before: 185 bytes
+  per event in memory, and before that 1.4 KB.
 - **Writes:** about 1,500 events a second on this laptop's SATA SSD with
   an fsync per event. Written in batches with one fsync each (group
   commit, as `mnz-ingest` and `mnz-ledger append` do), about 29,500 a
@@ -174,8 +187,7 @@ Measured on a 2015 laptop (Intel i5-5200U, 2 cores, 8 GB):
   signature (28 s for those 200,000 events).
 - **On disk:** 381 bytes per event, 536 with agent signatures.
 
-Not yet done: opening without reading every event, and Merkle tiles kept on
-disk rather than in memory beyond about 10 million events.
+Not yet done: opening without reading every event.
 
 ## Dependency policy
 
@@ -796,9 +808,10 @@ networks. That is an operational step; the protocol is ready for it.
 - A flood of junk input grows the log (each rejection is logged).
   `mnz-ingest` rate-limits and closes noisy connections; `mnz-ledger append`
   (local, trusted input) does not.
-- The hash trees and a small per-event index are held in memory (about 185
-  bytes per event; the events stay on disk), and opening a store replays the
-  whole log. Fine for millions of events, not for billions.
+- Opening a store replays the whole log (about 15 s per million events,
+  17 s signed), and while it is open its scratch indexes take about 88
+  bytes per event on disk. Fine for millions of events, not yet for
+  billions.
 
 ## Status
 
