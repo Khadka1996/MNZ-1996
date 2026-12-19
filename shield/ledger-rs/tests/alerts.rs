@@ -318,3 +318,92 @@ fn bad_arguments_are_refused() {
     }
     let _ = fs::remove_dir_all(&s.dir);
 }
+
+const RULES: &str = r#"{"version":1,"rules":[{"name":"guessing",
+  "description":"password guessing","match":{"contains":"Failed password"},
+  "count":3,"window":600}]}"#;
+
+#[test]
+fn detection_rules_fire_on_new_events_once() {
+    let s = Setup::new("rules");
+    let rules = s.dir.join("rules.json");
+    fs::write(&rules, RULES).unwrap();
+    let mut args = QUIET.to_vec();
+    args.extend_from_slice(&["--rules", p(&rules)]);
+    // history before the first look is not searched
+    s.log(
+        "Failed password a\nFailed password b\nFailed password c\n",
+        true,
+    );
+    let (a, code, err) = s.alerts(&args);
+    assert_eq!((a.len(), code), (0, 0), "{err}");
+    s.log("Failed password d\nok\nFailed password e\n", true);
+    let (a, code, _) = s.alerts(&args);
+    assert_eq!((a.len(), code), (0, 0)); // two so far
+    s.log("Failed password f\n", true);
+    let (a, code, _) = s.alerts(&args);
+    assert_eq!(kinds(&a), ["seen rule"]);
+    assert_eq!(a[0]["rule"], "guessing");
+    assert_eq!(a[0]["host"], "web-1");
+    assert_eq!(a[0]["event"], 7); // after the registration and six lines
+    assert_eq!(a[0]["payload"], "Failed password f");
+    assert_eq!(code, 1);
+    let (a, code, _) = s.alerts(&args);
+    assert_eq!((a.len(), code), (0, 0));
+    let _ = fs::remove_dir_all(&s.dir);
+}
+
+#[test]
+fn rules_can_search_the_whole_log_and_never_read_a_changed_event() {
+    let s = Setup::new("rules-start");
+    let rules = s.dir.join("rules.json");
+    fs::write(&rules, RULES).unwrap();
+    s.log(
+        "Failed password a\nFailed password b\nFailed password c\n",
+        true,
+    );
+    let mut args = QUIET.to_vec();
+    args.extend_from_slice(&["--rules", p(&rules), "--rules-from", "start"]);
+    let (a, _, _) = s.alerts(&args);
+    assert_eq!(kinds(&a), ["seen rule"]);
+
+    // an event changed on disk: the look fails, nothing is half done
+    let t = Setup::new("rules-tamper");
+    t.log(
+        "Failed password a\nFailed password b\nFailed password c\n",
+        true,
+    );
+    let ev = t.store.join("events.jsonl");
+    let text = fs::read_to_string(&ev).unwrap();
+    fs::write(&ev, text.replace("Failed password b", "Failed passwerd b")).unwrap();
+    let mut args = QUIET.to_vec();
+    args.extend_from_slice(&["--rules", p(&rules), "--rules-from", "start"]);
+    let (a, code, _) = t.alerts(&args);
+    assert_eq!(kinds(&a), ["raised store"]);
+    assert!(a[0]["message"].as_str().unwrap().contains("verify-store"));
+    assert_eq!(code, 1);
+    // put back: the whole log is searched, once
+    fs::write(&ev, &text).unwrap();
+    let (a, _, _) = t.alerts(&args);
+    assert_eq!(kinds(&a), ["cleared store", "seen rule"]);
+    let (a, _, _) = t.alerts(&args);
+    assert!(a.is_empty());
+    let _ = fs::remove_dir_all(&s.dir);
+    let _ = fs::remove_dir_all(&t.dir);
+}
+
+#[test]
+fn a_bad_rules_file_is_refused_before_anything_is_looked_at() {
+    let s = Setup::new("rules-bad");
+    let rules = s.dir.join("rules.json");
+    fs::write(&rules, r#"{"version":1,"rules":[{"name":"x","match":{}}]}"#).unwrap();
+    let mut args = QUIET.to_vec();
+    args.extend_from_slice(&["--rules", p(&rules)]);
+    let (a, code, err) = s.alerts(&args);
+    assert_eq!((a.len(), code), (0, 2));
+    assert!(err.contains("at least one condition"), "{err}");
+    assert!(!s.state.exists());
+    let (_, code, _) = s.alerts(&["--rules-from", "start"]); // needs --rules
+    assert_eq!(code, 2);
+    let _ = fs::remove_dir_all(&s.dir);
+}

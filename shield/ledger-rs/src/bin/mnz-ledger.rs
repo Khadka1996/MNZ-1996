@@ -15,6 +15,7 @@
 //!   mnz-ledger clock         --store DIR [--max-skew SECS] [--max-delay SECS]
 //!   mnz-ledger alerts        --store DIR [--state FILE] [--exec PROGRAM] [--every SECS]
 //!                            [--max-silence SECS] [--min-free-mb N] [--now UNIX]
+//!                            [--rules FILE [--rules-from now|start]]
 //!   mnz-ledger decoy-new     --store DIR --kind KIND --label TEXT [--value TEXT]
 //!   mnz-ledger decoys        --store DIR
 //!   mnz-ledger decoy-touches --store DIR
@@ -62,9 +63,10 @@ use std::process::{exit, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use mnz1996_ledger::admin::{self, AdminPkcs11, AdminReply, AdminRequest};
-use mnz1996_ledger::alerts::{self, free_bytes, Limits, Observed, State};
+use mnz1996_ledger::alerts::{self, free_bytes, Limits, Observed, State, MAX_SEEN_PER_ROUND};
 use mnz1996_ledger::cli::Args;
 use mnz1996_ledger::decoy::Kind;
+use mnz1996_ledger::rules::Rules;
 use mnz1996_ledger::store::{ClockFault, Outcome, Store, StoredCosig, MAX_LINE};
 
 const USAGE: &str = "mnz-ledger — persistent tamper-evident log
@@ -85,6 +87,7 @@ USAGE:
   mnz-ledger clock         --store DIR [--max-skew SECS] [--max-delay SECS]
   mnz-ledger alerts        --store DIR [--state FILE] [--exec PROGRAM] [--every SECS]
                            [--max-silence SECS] [--min-free-mb N] [--now UNIX]
+                           [--rules FILE [--rules-from now|start]]
   mnz-ledger decoy-new     --store DIR --kind KIND --label TEXT [--value TEXT]
                            (KIND: api-key, cloud-key, db-record, admin-user, config-file)
   mnz-ledger decoys        --store DIR
@@ -136,6 +139,8 @@ fn main() {
             "exec",
             "every",
             "min-free-mb",
+            "rules",
+            "rules-from",
         ],
         &["require-auth"],
     )
@@ -619,6 +624,7 @@ fn look(
     dir: &Path,
     st: &mut State,
     limits: Limits,
+    rules: Option<(&Rules, bool)>,
     now: u64,
 ) -> Result<Vec<serde_json::Value>, String> {
     match store {
@@ -626,6 +632,46 @@ fn look(
         None => *store = Some(Store::open(dir, false)?),
     }
     let s = store.as_ref().expect("opened above");
+    // the rules first, on a copy of their counts: if an event cannot be
+    // read, nothing of this look is kept, and the next one starts over
+    let mut found = Vec::new();
+    let mut counts = None;
+    if let Some((rules, from_start)) = rules {
+        let size = s.size();
+        let mut w = st.windows.clone();
+        rules.forget_others(&mut w);
+        let from = match st.events_seen {
+            Some(n) if n <= size => n,
+            Some(_) => {
+                w.clear(); // the log shrank: a rollback alert says so
+                size
+            }
+            None if from_start => 0,
+            None => size,
+        };
+        let from = usize::try_from(from).map_err(|_| "size overflow")?;
+        let mut more = 0;
+        s.events_from(from, |i, e| {
+            for x in rules.event(&mut w, i, e, now) {
+                if found.len() < MAX_SEEN_PER_ROUND {
+                    found.push(x);
+                } else {
+                    more += 1;
+                }
+            }
+        })?;
+        if more > 0 {
+            found.push(serde_json::json!({
+                "alert": "seen", "kind": "rule", "key": "rule:more", "time": now, "more": more,
+                "message": format!("{more} more rule matches in this look"),
+            }));
+        }
+        counts = Some((size, w));
+    }
+    if let Some((size, w)) = counts {
+        st.events_seen = Some(size);
+        st.windows = w;
+    }
     let silent = if limits.max_silence > 0 {
         s.silent_hosts(limits.max_silence, now)
     } else {
@@ -638,7 +684,9 @@ fn look(
         anomalies: s.seq_anomalies(),
         free: free_bytes(s.dir()),
     };
-    Ok(alerts::check(st, limits, &seen))
+    let mut out = alerts::check(st, limits, &seen);
+    out.extend(found);
+    Ok(out)
 }
 
 /// Hand one alert to `prog` on its stdin; Err says why it was not taken.
@@ -688,6 +736,17 @@ fn alerts_cmd(a: &Args, dir: &Path) {
         die(2, "--exec: a program to run");
     }
     let fixed_now = num("now");
+    let rules = a
+        .get("rules")
+        .map(|f| Rules::load(Path::new(f)).unwrap_or_else(|e| die(2, e)));
+    let from_start = match a.get("rules-from") {
+        None | Some("now") => false,
+        Some("start") => true,
+        Some(other) => die(2, format!("--rules-from: now or start, not {other}")),
+    };
+    if a.get("rules-from").is_some() && rules.is_none() {
+        die(2, "--rules-from goes with --rules");
+    }
     let path = a.get("state").map(PathBuf::from);
     let mut st = match &path {
         Some(p) => State::load(p).unwrap_or_else(|e| die(2, e)),
@@ -704,7 +763,8 @@ fn alerts_cmd(a: &Args, dir: &Path) {
     let mut store = None;
     loop {
         let now = fixed_now.unwrap_or_else(now_secs);
-        let new = look(&mut store, dir, &mut st, limits, now).unwrap_or_else(|e| {
+        let r = rules.as_ref().map(|r| (r, from_start));
+        let new = look(&mut store, dir, &mut st, limits, r, now).unwrap_or_else(|e| {
             store = None;
             eprintln!("mnz-ledger alerts: {e}");
             alerts::unreadable(&mut st, now, &e)

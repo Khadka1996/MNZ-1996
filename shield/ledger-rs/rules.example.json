@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "name": "ssh-password-guessing",
+      "description": "many failed SSH passwords from one host",
+      "match": {"contains": "Failed password", "fields": {"ident": "sshd"}},
+      "count": 10, "window": 300, "per": "host"
+    },
+    {
+      "name": "sudo-trouble",
+      "description": "sudo reported an error",
+      "match": {"fields": {"ident": "sudo"}, "severity_at_least": "err"}
+    },
+    {
+      "name": "new-user",
+      "description": "a user account was created",
+      "match": {"contains": "new user: name="}
+    },
+    {
+      "name": "agent-log-tampering",
+      "description": "a watched log was emptied or replaced",
+      "match": {"type": "agent.log-truncated"}
+    },
+    {
+      "name": "syslog-flood",
+      "description": "the agent refused syslog connections",
+      "match": {"type": "agent.syslog-refused"}
+    }
+  ]
+}

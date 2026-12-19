@@ -1243,6 +1243,40 @@ impl Store {
         &self.seq_anomalies
     }
 
+    /// Events `from..` up to the size this store was opened or refreshed
+    /// at, in order, each checked against the log's leaf: an event changed
+    /// on disk is an error, never handed on.
+    pub fn events_from(&self, from: usize, mut f: impl FnMut(usize, &Event)) -> Result<(), String> {
+        let size = self.ledger.size();
+        if from >= size {
+            return Ok(());
+        }
+        let mut i = from;
+        let start = u64::from_be_bytes(self.offsets.get(from)?);
+        self.events.for_each_from(start, MAX_LINE, |_, l| {
+            if i == size {
+                return Ok(()); // written since this store was opened
+            }
+            let rec: Record =
+                serde_json::from_str(l).map_err(|e| format!("{} event {i}: {e}", Self::EVENTS))?;
+            let e = Event::from(&rec.event);
+            if e.leaf_hash() != self.ledger.try_leaf(i)? {
+                return Err(format!(
+                    "event {i} in {} is not the event the log holds there (changed after it \
+                     was logged?): run verify-store",
+                    Self::EVENTS
+                ));
+            }
+            f(i, &e);
+            i += 1;
+            Ok(())
+        })?;
+        if i < size {
+            return Err(format!("{} ends before event {i}", Self::EVENTS));
+        }
+        Ok(())
+    }
+
     /// How many bytes events.jsonl holds.
     pub fn stored_bytes(&self) -> u64 {
         self.events_len
@@ -5575,6 +5609,41 @@ mod tests {
     /// Old events moved to archive/: the store reads, proves and verifies
     /// as before, from the saved index or reading everything, and a reader
     /// opened before goes on as if nothing happened.
+    #[test]
+    fn events_are_read_from_any_position_and_checked() {
+        let mut s = indexed_store("events-from");
+        let n = s.ledger.size();
+        let got = |s: &Store, from| {
+            let mut v = Vec::new();
+            s.events_from(from, |i, e| v.push((i, e.payload.clone())))
+                .unwrap();
+            v
+        };
+        let all = got(&s, 0);
+        assert_eq!(all.len(), n);
+        assert_eq!(
+            all.iter().map(|x| x.0).collect::<Vec<_>>(),
+            (0..n).collect::<Vec<_>>()
+        );
+        let tail = got(&s, n - 5);
+        assert_eq!(tail, all[n - 5..]);
+        assert!(got(&s, n).is_empty());
+        assert!(got(&s, n + 10).is_empty());
+        // across archived events too
+        s.archive(50).unwrap().unwrap();
+        assert_eq!(got(&s, 3), all[3..]);
+        // an event changed on disk is never handed on
+        let ev = s.dir.join(Store::EVENTS);
+        let text = std::fs::read_to_string(&ev).unwrap();
+        let last = all[n - 1].1.clone();
+        std::fs::write(&ev, text.replacen(&format!("\"{last}\""), "\"pX\"", 1)).unwrap();
+        let mut seen = 0;
+        let r = s.events_from(n - 3, |_, _| seen += 1);
+        assert!(r.unwrap_err().contains("verify-store"));
+        assert_eq!(seen, 2);
+        let _ = std::fs::remove_dir_all(&s.dir);
+    }
+
     #[test]
     fn archived_events_are_still_read_and_proven() {
         let mut s = indexed_store("archive");

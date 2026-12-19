@@ -49,6 +49,8 @@ pub mod net;
 #[cfg(kani)]
 mod proofs;
 #[cfg(feature = "tools")]
+pub mod rules;
+#[cfg(feature = "tools")]
 mod seen;
 #[cfg(feature = "tools")]
 pub mod sources;

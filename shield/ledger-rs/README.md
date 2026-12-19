@@ -406,6 +406,42 @@ Alerts are not written into the log themselves (the log's writer may be
 another process); the conditions they report are, and `verify-store`
 still lists every gap.
 
+#### Detection rules
+
+`--rules FILE` adds rules that look at each new event
+([`rules.example.json`](rules.example.json)):
+
+```json
+{"version": 1, "rules": [
+  {"name": "ssh-password-guessing", "description": "many failed SSH passwords from one host",
+   "match": {"contains": "Failed password", "fields": {"ident": "sshd"}},
+   "count": 10, "window": 300, "per": "host"}
+]}
+```
+
+- `match`: every condition given must hold. `type`, `tenant`, `host`
+  (exact); `severity_at_least` (syslog's order, `emerg` worst … `debug`;
+  `critical`, `error`, `warn` also understood); `contains` (text in the
+  payload, exact case); `fields` (fields of a JSON payload, as the agent's
+  journal and syslog events have, equal to the text given).
+- `count` matches (default 1) within `window` seconds, counted per host
+  (`"per": "host"`, the default) or over all hosts (`"all"`). The window
+  is on the ledger's clock, so a host cannot step out of it by lying about
+  its time. A rule that fires counts afresh: a storm gives a few alerts,
+  not one per event.
+- An alert (`"kind": "rule"`) names the rule, the event, its host and
+  type, and carries the first 500 bytes of its payload.
+- Each event is checked against the log's tree before a rule sees it: an
+  event changed on disk stops the look (a `store` alert) instead of being
+  matched or missed. What the rules counted is kept in the state file
+  only once a look has read every new event.
+- A new state file starts at the end of the log; `--rules-from start`
+  searches the whole log once first. A bad rules file is refused before
+  anything is looked at (exit 2).
+
+These are simple matches, not a query language: no regular expressions,
+no correlation between rules, no ATT&CK mapping yet.
+
 ### `mnz-agent` — host agent MVP
 
 Reads one source and emits one signed event per entry on stdout,

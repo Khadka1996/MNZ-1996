@@ -47,6 +47,12 @@ pub struct State {
     /// Alerts not yet taken by the delivery program, oldest first.
     #[serde(default)]
     pub outbox: Vec<Value>,
+    /// Events already searched by the detection rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events_seen: Option<u64>,
+    /// Times of matches still counting towards a rule, by rule and host.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub windows: BTreeMap<String, Vec<u64>>,
 }
 
 impl State {
