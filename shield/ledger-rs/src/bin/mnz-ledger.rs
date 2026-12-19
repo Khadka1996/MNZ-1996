@@ -13,6 +13,8 @@
 //!   mnz-ledger verify-store  --store DIR
 //!   mnz-ledger silence       --store DIR --max-silence SECS [--now UNIX]
 //!   mnz-ledger clock         --store DIR [--max-skew SECS] [--max-delay SECS]
+//!   mnz-ledger alerts        --store DIR [--state FILE] [--exec PROGRAM] [--every SECS]
+//!                            [--max-silence SECS] [--min-free-mb N] [--now UNIX]
 //!   mnz-ledger decoy-new     --store DIR --kind KIND --label TEXT [--value TEXT]
 //!   mnz-ledger decoys        --store DIR
 //!   mnz-ledger decoy-touches --store DIR
@@ -54,11 +56,13 @@
 //!
 //! Exit code: 0 = ok, 1 = check failed / refused, 2 = usage or I/O error.
 
-use std::io::{BufRead, Read};
-use std::path::Path;
-use std::process::exit;
+use std::io::{BufRead, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{exit, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use mnz1996_ledger::admin::{self, AdminPkcs11, AdminReply, AdminRequest};
+use mnz1996_ledger::alerts::{self, free_bytes, Limits, Observed, State};
 use mnz1996_ledger::cli::Args;
 use mnz1996_ledger::decoy::Kind;
 use mnz1996_ledger::store::{ClockFault, Outcome, Store, StoredCosig, MAX_LINE};
@@ -79,6 +83,8 @@ USAGE:
   mnz-ledger verify-store  --store DIR
   mnz-ledger silence       --store DIR --max-silence SECS [--now UNIX]
   mnz-ledger clock         --store DIR [--max-skew SECS] [--max-delay SECS]
+  mnz-ledger alerts        --store DIR [--state FILE] [--exec PROGRAM] [--every SECS]
+                           [--max-silence SECS] [--min-free-mb N] [--now UNIX]
   mnz-ledger decoy-new     --store DIR --kind KIND --label TEXT [--value TEXT]
                            (KIND: api-key, cloud-key, db-record, admin-user, config-file)
   mnz-ledger decoys        --store DIR
@@ -126,6 +132,10 @@ fn main() {
             "witness-vkeys",
             "timeout",
             "keep",
+            "state",
+            "exec",
+            "every",
+            "min-free-mb",
         ],
         &["require-auth"],
     )
@@ -276,6 +286,7 @@ fn main() {
             }
             eprintln!("all registered hosts reported within {max}s");
         }
+        "alerts" => alerts_cmd(&a, dir),
         "clock" => {
             let (skew, delay) = (
                 num("max-skew").unwrap_or(300),
@@ -596,4 +607,142 @@ fn append(dir: &Path, require_auth: bool, every: u64) {
         s.checkpoint().unwrap_or_else(|e| die(2, e));
     }
     eprintln!("accepted {ok}, already logged {dup}, rejected {rej}, gaps {gaps}");
+}
+
+/// How long a delivery program may take with one alert.
+const EXEC_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One look at the store: the new alerts. The store is opened the first
+/// time and refreshed after; after an error it is opened afresh.
+fn look(
+    store: &mut Option<Store>,
+    dir: &Path,
+    st: &mut State,
+    limits: Limits,
+    now: u64,
+) -> Result<Vec<serde_json::Value>, String> {
+    match store {
+        Some(s) => s.refresh()?,
+        None => *store = Some(Store::open(dir, false)?),
+    }
+    let s = store.as_ref().expect("opened above");
+    let silent = if limits.max_silence > 0 {
+        s.silent_hosts(limits.max_silence, now)
+    } else {
+        Vec::new()
+    };
+    let seen = Observed {
+        now,
+        size: s.size(),
+        silent: &silent,
+        anomalies: s.seq_anomalies(),
+        free: free_bytes(s.dir()),
+    };
+    Ok(alerts::check(st, limits, &seen))
+}
+
+/// Hand one alert to `prog` on its stdin; Err says why it was not taken.
+fn hand_on(prog: &str, alert: &serde_json::Value) -> Result<(), String> {
+    let mut c = Command::new(prog)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let line = format!("{alert}\n");
+    let wrote = c.stdin.take().expect("piped").write_all(line.as_bytes());
+    let start = Instant::now();
+    loop {
+        if let Some(status) = c.try_wait().map_err(|e| e.to_string())? {
+            if !status.success() {
+                return Err(status.to_string());
+            }
+            return wrote.map_err(|e| format!("it did not read the alert: {e}"));
+        }
+        if start.elapsed() > EXEC_TIMEOUT {
+            let _ = c.kill();
+            let _ = c.wait();
+            return Err(format!("no answer in {} s", EXEC_TIMEOUT.as_secs()));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Watch the store for silence, gaps, a nearly full disk and a log that
+/// shrank. Each alert is a JSON line on stdout and, with --exec, given to
+/// PROGRAM on its stdin; one it does not take waits in the state file.
+fn alerts_cmd(a: &Args, dir: &Path) {
+    let num = |n: &str| a.u64_opt(n).unwrap_or_else(|e| die(2, e));
+    let min_free_mb = num("min-free-mb").unwrap_or(512);
+    let limits = Limits {
+        max_silence: num("max-silence").unwrap_or(300),
+        min_free_bytes: min_free_mb
+            .checked_mul(1 << 20)
+            .unwrap_or_else(|| die(2, "--min-free-mb: too large")),
+    };
+    let every = num("every");
+    if every == Some(0) {
+        die(2, "--every: at least 1 second");
+    }
+    let exec = a.get("exec");
+    if exec == Some("") {
+        die(2, "--exec: a program to run");
+    }
+    let fixed_now = num("now");
+    let path = a.get("state").map(PathBuf::from);
+    let mut st = match &path {
+        Some(p) => State::load(p).unwrap_or_else(|e| die(2, e)),
+        None => State {
+            version: 1,
+            ..State::default()
+        },
+    };
+    let save = |st: &State| {
+        if let Some(p) = &path {
+            st.save(p).unwrap_or_else(|e| die(2, e));
+        }
+    };
+    let mut store = None;
+    loop {
+        let now = fixed_now.unwrap_or_else(now_secs);
+        let new = look(&mut store, dir, &mut st, limits, now).unwrap_or_else(|e| {
+            store = None;
+            eprintln!("mnz-ledger alerts: {e}");
+            alerts::unreadable(&mut st, now, &e)
+        });
+        let mut out = std::io::stdout().lock();
+        for x in &new {
+            if writeln!(out, "{x}").and_then(|_| out.flush()).is_err() {
+                die(2, "output closed");
+            }
+        }
+        drop(out);
+        if exec.is_some() {
+            st.outbox.extend(new.iter().cloned());
+        }
+        save(&st);
+        if let Some(prog) = exec {
+            // in order; each one taken is saved at once, so none goes twice
+            while let Some(x) = st.outbox.first() {
+                if let Err(e) = hand_on(prog, x) {
+                    eprintln!(
+                        "mnz-ledger alerts: {prog} did not take an alert ({e}); {} kept for the next try",
+                        st.outbox.len()
+                    );
+                    break;
+                }
+                st.outbox.remove(0);
+                save(&st);
+            }
+        }
+        let Some(secs) = every else {
+            // news that something is over is not a reason to look
+            let only_cleared = new.iter().all(|x| x["alert"] == "cleared");
+            let well = st.active.is_empty() && only_cleared && st.outbox.is_empty();
+            if well {
+                eprintln!("mnz-ledger alerts: nothing to report");
+            }
+            exit(if well { 0 } else { 1 });
+        };
+        std::thread::sleep(Duration::from_secs(secs));
+    }
 }

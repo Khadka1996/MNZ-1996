@@ -1233,6 +1233,16 @@ impl Store {
         &self.dir
     }
 
+    /// How many events the log holds.
+    pub fn size(&self) -> u64 {
+        self.ledger.size() as u64
+    }
+
+    /// Every sequence-number anomaly (gap, repeat, step back), oldest first.
+    pub fn seq_anomalies(&self) -> &[crate::SeqAnomaly] {
+        &self.seq_anomalies
+    }
+
     /// How many bytes events.jsonl holds.
     pub fn stored_bytes(&self) -> u64 {
         self.events_len

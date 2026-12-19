@@ -330,6 +330,7 @@ mnz-ledger prove --store log/ --from-size "$(mnz-witness size --dir w/)" \
 mnz-ledger verify-store --store log/                 # full self-audit
 mnz-ledger silence --store log/ --max-silence 300    # hosts that went quiet
 mnz-ledger clock   --store log/                      # hosts whose clock is wrong
+mnz-ledger alerts  --store log/ --state alerts.json --exec ./notify.sh --every 60
 mnz-ledger revoke-host --store log/ --tenant acme --host web-1 --reason "stolen"
 mnz-ledger rotate-key  --store log/                  # hand the log over to a new key
 mnz-ledger archive     --store log/ --keep 65536     # move older events to log/archive/
@@ -373,6 +374,37 @@ checkpoint (both signatures, key-ID, root and chain tip of its prefix,
 progression from the previous one) and every witness cosignature. Edits,
 deletions, reorders, truncation, duplicated lines, stripped agent signatures
 and forged checkpoint lines are all reported (`tests/tools.rs`).
+
+### `mnz-ledger alerts` — silence, gaps, a full disk
+
+`mnz-ledger alerts` watches a store (read-only, also while `mnz-ingest`
+runs) and reports, as one JSON line each on stdout:
+
+| Kind | When | Reported |
+|---|---|---|
+| `silence` | a registered host sent nothing, not even a heartbeat, for `--max-silence` s (default 300; revoked hosts are left out) | raised, then cleared when it is back |
+| `gap` / `replay` | a host's sequence numbers jumped (events lost or deleted before logging), repeated or went back | once each; more than 100 in one look become one alert with a count |
+| `disk` | less than `--min-free-mb` (default 512) free on the store's disk | raised, then cleared once a tenth more is free |
+| `rollback` | the log, or its list of anomalies, is shorter than at the last look: replaced or rolled back | once |
+| `store` | the store cannot be read | raised, then cleared |
+
+```json
+{"alert":"seen","kind":"gap","key":"gap:acme/web-1:3","host":"web-1","tenant":"acme","event":3,"expected":2,"got":3,"missing":1,"message":"acme/web-1: events missing before they were logged (event 3: expected sequence 2, got 3)","time":1797705910}
+```
+
+`--state FILE` keeps what was already said, so a run from cron every
+minute reports each change once. `--exec PROGRAM` hands each alert to a
+program of your choice on its stdin (mail, chat, a pager): no network
+client is built in. An alert the program does not take (it fails, or gives
+no answer in 30 s) waits in the state file and is tried again, in order;
+none is dropped, and none is handed on twice. `--every SECS` keeps
+watching; without it, one look, and the exit status is 1 while anything
+is wrong or still owed to the program, 0 otherwise (2 for a usage error).
+0 turns off `--max-silence` or `--min-free-mb`.
+
+Alerts are not written into the log themselves (the log's writer may be
+another process); the conditions they report are, and `verify-store`
+still lists every gap.
 
 ### `mnz-agent` — host agent MVP
 

@@ -409,6 +409,21 @@ pub fn test_dir(name: &str) -> std::path::PathBuf {
     d
 }
 
+/// Free space for this user on the disk that holds `dir`, where the system
+/// can say.
+pub fn free_bytes(dir: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let s = rustix::fs::statvfs(dir).ok()?;
+        Some(s.f_bavail.saturating_mul(s.f_frsize))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

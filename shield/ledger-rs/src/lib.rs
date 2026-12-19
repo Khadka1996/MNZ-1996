@@ -23,6 +23,8 @@ pub mod bundle;
 pub mod admin;
 #[cfg(feature = "tools")]
 pub mod agent;
+#[cfg(feature = "tools")]
+pub mod alerts;
 #[cfg(feature = "anchor")]
 pub mod anchor;
 pub mod c2sp;

@@ -35,8 +35,8 @@ zeroize = { version = "1", optional = true }
 # exchange (X25519MLKEM768) is preferred.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"], optional = true }
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std"], optional = true }
-# Only for network ingest: free space on the store's disk (statvfs), which the
-# standard library cannot tell. A safe API, so this crate stays free of
+# Free space on the store's disk (statvfs), which the standard library
+# cannot tell: for `mnz-ledger alerts` and network ingest. A safe API, so this crate stays free of
 # `unsafe`. Tier C.
 rustix = { version = "1", default-features = false, features = ["std", "fs"], optional = true }
 # Only for hardware keys (feature `hsm`): the standard PKCS#11 interface to
@@ -75,7 +75,7 @@ default = ["bundle", "tools", "net", "hsm", "anchor"]
 # without it (build with --no-default-features for a serde-free core).
 bundle = ["dep:serde", "dep:serde_json"]
 # mnz-ledger (persistent store), mnz-witness, mnz-agent.
-tools = ["bundle", "dep:getrandom", "dep:zeroize"]
+tools = ["bundle", "dep:getrandom", "dep:zeroize", "dep:rustix"]
 # mnz-ingest (mTLS server) and mnz-send (mTLS client).
 net = ["tools", "dep:rustls", "dep:webpki", "dep:rustix"]
 # Log and witness Ed25519 keys inside a PKCS#11 token (HSM).

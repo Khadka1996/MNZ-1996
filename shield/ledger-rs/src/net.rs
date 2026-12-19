@@ -470,21 +470,6 @@ enum Work {
     ),
 }
 
-/// Free space for this user on the disk that holds `dir`, where the system
-/// can say.
-fn free_bytes(dir: &Path) -> Option<u64> {
-    #[cfg(unix)]
-    {
-        let s = rustix::fs::statvfs(dir).ok()?;
-        Some(s.f_bavail.saturating_mul(s.f_frsize))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-        None
-    }
-}
-
 /// Whether the writer should sign a checkpoint now: `since` events arrived
 /// since the last one, `elapsed` time passed, `closing` at shutdown.
 fn checkpoint_due(cfg: &IngestConfig, since: u64, elapsed: Duration, closing: bool) -> bool {
@@ -555,7 +540,7 @@ fn writer(mut store: Store, jobs: mpsc::Receiver<Work>, cfg: IngestConfig, log: 
                     }
                     let peer = &j.peer;
                     let check = |s: &Submission| cert_allows(peer, &s.tenant_id, &s.host_id);
-                    let free = free_bytes(store.dir()).unwrap_or(u64::MAX);
+                    let free = crate::fsutil::free_bytes(store.dir()).unwrap_or(u64::MAX);
                     let low = free < cfg.min_free_bytes;
                     if low != disk_low {
                         disk_low = low;
