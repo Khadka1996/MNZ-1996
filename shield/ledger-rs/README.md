@@ -323,6 +323,7 @@ mnz-witness init --dir w/ --log-key-id <KEY-ID from `mnz-ledger pubkey`>
 
 mnz-agent run --state agent.json --file /var/log/auth.log --follow --heartbeat 60 \
   | mnz-ledger append --store log/ --require-auth --checkpoint-every 100
+# or --journal, or --syslog-udp 127.0.0.1:5514 (see mnz-agent below)
 
 mnz-ledger prove --store log/ --from-size "$(mnz-witness size --dir w/)" \
   | mnz-witness observe --dir w/ - | mnz-ledger add-cosig --store log/ -
@@ -375,7 +376,34 @@ and forged checkpoint lines are all reported (`tests/tools.rs`).
 
 ### `mnz-agent` — host agent MVP
 
-Tails a file and emits one signed event per line on stdout, immediately.
+Reads one source and emits one signed event per entry on stdout,
+immediately. The source is a file (`--file LOG`, one event per line), the
+systemd journal (`--journal`) or syslog messages (`--syslog-udp ADDR`,
+`--syslog-tcp ADDR`). One agent state serves one source: give each source
+its own agent and host name.
+
+```bash
+mnz-agent run --state j.json --journal --follow [--unit ssh.service] | mnz-ledger append ...
+mnz-agent run --state s.json --syslog-udp 127.0.0.1:5514 --syslog-tcp 127.0.0.1:5514 | ...
+```
+
+- **Journal:** read through `journalctl -o json --all`. Each event's
+  payload keeps the message, priority (as the event's severity: `emerg` …
+  `debug`), identifier, unit, PID, UID, command, executable, host, boot and
+  the entry's cursor. The cursor is saved with the event, and the next run
+  goes on after it (`--after-cursor`), so nothing is read twice and a crash
+  shows up as a sequence gap, as for files. A new agent starts at the newest
+  entry and logs where (`agent.journal-start`); `--journal-from start` reads
+  the whole journal instead. A line that cannot be read is logged
+  (`agent.journal-unreadable`), never skipped. Fields starting with `_`
+  (UID, PID, unit, executable) are set by journald; the message, priority
+  and identifier are whatever the sender said.
+- **Syslog:** RFC 5424 and RFC 3164 messages, over UDP or over TCP
+  (RFC 6587: octet-counted or one per line), are split into their fields;
+  the sender's address is kept. Syslog has no authentication, so the agent
+  listens on loopback addresses only unless `--allow-remote` is given. A TCP
+  stream that cannot be read on is closed and logged
+  (`agent.syslog-stream-broken`); at most 64 TCP connections at once.
 
 - **Forward-secure epoch keys:** every N events (`--epoch-events`, default
   1000) the seed is ratcheted (`SHA3(SHIELD-v1-RATCHET ‖ seed)`), the old seed
@@ -840,8 +868,13 @@ networks. That is an operational step; the protocol is ready for it.
   happened at the times they claim. RSA-PSS signatures and signers named by
   key identifier are not supported (refused). No OpenTimestamps/blockchain
   anchor yet.
-- The agent sees only what reaches the file. A host that is already
-  compromised can lie before signing (THREAT-MODEL.md, residual risks).
+- The agent sees only what reaches the file, the journal or its syslog
+  port. A host that is already compromised can lie before signing
+  (THREAT-MODEL.md, residual risks). Journal entries removed before the
+  agent read them (vacuuming, rotation while it was stopped) are not
+  noticed. Syslog has no position to resume from: messages sent while the
+  agent is down, or received but not yet signed when it crashes, are lost
+  without a gap; UDP may also drop them under load.
 - A flood of junk input grows the log (each rejection is logged).
   `mnz-ingest` rate-limits and closes noisy connections; `mnz-ledger append`
   (local, trusted input) does not.

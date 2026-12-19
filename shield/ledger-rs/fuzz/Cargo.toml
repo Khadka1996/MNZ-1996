@@ -75,3 +75,10 @@ path = "fuzz_targets/store_submit.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "agent_sources"
+path = "fuzz_targets/agent_sources.rs"
+test = false
+doc = false
+bench = false

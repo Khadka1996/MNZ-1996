@@ -2,25 +2,45 @@
 //!
 //!   mnz-agent init   --state FILE --tenant T --host H   (prints the key to register)
 //!   mnz-agent pubkey --state FILE
-//!   mnz-agent run    --state FILE --file LOG [--follow] [--heartbeat SECS]
-//!                    [--epoch-events N] [--type T] [--severity S]
+//!   mnz-agent run    --state FILE SOURCE [--follow] [--heartbeat SECS]
+//!                    [--epoch-events N] [--type T]
 //!
-//! `run` turns each new line of LOG into a signed event and writes it to
-//! stdout immediately (pipe it into `mnz-ledger append`). With `--follow` it
-//! keeps watching the file and sends a heartbeat after SECS of silence. If
-//! the file shrinks, or another file takes its name (log rotation), it
-//! reports that as an event and reads from the start. A running agent reads
-//! the old file to its end first.
+//! SOURCE is one of
+//!   --file LOG [--severity S]
+//!   --journal [--unit U] [--journal-from now|start]
+//!   --syslog-udp ADDR and/or --syslog-tcp ADDR [--allow-remote]
+//!
+//! `run` turns each new line of LOG, journal entry or syslog message into a
+//! signed event and writes it to stdout immediately (pipe it into
+//! `mnz-ledger append`). With `--follow` it keeps watching (syslog always
+//! does) and sends a heartbeat after SECS of silence.
+//!
+//! * A file that shrinks, or another file under its name (log rotation), is
+//!   reported as an event and read from its start. A running agent reads the
+//!   old file to its end first.
+//! * The journal is read with `journalctl -o json`; the cursor of each entry
+//!   is saved with its event, and the next run goes on after it. A new agent
+//!   starts at the newest entry (`--journal-from start`: the oldest).
+//! * Syslog (RFC 5424 or RFC 3164; over TCP octet-counted or one per line)
+//!   is taken on loopback addresses only unless `--allow-remote` is given:
+//!   anyone who can reach the port can send anything.
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::Path;
-use std::process::exit;
+use std::process::{exit, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mnz1996_ledger::agent::Agent;
 use mnz1996_ledger::bundle::to_hex;
 use mnz1996_ledger::cli::Args;
+use mnz1996_ledger::sources::{
+    fit_payload, journal_entry, next_frame, syslog_message, MAX_SYSLOG_MESSAGE,
+};
 use mnz1996_ledger::AGENT_HEARTBEAT_EVENT;
 
 const CHUNK: u64 = 1 << 20;
@@ -30,8 +50,13 @@ const USAGE: &str = "mnz-agent — host agent
 USAGE:
   mnz-agent init   --state FILE --tenant T --host H
   mnz-agent pubkey --state FILE
-  mnz-agent run    --state FILE --file LOG [--follow] [--heartbeat SECS]
-                   [--epoch-events N] [--type T] [--severity S]
+  mnz-agent run    --state FILE SOURCE [--follow] [--heartbeat SECS]
+                   [--epoch-events N] [--type T]
+
+SOURCE, one of:
+  --file LOG [--severity S]
+  --journal [--unit U] [--journal-from now|start]
+  --syslog-udp ADDR and/or --syslog-tcp ADDR [--allow-remote]
 ";
 
 fn die(code: i32, msg: impl std::fmt::Display) -> ! {
@@ -54,8 +79,12 @@ fn main() {
             "epoch-events",
             "type",
             "severity",
+            "unit",
+            "journal-from",
+            "syslog-udp",
+            "syslog-tcp",
         ],
-        &["follow"],
+        &["follow", "journal", "allow-remote"],
     )
     .unwrap_or_else(|e| die(2, format!("{e}\n\n{USAGE}")));
     if a.command.is_empty() || a.command == "help" {
@@ -111,7 +140,7 @@ fn file_id(m: &std::fs::Metadata) -> Option<String> {
 }
 
 /// Signs and writes out one event: type, severity, payload, bytes consumed.
-type Send<'a> = dyn FnMut(&mut Agent, &str, &str, &str, u64) + 'a;
+type SendEvent<'a> = dyn FnMut(&mut Agent, &str, &str, &str, u64) + 'a;
 
 /// Hand on the lines after `ag.offset`, one chunk at most; false if there
 /// was nothing to hand on. A last line without its newline waits for the
@@ -141,23 +170,77 @@ fn read_on(
     usable > 0
 }
 
+/// What every source shares: how often to beat, when to change keys.
+struct Common {
+    follow: bool,
+    heartbeat: u64,
+    epoch_events: u64,
+}
+
+impl Common {
+    /// How long to wait for the next entry before a heartbeat is due.
+    fn wait(&self, last: Instant) -> Duration {
+        if self.heartbeat == 0 {
+            return Duration::from_secs(3600);
+        }
+        Duration::from_secs(self.heartbeat).saturating_sub(last.elapsed())
+    }
+}
+
+/// The agent, bound to `source`, after its unconfirmed lines are out.
+fn start(state: &Path, source: &str, out: &mut impl Write) -> Agent {
+    let mut ag = Agent::open(state).unwrap_or_else(|e| die(2, e));
+    ag.claim_source(source).unwrap_or_else(|e| die(2, e));
+    emit(out, &ag.startup_lines());
+    ag
+}
+
 fn run(a: &Args, state: &Path) {
-    let file = a.req("file").unwrap_or_else(|e| die(2, e));
-    let follow = a.flag("follow");
-    let heartbeat = a
-        .u64_opt("heartbeat")
-        .unwrap_or_else(|e| die(2, e))
-        .unwrap_or(60);
-    let epoch_events = a
-        .u64_opt("epoch-events")
-        .unwrap_or_else(|e| die(2, e))
-        .unwrap_or(1000);
+    let file = a.get("file");
+    let journal = a.flag("journal");
+    let syslog = a.get("syslog-udp").is_some() || a.get("syslog-tcp").is_some();
+    if [file.is_some(), journal, syslog]
+        .iter()
+        .filter(|&&s| s)
+        .count()
+        != 1
+    {
+        die(
+            2,
+            format!("run reads one source: --file LOG, --journal, or --syslog-udp/--syslog-tcp ADDR\n\n{USAGE}"),
+        );
+    }
+    if file.is_none() && a.get("severity").is_some() {
+        die(
+            2,
+            "--severity is for --file: journal entries and syslog messages carry their own",
+        );
+    }
+    let common = Common {
+        follow: a.flag("follow"),
+        heartbeat: a
+            .u64_opt("heartbeat")
+            .unwrap_or_else(|e| die(2, e))
+            .unwrap_or(60),
+        epoch_events: a
+            .u64_opt("epoch-events")
+            .unwrap_or_else(|e| die(2, e))
+            .unwrap_or(1000),
+    };
+    match file {
+        Some(f) => run_file(a, state, f, &common),
+        None if journal => run_journal(a, state, &common),
+        None => run_syslog(a, state, &common),
+    }
+}
+
+fn run_file(a: &Args, state: &Path, file: &str, c: &Common) {
+    let (follow, heartbeat, epoch_events) = (c.follow, c.heartbeat, c.epoch_events);
     let typ = a.get("type").unwrap_or("log.line").to_string();
     let sev = a.get("severity").unwrap_or("info").to_string();
-    let mut ag = Agent::open(state).unwrap_or_else(|e| die(2, e));
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    emit(&mut out, &ag.startup_lines());
+    let mut ag = start(state, "file", &mut out);
 
     let mut send = |ag: &mut Agent, typ: &str, sev: &str, payload: &str, consumed: u64| {
         let lines = ag
@@ -167,7 +250,7 @@ fn run(a: &Args, state: &Path) {
     };
     // A file shorter than the position in it was cut back: say so, and read
     // it from its start. Also for a renamed file that this agent still holds.
-    let notice_cut = |f: &File, ag: &mut Agent, send: &mut Send| {
+    let notice_cut = |f: &File, ag: &mut Agent, send: &mut SendEvent| {
         let len = f.metadata().unwrap_or_else(|e| die(2, e)).len();
         let was = ag.offset;
         if len < was {
@@ -229,5 +312,308 @@ fn run(a: &Args, state: &Path) {
             last_emit = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// `journalctl` printing entries as JSON, every field whole.
+fn journalctl(unit: Option<&str>) -> Command {
+    let mut c = Command::new("journalctl");
+    c.args(["-o", "json", "--all", "--no-pager", "--quiet"])
+        .stdin(Stdio::null());
+    if let Some(u) = unit {
+        c.arg(format!("--unit={u}"));
+    }
+    c
+}
+
+/// Lines from `r`, one by one, then `None` at its end.
+fn lines_to(r: impl Read + Send + 'static, tx: SyncSender<Option<String>>) {
+    std::thread::spawn(move || {
+        let mut r = BufReader::new(r);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match r.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf);
+                    let line = line.trim_end_matches(['\n', '\r']).to_string();
+                    if tx.send(Some(line)).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+        let _ = tx.send(None);
+    });
+}
+
+fn run_journal(a: &Args, state: &Path, c: &Common) {
+    let typ = a.get("type").unwrap_or("journal.entry");
+    let unit = a.get("unit");
+    let from = a.get("journal-from").unwrap_or("now");
+    if from != "now" && from != "start" {
+        die(2, format!("--journal-from: now or start, not {from}"));
+    }
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let mut ag = start(state, "journal", &mut out);
+    let failed = |o: &std::process::Output| {
+        die(
+            2,
+            format!(
+                "journalctl failed ({}): {}",
+                o.status,
+                String::from_utf8_lossy(&o.stderr).trim()
+            ),
+        )
+    };
+    if ag.cursor.is_none() && from == "now" {
+        // a new agent: from the newest entry on, and the log says where
+        let o = journalctl(unit)
+            .args(["-n", "1"])
+            .output()
+            .unwrap_or_else(|e| die(2, format!("journalctl: {e}")));
+        if !o.status.success() {
+            failed(&o);
+        }
+        let text = String::from_utf8_lossy(&o.stdout);
+        let cursor = text
+            .lines()
+            .rev()
+            .find_map(|l| journal_entry(l).ok())
+            .map(|e| e.cursor);
+        let p = serde_json::json!({ "from": "now", "cursor": cursor }).to_string();
+        let lines = match &cursor {
+            Some(cur) => ag.journal_event("agent.journal-start", "info", &p, cur, c.epoch_events),
+            None => ag.event("agent.journal-start", "info", &p, 0, c.epoch_events),
+        };
+        emit(&mut out, &lines.unwrap_or_else(|e| die(2, e)));
+    }
+    let mut cmd = journalctl(unit);
+    if let Some(cur) = &ag.cursor {
+        cmd.arg(format!("--after-cursor={cur}"));
+    }
+    if c.follow {
+        cmd.arg("--follow");
+    }
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| die(2, format!("journalctl: {e}")));
+    let (tx, rx) = sync_channel(1024);
+    lines_to(child.stdout.take().expect("piped"), tx);
+    let mut errs = child.stderr.take().expect("piped");
+    let said = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = errs.read_to_string(&mut s);
+        s
+    });
+    let mut last = Instant::now();
+    loop {
+        let lines = match rx.recv_timeout(c.wait(last)) {
+            Ok(Some(line)) if line.is_empty() => continue,
+            Ok(Some(line)) => match journal_entry(&line) {
+                Ok(e) => ag.journal_event(typ, e.severity, &e.payload, &e.cursor, c.epoch_events),
+                // never skipped without a word; the position stays put
+                Err(err) => {
+                    let mut f = serde_json::Map::new();
+                    f.insert("error".into(), err.into());
+                    let p = fit_payload(f, &line);
+                    ag.event("agent.journal-unreadable", "warn", &p, 0, c.epoch_events)
+                }
+            },
+            Ok(None) | Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                if !c.follow || c.heartbeat == 0 {
+                    continue;
+                }
+                let p = serde_json::json!({ "cursor": ag.cursor });
+                ag.event(
+                    AGENT_HEARTBEAT_EVENT,
+                    "info",
+                    &p.to_string(),
+                    0,
+                    c.epoch_events,
+                )
+            }
+        };
+        emit(&mut out, &lines.unwrap_or_else(|e| die(2, e)));
+        last = Instant::now();
+    }
+    let status = child
+        .wait()
+        .unwrap_or_else(|e| die(2, format!("journalctl: {e}")));
+    let said = said.join().unwrap_or_default();
+    if !status.success() {
+        die(2, format!("journalctl failed ({status}): {}", said.trim()));
+    }
+    if c.follow {
+        die(2, format!("journalctl stopped: {}", said.trim()));
+    }
+}
+
+/// What the syslog listeners hand on.
+enum Got {
+    Message(String, Vec<u8>),
+    /// A TCP stream that cannot be read on; it is closed.
+    Broken(String, String),
+}
+
+/// Connections taken at once over TCP; more are closed at once.
+const MAX_TCP: usize = 64;
+
+fn listen_addr(a: &Args, name: &str) -> Option<SocketAddr> {
+    let v = a.get(name)?;
+    let addr: SocketAddr = v.parse().unwrap_or_else(|_| {
+        die(
+            2,
+            format!("--{name}: not an address like 127.0.0.1:514: {v}"),
+        )
+    });
+    if !addr.ip().is_loopback() && !a.flag("allow-remote") {
+        die(
+            2,
+            format!(
+                "--{name} {v}: not a loopback address. Syslog has no authentication: \
+                 anyone who reaches the port can send anything. Add --allow-remote \
+                 to take messages from other machines"
+            ),
+        );
+    }
+    Some(addr)
+}
+
+fn udp_listener(sock: UdpSocket, tx: SyncSender<Got>) {
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; MAX_SYSLOG_MESSAGE];
+        loop {
+            match sock.recv_from(&mut buf) {
+                Ok((n, peer)) => {
+                    if tx
+                        .send(Got::Message(format!("udp:{peer}"), buf[..n].to_vec()))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("mnz-agent: syslog over udp: {e}");
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    });
+}
+
+fn tcp_stream(mut s: TcpStream, peer: String, tx: SyncSender<Got>) {
+    let mut buf = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        while let Some(frame) = next_frame(&mut buf) {
+            match frame {
+                Ok(f) => {
+                    if tx.send(Got::Message(peer.clone(), f)).is_err() {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Got::Broken(peer, e));
+                    return;
+                }
+            }
+        }
+        match s.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    // the last message of a stream may lack its newline
+    if !buf.is_empty() {
+        let _ = tx.send(Got::Message(peer, buf));
+    }
+}
+
+fn tcp_listener(l: TcpListener, tx: SyncSender<Got>) {
+    let open = Arc::new(AtomicUsize::new(0));
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(s) = s else { continue };
+            let peer = s
+                .peer_addr()
+                .map_or_else(|_| "tcp:?".into(), |p| format!("tcp:{p}"));
+            if open.fetch_add(1, Ordering::SeqCst) >= MAX_TCP {
+                open.fetch_sub(1, Ordering::SeqCst);
+                eprintln!("mnz-agent: {MAX_TCP} syslog connections open: {peer} closed");
+                continue;
+            }
+            let (tx, open) = (tx.clone(), open.clone());
+            std::thread::spawn(move || {
+                tcp_stream(s, peer, tx);
+                open.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+}
+
+fn run_syslog(a: &Args, state: &Path, c: &Common) {
+    let typ = a.get("type").unwrap_or("syslog.message");
+    let (udp, tcp) = (listen_addr(a, "syslog-udp"), listen_addr(a, "syslog-tcp"));
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let mut ag = start(state, "syslog", &mut out);
+    let (tx, rx): (SyncSender<Got>, Receiver<Got>) = sync_channel(4096);
+    if let Some(addr) = udp {
+        let sock =
+            UdpSocket::bind(addr).unwrap_or_else(|e| die(2, format!("--syslog-udp {addr}: {e}")));
+        let at = sock.local_addr().unwrap_or(addr);
+        eprintln!("mnz-agent: syslog over udp on {at}");
+        udp_listener(sock, tx.clone());
+    }
+    if let Some(addr) = tcp {
+        let l =
+            TcpListener::bind(addr).unwrap_or_else(|e| die(2, format!("--syslog-tcp {addr}: {e}")));
+        let at = l.local_addr().unwrap_or(addr);
+        eprintln!("mnz-agent: syslog over tcp on {at}");
+        tcp_listener(l, tx.clone());
+    }
+    drop(tx);
+    let mut taken: u64 = 0;
+    let mut last = Instant::now();
+    loop {
+        let lines = match rx.recv_timeout(c.wait(last)) {
+            Ok(Got::Message(peer, data)) => {
+                let m = syslog_message(&data, &peer);
+                taken += 1;
+                ag.event(typ, m.severity, &m.payload, 0, c.epoch_events)
+            }
+            Ok(Got::Broken(peer, error)) => {
+                let p = serde_json::json!({ "peer": peer, "error": error });
+                ag.event(
+                    "agent.syslog-stream-broken",
+                    "warn",
+                    &p.to_string(),
+                    0,
+                    c.epoch_events,
+                )
+            }
+            Err(RecvTimeoutError::Disconnected) => die(2, "syslog listeners stopped"),
+            Err(RecvTimeoutError::Timeout) => {
+                if c.heartbeat == 0 {
+                    continue;
+                }
+                let p = serde_json::json!({ "messages": taken });
+                ag.event(
+                    AGENT_HEARTBEAT_EVENT,
+                    "info",
+                    &p.to_string(),
+                    0,
+                    c.epoch_events,
+                )
+            }
+        };
+        emit(&mut out, &lines.unwrap_or_else(|e| die(2, e)));
+        last = Instant::now();
     }
 }

@@ -45,7 +45,7 @@ does not exist as code yet.
 
 | Component (source doc) | Status |
 |---|---|
-| Rust agent: collection, send-now, heartbeats, mTLS 24h certs (ARCHITECTURE, THREAT-MODEL) | 🟡 file tail, signing, send-now over mTLS (`mnz-send`), heartbeats, silence and truncation detection; 1-day client certs from `dev-certs.sh`, and the server refuses certificates valid longer than `--max-cert-days` (default 7); CRL revocation applied live, open connections cut off; ❌ OCSP, kernel sources |
+| Rust agent: collection, send-now, heartbeats, mTLS 24h certs (ARCHITECTURE, THREAT-MODEL) | 🟡 file tail, systemd journal (`journalctl`, resumed from the saved cursor), syslog over UDP/TCP (RFC 5424 and 3164, loopback only unless `--allow-remote`), signing, send-now over mTLS (`mnz-send`), heartbeats, silence and truncation detection; 1-day client certs from `dev-certs.sh`, and the server refuses certificates valid longer than `--max-cert-days` (default 7); CRL revocation applied live, open connections cut off; ❌ OCSP, kernel sources |
 | Ingest API, Node LTS + Fastify, schema validation (ARCHITECTURE) | 🟡 built in **Rust** instead (`mnz-ingest`, decision record in DEPENDENCY-POLICY.md): TLS 1.3 mTLS, strict JSON schema (unknown fields rejected), certificate-to-host binding, rate/connection/reject limits. Fastify still planned for the public/dashboard API |
 | Streaming / cache (NATS or Redis) | ❌ |
 | Detection rules, ATT&CK mapping (THREAT-MODEL §18) | ❌ |
@@ -118,7 +118,8 @@ does not exist as code yet.
 3. ✅ **First witness:** `mnz-witness` (countersigns only append-only growth,
    convicts equivocation/forks with offline-checkable evidence) and
    witness thresholds in `mnz-verify`.
-4. ✅ **Agent MVP:** `mnz-agent` (collect from a file, sign with
+4. ✅ **Agent MVP:** `mnz-agent` (collect from a file, the systemd journal
+   or syslog, sign with
    forward-secure epoch keys, send now, heartbeats).
 
 5. ✅ **Network ingest:** `mnz-ingest` / `mnz-send`, TLS 1.3 mutual TLS,

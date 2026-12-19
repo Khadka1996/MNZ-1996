@@ -28,6 +28,7 @@ A target fails on a panic, an integer overflow, an input that takes over
 | `anchor` | RFC 3161 tokens and PEM | a token that verifies states the time the TSA stamped |
 | `store_replay` | edits to a store's files on disk | if verification finds no problem, the covered events are the genuine ones |
 | `store_submit` | event lines from agents | nothing unsigned is accepted for a registered host; the store stays verifiable |
+| `agent_sources` | syslog messages, TCP syslog streams cut anywhere, journal entries | payloads are JSON objects within the limit; severity matches priority; framing invents no bytes and no frame is overlong |
 
 The targets were themselves tested: with four checks removed from a copy of
 the library (root comparison on replay, unsigned events from a registered

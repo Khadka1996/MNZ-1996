@@ -44,6 +44,12 @@ struct StateFile {
     /// Which file `offset` is a position in (see `Agent::file_id`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     file_id: Option<String>,
+    /// Where the events come from: "file", "journal" or "syslog".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+    /// The journal entry last logged (`journalctl --after-cursor`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cursor: Option<String>,
 }
 
 impl Drop for StateFile {
@@ -57,7 +63,12 @@ impl StateFile {
     /// once: growing it would leave copies of the seed in freed memory.
     fn to_json(&self) -> Result<Zeroizing<Vec<u8>>, String> {
         // JSON escapes a byte to at most 6 ("\u0000")
-        let text = self.tenant_id.len() + self.host_id.len() + self.seed.len();
+        let text = self.tenant_id.len()
+            + self.host_id.len()
+            + self.seed.len()
+            + self.file_id.as_ref().map_or(0, String::len)
+            + self.source.as_ref().map_or(0, String::len)
+            + self.cursor.as_ref().map_or(0, String::len);
         let size = 6 * (text + self.pending.as_ref().map_or(0, String::len)) + 512;
         let mut b = Zeroizing::new(Vec::with_capacity(size));
         serde_json::to_writer(&mut *b, self).map_err(|e| e.to_string())?;
@@ -81,6 +92,10 @@ pub struct Agent {
     /// name (log rotation) must be read from its start. Saved with the next
     /// event.
     pub file_id: Option<String>,
+    /// Where the events come from, once a run has said so.
+    source: Option<String>,
+    /// The journal entry last turned into an event.
+    pub cursor: Option<String>,
 }
 
 /// Cut a payload to the ledger's limit at a character boundary.
@@ -116,6 +131,8 @@ impl Agent {
             pending: None,
             events_in_epoch: 0,
             file_id: None,
+            source: None,
+            cursor: None,
         };
         create_secret(path, &st.to_json()?)?;
         Ok(agent_public_key(&seed))
@@ -145,6 +162,8 @@ impl Agent {
             pending: st.pending.take(),
             events_in_epoch: st.events_in_epoch,
             file_id: st.file_id.take(),
+            source: st.source.take(),
+            cursor: st.cursor.take(),
         })
     }
 
@@ -160,8 +179,38 @@ impl Agent {
             pending: self.pending.clone(),
             events_in_epoch: self.events_in_epoch,
             file_id: self.file_id.clone(),
+            source: self.source.clone(),
+            cursor: self.cursor.clone(),
         };
         atomic_write(&self.path, &st.to_json()?, true)
+    }
+
+    /// Bind this state to one source ("file", "journal" or "syslog"): a
+    /// file offset or a journal cursor means nothing to another source, and
+    /// one agent's sequence numbers cannot serve two. A state from before
+    /// sources were saved belongs to the source its position says.
+    pub fn claim_source(&mut self, source: &str) -> Result<(), String> {
+        let had = match &self.source {
+            Some(s) => s.clone(),
+            None if self.cursor.is_some() => "journal".into(),
+            None if self.offset > 0 || self.file_id.is_some() => "file".into(),
+            None => {
+                self.source = Some(source.into());
+                return self.save();
+            }
+        };
+        if had != source {
+            return Err(format!(
+                "{}: this agent reads the {had}, not the {source}: \
+                 give each source its own agent (mnz-agent init) and host name",
+                self.path.display()
+            ));
+        }
+        if self.source.is_none() {
+            self.source = Some(had);
+            self.save()?;
+        }
+        Ok(())
     }
 
     /// Current epoch public key.
@@ -230,6 +279,31 @@ impl Agent {
         consumed: u64,
         epoch_events: u64,
     ) -> Result<Vec<String>, String> {
+        self.record(typ, severity, payload, consumed, None, epoch_events)
+    }
+
+    /// Make one signed event for the journal entry at `cursor`, which is
+    /// saved with it (see [`Agent::event`]).
+    pub fn journal_event(
+        &mut self,
+        typ: &str,
+        severity: &str,
+        payload: &str,
+        cursor: &str,
+        epoch_events: u64,
+    ) -> Result<Vec<String>, String> {
+        self.record(typ, severity, payload, 0, Some(cursor), epoch_events)
+    }
+
+    fn record(
+        &mut self,
+        typ: &str,
+        severity: &str,
+        payload: &str,
+        consumed: u64,
+        cursor: Option<&str>,
+        epoch_events: u64,
+    ) -> Result<Vec<String>, String> {
         let mut out = Vec::new();
         if epoch_events > 0 && self.events_in_epoch >= epoch_events {
             out.push(self.rotate()?);
@@ -237,6 +311,9 @@ impl Agent {
         let line = self.sign_line(self.next_seq, typ, severity, payload)?;
         self.next_seq = self.next_seq.checked_add(1).ok_or("sequence exhausted")?;
         self.offset = self.offset.saturating_add(consumed);
+        if let Some(c) = cursor {
+            self.cursor = Some(c.into());
+        }
         if out.is_empty() {
             self.pending = None; // a later event is persisted: announcement settled
         }
@@ -323,6 +400,39 @@ mod tests {
             a.event("log.line", "info", "x", 1, 3).unwrap();
         }
         assert_eq!(Agent::open(&st).unwrap().epoch, 2); // after 3 and 6 events
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_journal_cursor_is_saved_with_its_event() {
+        let base = crate::fsutil::test_dir("agent-cursor");
+        let st = base.join("agent.json");
+        Agent::init(&st, "acme", "web-1").unwrap();
+        let mut a = Agent::open(&st).unwrap();
+        a.claim_source("journal").unwrap();
+        assert_eq!(a.cursor, None);
+        for (i, c) in ["s=1;i=5", "s=1;i=6", "s=1;i=7"].iter().enumerate() {
+            let lines = a.journal_event("journal.entry", "err", "{}", c, 2).unwrap();
+            assert_eq!(lines.len(), if i == 2 { 2 } else { 1 }); // rotated before the third
+            let b = Agent::open(&st).unwrap();
+            assert_eq!(b.cursor.as_deref(), Some(*c));
+            assert_eq!(b.next_seq, a.next_seq);
+        }
+        assert_eq!(a.offset, 0);
+        // a state that follows one source is not used for another
+        let mut a = Agent::open(&st).unwrap();
+        assert!(a.claim_source("file").unwrap_err().contains("journal"));
+        assert!(a.claim_source("syslog").is_err());
+        a.claim_source("journal").unwrap();
+        // a state from before sources were saved, that read a file
+        let old = base.join("old.json");
+        Agent::init(&old, "acme", "web-2").unwrap();
+        let mut a = Agent::open(&old).unwrap();
+        a.event("log.line", "info", "x", 5, 0).unwrap();
+        let mut a = Agent::open(&old).unwrap();
+        assert!(a.claim_source("journal").is_err());
+        a.claim_source("file").unwrap();
+        assert!(Agent::open(&old).unwrap().claim_source("syslog").is_err());
         let _ = std::fs::remove_dir_all(&base);
     }
 

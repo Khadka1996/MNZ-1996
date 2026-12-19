@@ -48,6 +48,8 @@ pub mod net;
 mod proofs;
 #[cfg(feature = "tools")]
 mod seen;
+#[cfg(feature = "tools")]
+pub mod sources;
 mod spill;
 #[cfg(feature = "tools")]
 pub mod store;
