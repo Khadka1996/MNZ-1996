@@ -387,6 +387,7 @@ runs) and reports, as one JSON line each on stdout:
 | `disk` | less than `--min-free-mb` (default 512) free on the store's disk | raised, then cleared once a tenth more is free |
 | `rollback` | the log, or its list of anomalies, is shorter than at the last look: replaced or rolled back | once |
 | `store` | the store cannot be read | raised, then cleared |
+| `rules` | the detection rules cannot read the new events (an event changed on disk) | raised, then cleared |
 
 ```json
 {"alert":"seen","kind":"gap","key":"gap:acme/web-1:3","host":"web-1","tenant":"acme","event":3,"expected":2,"got":3,"missing":1,"message":"acme/web-1: events missing before they were logged (event 3: expected sequence 2, got 3)","time":1797705910}
@@ -432,9 +433,12 @@ still lists every gap.
 - An alert (`"kind": "rule"`) names the rule, the event, its host and
   type, and carries the first 500 bytes of its payload.
 - Each event is checked against the log's tree before a rule sees it: an
-  event changed on disk stops the look (a `store` alert) instead of being
-  matched or missed. What the rules counted is kept in the state file
-  only once a look has read every new event.
+  event changed on disk is never matched or missed silently; it raises a
+  `rules` alert (cleared once the rules can read on), and the silence,
+  gap and disk checks go on meanwhile. What the rules counted is kept in
+  the state file only once a look has read every new event.
+- Tenants and hosts appear in alert keys as a JSON pair
+  (`silence:["acme","web-1"]`), so names holding `/` cannot run together.
 - A new state file starts at the end of the log; `--rules-from start`
   searches the whole log once first. A bad rules file is refused before
   anything is looked at (exit 2).

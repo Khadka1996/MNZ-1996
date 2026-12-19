@@ -99,6 +99,12 @@ pub struct Observed<'a> {
     pub free: Option<u64>,
 }
 
+/// A tenant and host as one part of a key, unambiguous whatever the names
+/// hold: `["a/b","c"]` is not `["a","b/c"]`.
+pub fn pair_key(tenant: &str, host: &str) -> String {
+    serde_json::to_string(&[tenant, host]).unwrap_or_default()
+}
+
 /// One alert: what happened, to what, in words, and the details.
 fn alert(now: u64, what: &str, kind: &str, key: &str, message: String, details: Value) -> Value {
     let mut a = json!({
@@ -190,7 +196,7 @@ pub fn check(state: &mut State, limits: Limits, seen: &Observed) -> Vec<Value> {
             SeqAnomalyKind::Duplicate => ("replay", "a sequence number repeated"),
             SeqAnomalyKind::Backwards => ("replay", "sequence numbers went backwards"),
         };
-        let key = format!("{kind}:{}/{}:{}", a.tenant_id, a.host_id, a.index);
+        let key = format!("{kind}:{}:{}", pair_key(&a.tenant_id, &a.host_id), a.index);
         let message = format!(
             "{}/{}: {what} (event {}: expected sequence {}, got {})",
             a.tenant_id, a.host_id, a.index, a.expected, a.got
@@ -226,7 +232,7 @@ pub fn check(state: &mut State, limits: Limits, seen: &Observed) -> Vec<Value> {
     };
     let keys: Vec<String> = silent
         .iter()
-        .map(|(t, h, _)| format!("silence:{t}/{h}"))
+        .map(|(t, h, _)| format!("silence:{}", pair_key(t, h)))
         .collect();
     clear_unless(st, &mut out, now, "silence", |k| {
         keys.iter().any(|x| x == k)
@@ -257,6 +263,22 @@ pub fn check(state: &mut State, limits: Limits, seen: &Observed) -> Vec<Value> {
             clear_unless(st, &mut out, now, "disk", |_| false)
         }
         _ => {}
+    }
+    out
+}
+
+/// The detection rules could not read the new events (`Some(error)`):
+/// raised once, and cleared by a look that could (`None`). The other
+/// checks go on either way.
+pub fn rules_trouble(state: &mut State, now: u64, error: Option<&str>) -> Vec<Value> {
+    let mut out = Vec::new();
+    match error {
+        Some(e) => {
+            let message = format!("the detection rules cannot read the new events: {e}");
+            let d = json!({ "error": e });
+            raise(state, &mut out, now, "rules", "rules", message, d);
+        }
+        None => clear_unless(state, &mut out, now, "rules", |_| false),
     }
     out
 }
@@ -329,7 +351,7 @@ mod tests {
         };
         let quiet = [("acme".to_string(), "web-1".to_string(), 301)];
         let a = check(&mut st, lim, &look(5, &quiet, &[], None));
-        assert_eq!(said(&a), ["raised silence silence:acme/web-1"]);
+        assert_eq!(said(&a), [r#"raised silence silence:["acme","web-1"]"#]);
         assert_eq!(a[0]["seconds"], 301);
         assert_eq!(a[0]["time"], 1000);
         assert!(a[0]["message"].as_str().unwrap().contains("acme/web-1"));
@@ -337,12 +359,29 @@ mod tests {
         assert!(check(&mut st, lim, &look(5, &quiet, &[], None)).is_empty());
         assert_eq!(st.active.len(), 1);
         let a = check(&mut st, lim, &look(6, &[], &[], None));
-        assert_eq!(said(&a), ["cleared silence silence:acme/web-1"]);
+        assert_eq!(said(&a), [r#"cleared silence silence:["acme","web-1"]"#]);
         assert!(st.active.is_empty());
         // turned off while raised: cleared, not left hanging
         check(&mut st, lim, &look(6, &quiet, &[], None));
         let a = check(&mut st, OFF, &look(6, &[], &[], None));
-        assert_eq!(said(&a), ["cleared silence silence:acme/web-1"]);
+        assert_eq!(said(&a), [r#"cleared silence silence:["acme","web-1"]"#]);
+    }
+
+    /// Names may hold '/': tenant "a/b" with host "c" is not tenant "a"
+    /// with host "b/c", and one cannot hide the other's alert.
+    #[test]
+    fn hosts_whose_names_run_together_are_told_apart() {
+        let mut st = State::default();
+        let lim = Limits {
+            max_silence: 1,
+            ..OFF
+        };
+        let one = ("a/b".to_string(), "c".to_string(), 9);
+        let two = ("a".to_string(), "b/c".to_string(), 9);
+        let a = check(&mut st, lim, &look(1, &[one.clone(), two], &[], None));
+        assert_eq!(a.len(), 2);
+        let a = check(&mut st, lim, &look(1, &[one], &[], None));
+        assert_eq!(said(&a), [r#"cleared silence silence:["a","b/c"]"#]);
     }
 
     #[test]
@@ -353,14 +392,14 @@ mod tests {
             gap(7, "web-2", 4, 4, SeqAnomalyKind::Duplicate),
         ];
         let a = check(&mut st, OFF, &look(10, &[], &an[..1], None));
-        assert_eq!(said(&a), ["seen gap gap:acme/web-1:3"]);
+        assert_eq!(said(&a), [r#"seen gap gap:["acme","web-1"]:3"#]);
         assert_eq!(a[0]["missing"], 3);
         assert_eq!(
             (a[0]["expected"].as_u64(), a[0]["got"].as_u64()),
             (Some(2), Some(5))
         );
         let a = check(&mut st, OFF, &look(10, &[], &an, None));
-        assert_eq!(said(&a), ["seen replay replay:acme/web-2:7"]);
+        assert_eq!(said(&a), [r#"seen replay replay:["acme","web-2"]:7"#]);
         assert!(check(&mut st, OFF, &look(10, &[], &an, None)).is_empty());
         assert!(st.active.is_empty()); // nothing to clear later
         assert_eq!(st.anomalies_seen, 2);
@@ -425,6 +464,17 @@ mod tests {
         assert!(unreadable(&mut st, 6, "again").is_empty());
         let a = check(&mut st, OFF, &look(0, &[], &[], None));
         assert_eq!(said(&a), ["cleared store store"]);
+    }
+
+    #[test]
+    fn trouble_with_the_rules_is_raised_and_cleared() {
+        let mut st = State::default();
+        let a = rules_trouble(&mut st, 5, Some("event 3 changed"));
+        assert_eq!(said(&a), ["raised rules rules"]);
+        assert!(rules_trouble(&mut st, 6, Some("again")).is_empty());
+        let a = rules_trouble(&mut st, 7, None);
+        assert_eq!(said(&a), ["cleared rules rules"]);
+        assert!(rules_trouble(&mut st, 8, None).is_empty());
     }
 
     #[test]

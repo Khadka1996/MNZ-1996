@@ -376,16 +376,18 @@ fn rules_can_search_the_whole_log_and_never_read_a_changed_event() {
     let ev = t.store.join("events.jsonl");
     let text = fs::read_to_string(&ev).unwrap();
     fs::write(&ev, text.replace("Failed password b", "Failed passwerd b")).unwrap();
-    let mut args = QUIET.to_vec();
+    // the other checks go on all the same: one changed event must not
+    // blind the alerts for silence, gaps and the disk
+    let mut args = vec!["--max-silence", "0", "--min-free-mb", "999999999"];
     args.extend_from_slice(&["--rules", p(&rules), "--rules-from", "start"]);
     let (a, code, _) = t.alerts(&args);
-    assert_eq!(kinds(&a), ["raised store"]);
-    assert!(a[0]["message"].as_str().unwrap().contains("verify-store"));
+    assert_eq!(kinds(&a), ["raised disk", "raised rules"]);
+    assert!(a[1]["message"].as_str().unwrap().contains("verify-store"));
     assert_eq!(code, 1);
     // put back: the whole log is searched, once
     fs::write(&ev, &text).unwrap();
     let (a, _, _) = t.alerts(&args);
-    assert_eq!(kinds(&a), ["cleared store", "seen rule"]);
+    assert_eq!(kinds(&a), ["cleared rules", "seen rule"]);
     let (a, _, _) = t.alerts(&args);
     assert!(a.is_empty());
     let _ = fs::remove_dir_all(&s.dir);

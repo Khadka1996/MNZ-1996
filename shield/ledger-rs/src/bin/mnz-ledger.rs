@@ -632,45 +632,21 @@ fn look(
         None => *store = Some(Store::open(dir, false)?),
     }
     let s = store.as_ref().expect("opened above");
-    // the rules first, on a copy of their counts: if an event cannot be
-    // read, nothing of this look is kept, and the next one starts over
+    // the rules on a copy of their counts: if an event cannot be read,
+    // nothing of what they counted is kept and the next look starts over;
+    // the other checks go on all the same
     let mut found = Vec::new();
-    let mut counts = None;
+    let mut trouble = Vec::new();
     if let Some((rules, from_start)) = rules {
-        let size = s.size();
-        let mut w = st.windows.clone();
-        rules.forget_others(&mut w);
-        let from = match st.events_seen {
-            Some(n) if n <= size => n,
-            Some(_) => {
-                w.clear(); // the log shrank: a rollback alert says so
-                size
+        match search(s, st, rules, from_start, now) {
+            Ok(done) => {
+                st.events_seen = Some(done.size);
+                st.windows = done.windows;
+                found = done.alerts;
+                trouble = alerts::rules_trouble(st, now, None);
             }
-            None if from_start => 0,
-            None => size,
-        };
-        let from = usize::try_from(from).map_err(|_| "size overflow")?;
-        let mut more = 0;
-        s.events_from(from, |i, e| {
-            for x in rules.event(&mut w, i, e, now) {
-                if found.len() < MAX_SEEN_PER_ROUND {
-                    found.push(x);
-                } else {
-                    more += 1;
-                }
-            }
-        })?;
-        if more > 0 {
-            found.push(serde_json::json!({
-                "alert": "seen", "kind": "rule", "key": "rule:more", "time": now, "more": more,
-                "message": format!("{more} more rule matches in this look"),
-            }));
+            Err(e) => trouble = alerts::rules_trouble(st, now, Some(&e)),
         }
-        counts = Some((size, w));
-    }
-    if let Some((size, w)) = counts {
-        st.events_seen = Some(size);
-        st.windows = w;
     }
     let silent = if limits.max_silence > 0 {
         s.silent_hosts(limits.max_silence, now)
@@ -685,8 +661,64 @@ fn look(
         free: free_bytes(s.dir()),
     };
     let mut out = alerts::check(st, limits, &seen);
+    out.extend(trouble);
     out.extend(found);
     Ok(out)
+}
+
+/// What one search by the detection rules found.
+struct Searched {
+    /// The log's size searched to.
+    size: u64,
+    /// The rules' counts after it.
+    windows: std::collections::BTreeMap<String, Vec<u64>>,
+    alerts: Vec<serde_json::Value>,
+}
+
+/// The detection rules over the events not yet searched. Nothing in `st`
+/// changes: the caller keeps the result only if all of it was read.
+fn search(
+    s: &Store,
+    st: &State,
+    rules: &Rules,
+    from_start: bool,
+    now: u64,
+) -> Result<Searched, String> {
+    let size = s.size();
+    let mut w = st.windows.clone();
+    rules.forget_others(&mut w);
+    let from = match st.events_seen {
+        Some(n) if n <= size => n,
+        Some(_) => {
+            w.clear(); // the log shrank: a rollback alert says so
+            size
+        }
+        None if from_start => 0,
+        None => size,
+    };
+    let from = usize::try_from(from).map_err(|_| "size overflow")?;
+    let mut found = Vec::new();
+    let mut more = 0;
+    s.events_from(from, |i, e| {
+        for x in rules.event(&mut w, i, e, now) {
+            if found.len() < MAX_SEEN_PER_ROUND {
+                found.push(x);
+            } else {
+                more += 1;
+            }
+        }
+    })?;
+    if more > 0 {
+        found.push(serde_json::json!({
+            "alert": "seen", "kind": "rule", "key": "rule:more", "time": now, "more": more,
+            "message": format!("{more} more rule matches in this look"),
+        }));
+    }
+    Ok(Searched {
+        size,
+        windows: w,
+        alerts: found,
+    })
 }
 
 /// Hand one alert to `prog` on its stdin; Err says why it was not taken.

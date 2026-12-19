@@ -246,8 +246,9 @@ impl Rules {
                 continue;
             }
             let (group, who) = if r.per_host() {
-                let g = format!("{}/{}", e.tenant_id, e.host_id);
-                (g.clone(), g)
+                // unambiguous: tenant "a/b" + host "c" is not "a" + "b/c"
+                let g = crate::alerts::pair_key(&e.tenant_id, &e.host_id);
+                (g, format!("{}/{}", e.tenant_id, e.host_id))
             } else {
                 ("*".to_string(), "all hosts".to_string())
             };
@@ -361,7 +362,7 @@ mod tests {
         assert_eq!(a[0]["alert"], "seen");
         assert_eq!(a[0]["kind"], "rule");
         assert_eq!(a[0]["rule"], "ssh-guessing");
-        assert_eq!(a[0]["key"], "rule:ssh-guessing:acme/web-1:2");
+        assert_eq!(a[0]["key"], r#"rule:ssh-guessing:["acme","web-1"]:2"#);
         assert_eq!(
             (a[0]["event"].as_u64(), a[0]["matches"].as_u64()),
             (Some(2), Some(3))
@@ -403,6 +404,22 @@ mod tests {
         let a = all.event(&mut w, 2, &fail(102, "c"), 0);
         assert_eq!(a.len(), 1);
         assert_eq!(a[0]["key"], "rule:ssh-guessing:*:2");
+    }
+
+    #[test]
+    fn hosts_whose_names_run_together_count_apart() {
+        let r = Rules::parse(SSH).unwrap();
+        let mut w = BTreeMap::new();
+        let mut at = |tenant: &str, host: &str, i| {
+            let mut e = fail(100 + i as u64, host);
+            e.tenant_id = tenant.into();
+            r.event(&mut w, i, &e, 0)
+        };
+        assert!(at("a/b", "c", 0).is_empty());
+        assert!(at("a", "b/c", 1).is_empty());
+        assert!(at("a/b", "c", 2).is_empty()); // two of three for "a/b" + "c"
+        assert!(at("a", "b/c", 3).is_empty());
+        assert_eq!(at("a/b", "c", 4).len(), 1);
     }
 
     #[test]
@@ -532,7 +549,10 @@ mod tests {
         r.event(&mut w, 0, &fail(100, "web-1"), 0);
         w.insert("gone|acme/web-1".into(), vec![1, 2]);
         r.forget_others(&mut w);
-        assert_eq!(w.keys().collect::<Vec<_>>(), ["ssh-guessing|acme/web-1"]);
+        assert_eq!(
+            w.keys().collect::<Vec<_>>(),
+            [r#"ssh-guessing|["acme","web-1"]"#]
+        );
     }
 
     #[test]
