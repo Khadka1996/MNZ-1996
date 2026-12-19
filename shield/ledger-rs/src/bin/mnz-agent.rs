@@ -9,6 +9,7 @@
 //!   --file LOG [--severity S]
 //!   --journal [--unit U] [--journal-from now|start]
 //!   --syslog-udp ADDR and/or --syslog-tcp ADDR [--allow-remote]
+//!                     [--syslog-idle SECS]
 //!
 //! `run` turns each new line of LOG, journal entry or syslog message into a
 //! signed event and writes it to stdout immediately (pipe it into
@@ -39,7 +40,8 @@ use mnz1996_ledger::agent::Agent;
 use mnz1996_ledger::bundle::to_hex;
 use mnz1996_ledger::cli::Args;
 use mnz1996_ledger::sources::{
-    fit_payload, journal_entry, next_frame, syslog_message, MAX_SYSLOG_MESSAGE,
+    fit_payload, journal_cursor_in, journal_entry, next_frame, syslog_message, MAX_JOURNAL_LINE,
+    MAX_SYSLOG_MESSAGE,
 };
 use mnz1996_ledger::AGENT_HEARTBEAT_EVENT;
 
@@ -57,10 +59,17 @@ SOURCE, one of:
   --file LOG [--severity S]
   --journal [--unit U] [--journal-from now|start]
   --syslog-udp ADDR and/or --syslog-tcp ADDR [--allow-remote]
+                    [--syslog-idle SECS]
 ";
 
+/// A line on stderr. A closed stderr (a daemon's) is no reason to stop:
+/// `eprintln!` would panic, and in a listener thread silently end it.
+fn note(msg: impl std::fmt::Display) {
+    let _ = writeln!(std::io::stderr(), "mnz-agent: {msg}");
+}
+
 fn die(code: i32, msg: impl std::fmt::Display) -> ! {
-    eprintln!("mnz-agent: {msg}");
+    note(msg);
     exit(code)
 }
 
@@ -83,6 +92,7 @@ fn main() {
             "journal-from",
             "syslog-udp",
             "syslog-tcp",
+            "syslog-idle",
         ],
         &["follow", "journal", "allow-remote"],
     )
@@ -326,25 +336,63 @@ fn journalctl(unit: Option<&str>) -> Command {
     c
 }
 
-/// Lines from `r`, one by one, then `None` at its end.
-fn lines_to(r: impl Read + Send + 'static, tx: SyncSender<Option<String>>) {
+/// What the journal reader hands on.
+enum JLine {
+    Line(String),
+    /// A line longer than [`MAX_JOURNAL_LINE`]: its first bytes and its
+    /// length. The rest was read past, not kept.
+    Oversized(Vec<u8>, u64),
+    End,
+}
+
+/// The first bytes of an overlong line kept to find its cursor in.
+const OVERSIZED_PREFIX: usize = 64 * 1024;
+
+/// Lines from `r`, one by one, none longer than [`MAX_JOURNAL_LINE`] in
+/// memory, then `End`.
+fn lines_to(r: impl Read + Send + 'static, tx: SyncSender<JLine>) {
     std::thread::spawn(move || {
         let mut r = BufReader::new(r);
         let mut buf = Vec::new();
+        let mut len: u64 = 0; // of the current line, kept or not
         loop {
+            let (got, newline) = match r.fill_buf() {
+                Ok([]) | Err(_) => break,
+                Ok(b) => match b.iter().position(|&c| c == b'\n') {
+                    Some(i) => (&b[..i], Some(i + 1)),
+                    None => (b, None),
+                },
+            };
+            len += got.len() as u64;
+            let keep = if len > MAX_JOURNAL_LINE as u64 {
+                OVERSIZED_PREFIX
+            } else {
+                MAX_JOURNAL_LINE
+            };
+            let room = keep.saturating_sub(buf.len());
+            buf.extend_from_slice(&got[..got.len().min(room)]);
+            let used = newline.unwrap_or(got.len());
+            r.consume(used);
+            if newline.is_none() {
+                continue;
+            }
+            let item = if len > MAX_JOURNAL_LINE as u64 {
+                buf.truncate(OVERSIZED_PREFIX);
+                JLine::Oversized(std::mem::take(&mut buf), len)
+            } else {
+                let line = String::from_utf8_lossy(&buf);
+                JLine::Line(line.trim_end_matches('\r').to_string())
+            };
             buf.clear();
-            match r.read_until(b'\n', &mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let line = String::from_utf8_lossy(&buf);
-                    let line = line.trim_end_matches(['\n', '\r']).to_string();
-                    if tx.send(Some(line)).is_err() {
-                        return;
-                    }
-                }
+            len = 0;
+            if tx.send(item).is_err() {
+                return;
             }
         }
-        let _ = tx.send(None);
+        if !buf.is_empty() {
+            let _ = tx.send(JLine::Line(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        let _ = tx.send(JLine::End);
     });
 }
 
@@ -413,8 +461,22 @@ fn run_journal(a: &Args, state: &Path, c: &Common) {
     let mut last = Instant::now();
     loop {
         let lines = match rx.recv_timeout(c.wait(last)) {
-            Ok(Some(line)) if line.is_empty() => continue,
-            Ok(Some(line)) => match journal_entry(&line) {
+            Ok(JLine::Line(line)) if line.is_empty() => continue,
+            Ok(JLine::Oversized(start, bytes)) => match journal_cursor_in(&start) {
+                Some(cur) => {
+                    let p = serde_json::json!({ "cursor": cur, "bytes": bytes });
+                    let p = p.to_string();
+                    ag.journal_event("agent.journal-oversized", "warn", &p, &cur, c.epoch_events)
+                }
+                None => {
+                    let p = serde_json::json!({
+                        "error": format!("an entry of {bytes} bytes, no cursor at its start"),
+                    });
+                    let p = p.to_string();
+                    ag.event("agent.journal-unreadable", "warn", &p, 0, c.epoch_events)
+                }
+            },
+            Ok(JLine::Line(line)) => match journal_entry(&line) {
                 Ok(e) => ag.journal_event(typ, e.severity, &e.payload, &e.cursor, c.epoch_events),
                 // never skipped without a word; the position stays put
                 Err(err) => {
@@ -424,7 +486,7 @@ fn run_journal(a: &Args, state: &Path, c: &Common) {
                     ag.event("agent.journal-unreadable", "warn", &p, 0, c.epoch_events)
                 }
             },
-            Ok(None) | Err(RecvTimeoutError::Disconnected) => break,
+            Ok(JLine::End) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {
                 if !c.follow || c.heartbeat == 0 {
                     continue;
@@ -459,7 +521,12 @@ enum Got {
     Message(String, Vec<u8>),
     /// A TCP stream that cannot be read on; it is closed.
     Broken(String, String),
+    /// A TCP connection closed at once: all places were taken.
+    Refused(String),
 }
+
+/// Refusals are logged at most once a minute, with how many there were.
+const REFUSED_EVERY: Duration = Duration::from_secs(60);
 
 /// Connections taken at once over TCP; more are closed at once.
 const MAX_TCP: usize = 64;
@@ -499,7 +566,7 @@ fn udp_listener(sock: UdpSocket, tx: SyncSender<Got>) {
                     }
                 }
                 Err(e) => {
-                    eprintln!("mnz-agent: syslog over udp: {e}");
+                    note(format!("syslog over udp: {e}"));
                     std::thread::sleep(Duration::from_millis(100));
                 }
             }
@@ -507,7 +574,11 @@ fn udp_listener(sock: UdpSocket, tx: SyncSender<Got>) {
     });
 }
 
-fn tcp_stream(mut s: TcpStream, peer: String, tx: SyncSender<Got>) {
+fn tcp_stream(mut s: TcpStream, peer: String, tx: SyncSender<Got>, idle: Duration) {
+    // a connection that sends nothing for `idle` gives its place back
+    if s.set_read_timeout(Some(idle)).is_err() {
+        return;
+    }
     let mut buf = Vec::new();
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
@@ -535,7 +606,7 @@ fn tcp_stream(mut s: TcpStream, peer: String, tx: SyncSender<Got>) {
     }
 }
 
-fn tcp_listener(l: TcpListener, tx: SyncSender<Got>) {
+fn tcp_listener(l: TcpListener, tx: SyncSender<Got>, idle: Duration) {
     let open = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {
         for s in l.incoming() {
@@ -545,12 +616,15 @@ fn tcp_listener(l: TcpListener, tx: SyncSender<Got>) {
                 .map_or_else(|_| "tcp:?".into(), |p| format!("tcp:{p}"));
             if open.fetch_add(1, Ordering::SeqCst) >= MAX_TCP {
                 open.fetch_sub(1, Ordering::SeqCst);
-                eprintln!("mnz-agent: {MAX_TCP} syslog connections open: {peer} closed");
+                note(format!("{MAX_TCP} syslog connections open: {peer} closed"));
+                if tx.send(Got::Refused(peer)).is_err() {
+                    return;
+                }
                 continue;
             }
             let (tx, open) = (tx.clone(), open.clone());
             std::thread::spawn(move || {
-                tcp_stream(s, peer, tx);
+                tcp_stream(s, peer, tx, idle);
                 open.fetch_sub(1, Ordering::SeqCst);
             });
         }
@@ -560,6 +634,14 @@ fn tcp_listener(l: TcpListener, tx: SyncSender<Got>) {
 fn run_syslog(a: &Args, state: &Path, c: &Common) {
     let typ = a.get("type").unwrap_or("syslog.message");
     let (udp, tcp) = (listen_addr(a, "syslog-udp"), listen_addr(a, "syslog-tcp"));
+    let idle = a
+        .u64_opt("syslog-idle")
+        .unwrap_or_else(|e| die(2, e))
+        .unwrap_or(600);
+    if idle == 0 {
+        die(2, "--syslog-idle: at least 1 second");
+    }
+    let idle = Duration::from_secs(idle);
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     let mut ag = start(state, "syslog", &mut out);
@@ -568,18 +650,19 @@ fn run_syslog(a: &Args, state: &Path, c: &Common) {
         let sock =
             UdpSocket::bind(addr).unwrap_or_else(|e| die(2, format!("--syslog-udp {addr}: {e}")));
         let at = sock.local_addr().unwrap_or(addr);
-        eprintln!("mnz-agent: syslog over udp on {at}");
+        note(format!("syslog over udp on {at}"));
         udp_listener(sock, tx.clone());
     }
     if let Some(addr) = tcp {
         let l =
             TcpListener::bind(addr).unwrap_or_else(|e| die(2, format!("--syslog-tcp {addr}: {e}")));
         let at = l.local_addr().unwrap_or(addr);
-        eprintln!("mnz-agent: syslog over tcp on {at}");
-        tcp_listener(l, tx.clone());
+        note(format!("syslog over tcp on {at}"));
+        tcp_listener(l, tx.clone(), idle);
     }
     drop(tx);
     let mut taken: u64 = 0;
+    let (mut refused, mut refused_said): (u64, Option<Instant>) = (0, None);
     let mut last = Instant::now();
     loop {
         let lines = match rx.recv_timeout(c.wait(last)) {
@@ -598,12 +681,30 @@ fn run_syslog(a: &Args, state: &Path, c: &Common) {
                     c.epoch_events,
                 )
             }
+            Ok(Got::Refused(peer)) => {
+                refused += 1;
+                if refused_said.is_some_and(|t| t.elapsed() < REFUSED_EVERY) {
+                    continue;
+                }
+                let p = serde_json::json!({ "peer": peer, "refused": refused, "open": MAX_TCP });
+                refused = 0;
+                refused_said = Some(Instant::now());
+                ag.event(
+                    "agent.syslog-refused",
+                    "warn",
+                    &p.to_string(),
+                    0,
+                    c.epoch_events,
+                )
+            }
             Err(RecvTimeoutError::Disconnected) => die(2, "syslog listeners stopped"),
             Err(RecvTimeoutError::Timeout) => {
                 if c.heartbeat == 0 {
                     continue;
                 }
-                let p = serde_json::json!({ "messages": taken });
+                // refusals not yet logged go with the heartbeat
+                let p = serde_json::json!({ "messages": taken, "refused": refused });
+                refused = 0;
                 ag.event(
                     AGENT_HEARTBEAT_EVENT,
                     "info",

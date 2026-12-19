@@ -17,6 +17,10 @@ pub const PAYLOAD_LIMIT: usize = MAX_PAYLOAD - 64;
 /// least; this is the most one UDP datagram can carry).
 pub const MAX_SYSLOG_MESSAGE: usize = 65_535;
 
+/// The longest line taken from journalctl. A longer entry is not read
+/// whole: it is logged by its cursor and passed.
+pub const MAX_JOURNAL_LINE: usize = 4 << 20;
+
 /// Syslog's names for priorities 0 to 7 (RFC 5424, table 2).
 pub fn severity_name(priority: u8) -> &'static str {
     match priority {
@@ -327,6 +331,19 @@ fn json_len(c: char) -> usize {
     }
 }
 
+/// The `__CURSOR` of a journal entry from the start of its JSON line, for
+/// an entry too long to read whole (journalctl writes the cursor first).
+pub fn journal_cursor_in(prefix: &[u8]) -> Option<String> {
+    const KEY: &[u8] = br#""__CURSOR":""#;
+    let start = prefix.windows(KEY.len()).position(|w| w == KEY)? + KEY.len();
+    let rest = &prefix[start..];
+    let end = rest.iter().position(|&b| b == b'"' || b == b'\\')?;
+    if rest[end] != b'"' || end == 0 {
+        return None;
+    }
+    String::from_utf8(rest[..end].to_vec()).ok()
+}
+
 /// `fields` plus `"message"`, as JSON of at most [`PAYLOAD_LIMIT`] bytes:
 /// the message is cut at a character boundary if it has to be.
 pub fn fit_payload(mut fields: Map<String, Value>, message: &str) -> String {
@@ -337,22 +354,51 @@ pub fn fit_payload(mut fields: Map<String, Value>, message: &str) -> String {
         return whole;
     }
     fields.insert("message".into(), "".into());
+    // header fields too may be long (a host name, structured data): past
+    // half the room, each is cut short, so the message keeps its place
+    if Value::Object(fields.clone()).to_string().len() > PAYLOAD_LIMIT / 2 {
+        for (k, v) in fields.iter_mut() {
+            if k == "message" {
+                continue;
+            }
+            let text = match v {
+                Value::String(t) => std::mem::take(t),
+                Value::Array(_) | Value::Object(_) => v.to_string(),
+                _ => continue,
+            };
+            *v = Value::String(cut(&text, FIELD_ROOM));
+        }
+    }
     let others = Value::Object(fields.clone()).to_string().len();
-    // room for the message and for " [cut N bytes]" after it
-    let mut room = PAYLOAD_LIMIT.saturating_sub(others + 40);
-    let mut cut = 0;
-    for (i, c) in message.char_indices() {
+    let room = PAYLOAD_LIMIT.saturating_sub(others);
+    fields.insert("message".into(), cut(message, room).into());
+    let out = Value::Object(fields).to_string();
+    debug_assert!(out.len() <= PAYLOAD_LIMIT, "{}", out.len());
+    out
+}
+
+/// Room for one header field once fields have to be cut.
+const FIELD_ROOM: usize = 1024;
+
+/// `text` whole if it takes at most `room` bytes inside a JSON string, else
+/// cut at a character boundary with " [cut N bytes]" after it, all within
+/// `room`.
+fn cut(text: &str, room: usize) -> String {
+    if text.chars().map(json_len).sum::<usize>() <= room {
+        return text.to_string();
+    }
+    // " [cut N bytes]" takes at most 40
+    let mut left = room.saturating_sub(40);
+    let mut end = 0;
+    for (i, c) in text.char_indices() {
         let n = json_len(c);
-        if n > room {
-            cut = i;
+        if n > left {
             break;
         }
-        room -= n;
-        cut = i + c.len_utf8();
+        left -= n;
+        end = i + c.len_utf8();
     }
-    let kept = format!("{} [cut {} bytes]", &message[..cut], message.len() - cut);
-    fields.insert("message".into(), kept.into());
-    Value::Object(fields).to_string()
+    format!("{} [cut {} bytes]", &text[..end], text.len() - end)
 }
 
 #[cfg(test)]
@@ -531,6 +577,46 @@ mod tests {
         assert!(next_frame(&mut b).unwrap().is_err());
         let mut b = b"12x".to_vec();
         assert!(next_frame(&mut b).unwrap().is_err());
+    }
+
+    #[test]
+    fn huge_header_fields_cannot_push_a_payload_over_the_limit() {
+        let big = "h".repeat(MAX_SYSLOG_MESSAGE - 100);
+        for data in [
+            format!("<13>1 - {big} - - - - msg"),
+            format!("<13>1 - - - - - [x a=\"{big}\"] msg"),
+            format!("<13>Dec 19 10:00:01 {big} app: msg"),
+        ] {
+            let m = syslog_message(data.as_bytes(), "p");
+            assert!(m.payload.len() <= PAYLOAD_LIMIT, "{}", m.payload.len());
+            let v = json(&m.payload);
+            assert_eq!(v["priority"], 5);
+            assert!(v["message"].as_str().unwrap().starts_with("msg"));
+        }
+        let mut f = Map::new();
+        for k in ["a", "b", "c"] {
+            f.insert(k.into(), "\u{1}".repeat(PAYLOAD_LIMIT).into());
+        }
+        f.insert("n".into(), 7.into());
+        let p = fit_payload(f, "hello");
+        assert!(p.len() <= PAYLOAD_LIMIT);
+        let v = json(&p);
+        assert_eq!(v["n"], 7);
+        assert_eq!(v["message"], "hello");
+        assert!(v["a"].as_str().unwrap().ends_with(" bytes]"));
+    }
+
+    #[test]
+    fn the_cursor_is_found_at_the_start_of_an_overlong_entry() {
+        let line = r#"{"__CURSOR":"s=ab;i=10;b=cd","MESSAGE":"xxxxxxxx"#;
+        assert_eq!(
+            journal_cursor_in(line.as_bytes()).as_deref(),
+            Some("s=ab;i=10;b=cd")
+        );
+        assert_eq!(journal_cursor_in(br#"{"MESSAGE":"__CURSOR"}"#), None);
+        assert_eq!(journal_cursor_in(br#"{"__CURSOR":"unended"#), None);
+        assert_eq!(journal_cursor_in(br#"{"__CURSOR":"a\"b"}"#), None);
+        assert_eq!(journal_cursor_in(br#"{"__CURSOR":""}"#), None);
     }
 
     #[test]

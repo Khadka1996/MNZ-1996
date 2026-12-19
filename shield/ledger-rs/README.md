@@ -395,7 +395,10 @@ mnz-agent run --state s.json --syslog-udp 127.0.0.1:5514 --syslog-tcp 127.0.0.1:
   shows up as a sequence gap, as for files. A new agent starts at the newest
   entry and logs where (`agent.journal-start`); `--journal-from start` reads
   the whole journal instead. A line that cannot be read is logged
-  (`agent.journal-unreadable`), never skipped. Fields starting with `_`
+  (`agent.journal-unreadable`), never skipped; an entry longer than 4 MiB
+  is not read whole but logged by its cursor and passed
+  (`agent.journal-oversized`), so a huge entry cannot exhaust the agent's
+  memory. Fields starting with `_`
   (UID, PID, unit, executable) are set by journald; the message, priority
   and identifier are whatever the sender said.
 - **Syslog:** RFC 5424 and RFC 3164 messages, over UDP or over TCP
@@ -403,7 +406,13 @@ mnz-agent run --state s.json --syslog-udp 127.0.0.1:5514 --syslog-tcp 127.0.0.1:
   the sender's address is kept. Syslog has no authentication, so the agent
   listens on loopback addresses only unless `--allow-remote` is given. A TCP
   stream that cannot be read on is closed and logged
-  (`agent.syslog-stream-broken`); at most 64 TCP connections at once.
+  (`agent.syslog-stream-broken`). At most 64 TCP connections at once; one
+  that sends nothing for `--syslog-idle` seconds (default 600) is closed,
+  so idle connections cannot hold every place, and refused connections are
+  logged (`agent.syslog-refused`, at most once a minute with a count; the
+  rest go with the next heartbeat). Every payload stays within the ledger's
+  limit: an overlong message, and if need be overlong header fields, are
+  cut, never the JSON around them.
 
 - **Forward-secure epoch keys:** every N events (`--epoch-events`, default
   1000) the seed is ratcheted (`SHA3(SHIELD-v1-RATCHET ‖ seed)`), the old seed

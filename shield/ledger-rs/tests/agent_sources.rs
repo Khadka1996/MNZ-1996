@@ -292,7 +292,16 @@ fn syslog_agent(s: &Setup, args: &[&str]) -> (Child, Vec<(String, String)>, usiz
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let wanted = args.iter().filter(|a| a.starts_with("--syslog-")).count();
+    // a stuck agent fails the test instead of hanging it
+    let pid = c.id().to_string();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        let _ = Command::new("kill").arg(&pid).status();
+    });
+    let wanted = args
+        .iter()
+        .filter(|a| *a == &"--syslog-udp" || *a == &"--syslog-tcp")
+        .count();
     let mut err = BufReader::new(c.stderr.take().unwrap()).lines();
     let mut addrs = Vec::new();
     while addrs.len() < wanted {
@@ -382,6 +391,86 @@ fn syslog_listens_beyond_this_machine_only_when_told() {
     let (mut c, addrs, n) = syslog_agent(&s, &["--syslog-udp", "0.0.0.0:0", "--allow-remote"]);
     assert_eq!(addrs.len(), n);
     assert!(addrs[0].1.starts_with("0.0.0.0:"));
+    c.kill().unwrap();
+    c.wait().unwrap();
+    let _ = fs::remove_dir_all(&s.dir);
+}
+
+/// An entry too long to read whole is logged by its cursor and passed:
+/// read whole, a local user could make the agent run out of memory, and
+/// again after every restart.
+#[test]
+fn an_overlong_journal_entry_is_logged_and_passed() {
+    let s = Setup::new("journal-huge");
+    let bin = fake_journalctl(&s.dir);
+    let huge = entry("c2", 6, &"x".repeat(5 << 20));
+    fs::write(
+        s.dir.join("all.jsonl"),
+        format!(
+            "{}\n{huge}\n{}\n",
+            entry("c1", 6, "one"),
+            entry("c3", 6, "three")
+        ),
+    )
+    .unwrap();
+    let st = p(&s.state);
+    let o = run_in(
+        Some(&bin),
+        AGENT,
+        &["run", "--state", st, "--journal", "--journal-from", "start"],
+        "",
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let out = String::from_utf8(o.stdout).unwrap();
+    let ev = events(&out);
+    assert_eq!(ev.len(), 3);
+    assert_eq!(payload(&ev[0])["message"], "one");
+    assert_eq!(ev[1]["type"], "agent.journal-oversized");
+    assert_eq!(ev[1]["severity"], "warn");
+    assert_eq!(payload(&ev[1])["cursor"], "c2");
+    assert_eq!(payload(&ev[2])["message"], "three");
+    s.append(&out);
+    s.verified();
+    let o = run_in(Some(&bin), AGENT, &["run", "--state", st, "--journal"], "");
+    assert!(o.status.success());
+    let args = fs::read_to_string(s.dir.join("args.log")).unwrap();
+    assert!(args.lines().last().unwrap().contains("--after-cursor=c3"));
+    let _ = fs::remove_dir_all(&s.dir);
+}
+
+/// Idle connections cannot hold every TCP place for good, and a refused
+/// connection is logged, not only printed.
+#[test]
+fn idle_syslog_connections_are_closed_and_refusals_logged() {
+    use std::io::Read;
+    let s = Setup::new("syslog-cap");
+    let (mut c, addrs, _) =
+        syslog_agent(&s, &["--syslog-tcp", "127.0.0.1:0", "--syslog-idle", "2"]);
+    let addr = addrs[0].1.clone();
+    let held: Vec<_> = (0..64)
+        .map(|_| std::net::TcpStream::connect(&addr).unwrap())
+        .collect();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let _refused = std::net::TcpStream::connect(&addr).unwrap();
+    let mut lines = BufReader::new(c.stdout.take().unwrap()).lines();
+    let ev = events(&lines.next().unwrap().unwrap());
+    assert_eq!(ev[0]["type"], "agent.syslog-refused");
+    assert_eq!(ev[0]["severity"], "warn");
+    assert!(payload(&ev[0])["peer"]
+        .as_str()
+        .unwrap()
+        .starts_with("tcp:127.0.0.1:"));
+    // the idle ones are closed by the agent
+    let mut first = &held[0];
+    first
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    assert_eq!(first.read(&mut [0u8; 8]).unwrap(), 0);
+    // and the places are free again
+    let mut t = std::net::TcpStream::connect(&addr).unwrap();
+    t.write_all(b"<13>back\n").unwrap();
+    let ev = events(&lines.next().unwrap().unwrap());
+    assert_eq!(payload(&ev[0])["message"], "back");
     c.kill().unwrap();
     c.wait().unwrap();
     let _ = fs::remove_dir_all(&s.dir);

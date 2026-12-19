@@ -25,13 +25,28 @@ fn object(payload: &str) -> serde_json::Map<String, Value> {
     }
 }
 
-fuzz_target!(|data: &[u8]| {
+fn syslog(data: &[u8]) {
     let m = syslog_message(data, "udp:127.0.0.1:1");
     let p = object(&m.payload);
     let pri = p["priority"].as_u64().expect("a priority");
     assert!(pri < 8 && p["facility"].as_u64().expect("a facility") < 24);
     assert_eq!(m.severity, severity_name(pri as u8));
     assert!(p["message"].is_string());
+}
+
+fuzz_target!(|data: &[u8]| {
+    syslog(data);
+    // inputs are kept short; repeated, a short one makes the long header
+    // fields a whole datagram can carry (one input in eight: they are slow)
+    if data.len() <= 256 && data.first().is_some_and(|b| b % 8 == 0) {
+        let long: Vec<u8> = data
+            .iter()
+            .copied()
+            .cycle()
+            .take(MAX_SYSLOG_MESSAGE)
+            .collect();
+        syslog(&long);
+    }
 
     if let Ok(text) = std::str::from_utf8(data) {
         if let Ok(e) = journal_entry(text) {
