@@ -124,12 +124,8 @@ pub struct Lines {
     pub complete_len: u64,
 }
 
-/// Stream a JSON-lines file without holding it in memory: `f(offset,
-/// line)` for each complete line, `offset` being where the line starts.
-/// Same rules as [`read_lines`]: a missing file is empty; lines must be
-/// UTF-8 and at most `max_line` bytes. Returns `(complete_len,
-/// torn_bytes)`: the length up to the last newline, and the bytes of an
-/// incomplete final line after it (a write cut short by a crash).
+/// [`for_each_line_from`] the start.
+#[cfg(test)]
 pub fn for_each_line(
     path: &Path,
     max_line: usize,
@@ -138,10 +134,33 @@ pub fn for_each_line(
     for_each_line_from(path, 0, max_line, f)
 }
 
-/// [`for_each_line`], starting at byte `from`, where a line must start. A
-/// file that is shorter than that (or gone) is an error. Line numbers in
-/// errors count from there.
+/// Stream a JSON-lines file without holding it in memory, from byte
+/// `from` on, where a line must start: `f(offset, line)` for each complete
+/// line, `offset` being where the line starts. Same rules as
+/// [`read_lines`]: a missing file is empty when `from` is 0, a file shorter
+/// than `from` is an error; lines must be UTF-8 and at most `max_line`
+/// bytes (line numbers in errors count from `from`). Returns
+/// `(complete_len, torn_bytes)`: the length up to the last newline, and the
+/// bytes of an incomplete final line after it (a write cut short by a
+/// crash).
 pub fn for_each_line_from(
+    path: &Path,
+    from: u64,
+    max_line: usize,
+    f: impl FnMut(u64, &str) -> Result<(), String>,
+) -> Result<(u64, usize), String> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if from == 0 && e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    for_each_line_in(file, path, from, max_line, f)
+}
+
+/// [`for_each_line_from`] in a file already open (`path` names it in
+/// errors).
+pub fn for_each_line_in(
+    mut file: File,
     path: &Path,
     from: u64,
     max_line: usize,
@@ -149,11 +168,6 @@ pub fn for_each_line_from(
 ) -> Result<(u64, usize), String> {
     use std::io::{BufRead, Seek, SeekFrom};
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
-    let mut file = match File::open(path) {
-        Ok(f) => f,
-        Err(e) if from == 0 && e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
-        Err(e) => return Err(err(e)),
-    };
     if from > 0 {
         if file.metadata().map_err(err)?.len() < from {
             return Err(format!("{}: shorter than it was", path.display()));

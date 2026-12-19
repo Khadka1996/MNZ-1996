@@ -43,9 +43,10 @@ use crate::bundle::{
 };
 use crate::c2sp::{self, LogSigner, Vkey};
 use crate::decoy::{self, Decoy, Kind, MAX_DECOYS};
+use crate::events::EventFiles;
 use crate::fsutil::{
-    append_line, append_line_with, atomic_write, create_secret, for_each_line, for_each_line_from,
-    now_secs, read_line_at, read_lines, read_secret, sync_file, truncate_to, Lock,
+    append_line, append_line_with, atomic_write, create_secret, for_each_line_from, now_secs,
+    read_lines, read_secret, sync_file, truncate_to, Lock,
 };
 use crate::keys::{generate_pkcs11, new_seed_hex, parse_seed, KeySource, LazyKey, Pkcs11Ref};
 use crate::seen::{Seen, SeenSaved};
@@ -1090,10 +1091,12 @@ pub struct Store {
     key_location: String,
     /// The trees and chain tip; the events stay on disk.
     pub ledger: LogIndex,
-    /// where each event's line starts in events.jsonl (big-endian; the
-    /// older ones in a scratch file)
+    /// where each event's line starts (big-endian), as a position in the
+    /// log: see [`EventFiles`]
     offsets: Spill<8>,
-    /// length of events.jsonl (the offset of the next event)
+    /// events.jsonl, and the events archived from it
+    events: std::sync::Arc<EventFiles>,
+    /// where the events end (the position of the next event)
     events_len: u64,
     /// how much of each other file has been read (for [`Store::refresh`])
     taken: HashMap<&'static str, u64>,
@@ -1151,26 +1154,35 @@ impl Drop for Store {
     }
 }
 
-fn read_record(dir: &Path, offsets: &Spill<8>, i: usize) -> Result<Record, String> {
+fn read_record(ev: &EventFiles, offsets: &Spill<8>, i: usize) -> Result<Record, String> {
     if i >= offsets.len() {
         return Err(format!("no event {i}"));
     }
     let offset = u64::from_be_bytes(offsets.get(i)?);
-    let path = dir.join(Store::EVENTS);
-    let line = read_line_at(&path, offset, MAX_LINE)?;
-    serde_json::from_str(&line).map_err(|e| format!("{} event {i}: {e}", path.display()))
+    let line = ev.read_line_at(offset, MAX_LINE)?;
+    serde_json::from_str(&line).map_err(|e| format!("event {i}: {e}"))
 }
 
-fn stored_digest(dir: &Path, offsets: &Spill<8>, i: usize) -> Option<Hash> {
-    let r = read_record(dir, offsets, i).ok()?;
+fn stored_digest(ev: &EventFiles, offsets: &Spill<8>, i: usize) -> Option<Hash> {
+    let r = read_record(ev, offsets, i).ok()?;
     Some(event_digest(&(&r.event).into(), r.auth.as_ref()))
+}
+
+/// What [`Store::archive`] moved: events `first..end`, `bytes` of
+/// events.jsonl, now in `file`.
+#[derive(Debug)]
+pub struct Archived {
+    pub first: usize,
+    pub end: usize,
+    pub file: PathBuf,
+    pub bytes: u64,
 }
 
 impl Store {
     const KEYS: &'static str = "keys.json";
     const PUBLIC: &'static str = "public.json";
     const NEXT_KEYS: &'static str = "keys.next.json";
-    const EVENTS: &'static str = "events.jsonl";
+    const EVENTS: &'static str = crate::events::LIVE;
     const CHECKPOINTS: &'static str = "checkpoints.jsonl";
     const COSIGS: &'static str = "cosigs.jsonl";
     const ANCHORS: &'static str = "anchors.jsonl";
@@ -1275,12 +1287,13 @@ impl Store {
     pub fn commit_batch(&mut self) -> Result<(), String> {
         self.usable()?;
         let start = self.batch.take().ok_or("no batch is open")?;
-        sync_file(&self.dir.join(Self::EVENTS)).map_err(|e| self.fail_batch(start, e))
+        sync_file(&self.events.live_path()).map_err(|e| self.fail_batch(start, e))
     }
 
     /// Remove a failed batch from the file; the store stops taking writes.
     fn fail_batch(&mut self, start: u64, why: String) -> String {
-        let undo = truncate_to(&self.dir.join(Self::EVENTS), start);
+        let undo = (self.events.base())
+            .and_then(|base| truncate_to(&self.events.live_path(), start - base));
         let why = match undo {
             Ok(()) => format!("{why}; the batch was removed"),
             Err(u) => format!("{why}; removing the batch failed too: {u}"),
@@ -1312,6 +1325,10 @@ impl Store {
                 (Some(signer), at, c2sp, public)
             }
         };
+        if write {
+            EventFiles::recover(dir)?;
+        }
+        let events = std::sync::Arc::new(EventFiles::load(dir)?);
         let mut taken = HashMap::new();
         let mut torn = Vec::new();
         let mut read = |name: &'static str| -> Result<Vec<String>, String> {
@@ -1348,6 +1365,7 @@ impl Store {
             taken,
             ledger: LogIndex::on_disk(dir),
             offsets: Spill::on_disk(dir).unwrap_or_default(),
+            events: events.clone(),
             events_len: 0,
             tips_at: HashMap::new(),
             seq_anomalies: Vec::new(),
@@ -1401,7 +1419,6 @@ impl Store {
         for d in loaded {
             s.decoys.push((d.commitment()?, d));
         }
-        let ev_path = dir.join(Self::EVENTS);
         let restored = use_index && s.restore_snapshot(write).is_ok();
         let (complete, torn_bytes) = if restored {
             // only what was logged after the saved index
@@ -1409,7 +1426,7 @@ impl Store {
             if want.contains(&n) {
                 s.tips_at.insert(n, s.ledger.chain_tip());
             }
-            for_each_line_from(&ev_path, s.events_len, MAX_LINE, |offset, l| {
+            events.for_each_from(s.events_len, MAX_LINE, |offset, l| {
                 let i = s.offsets.len();
                 let rec: Record = serde_json::from_str(l).map_err(|e| parse(Self::EVENTS, i, e))?;
                 s.replay(i, rec, offset, true);
@@ -1419,12 +1436,14 @@ impl Store {
                 Ok(())
             })?
         } else {
+            // not a step without every archived file
+            events.all_here()?;
             s.empty_indexes(write)?;
             let mut note = s.replayed();
             loop {
                 let covered = note.map_or(0, |(n, _)| n);
                 let mut differs = false;
-                let read = for_each_line(&ev_path, MAX_LINE, |offset, l| {
+                let read = events.for_each_from(0, MAX_LINE, |offset, l| {
                     let i = s.offsets.len();
                     let rec: Record =
                         serde_json::from_str(l).map_err(|e| parse(Self::EVENTS, i, e))?;
@@ -1458,7 +1477,7 @@ impl Store {
         s.events_len = complete;
         if torn_bytes > 0 {
             if write {
-                truncate_to(&ev_path, complete)?;
+                truncate_to(&events.live_path(), complete - events.base()?)?;
             }
             s.torn.push(format!(
                 "{}: incomplete final line of {torn_bytes} bytes{}",
@@ -1546,8 +1565,8 @@ impl Store {
             self.tips_at
                 .insert(self.ledger.size(), self.ledger.chain_tip());
         }
-        let path = self.dir.join(Self::EVENTS);
-        let (end, _) = for_each_line_from(&path, self.events_len, MAX_LINE, |offset, l| {
+        let events = self.events.clone();
+        let (end, _) = events.for_each_from(self.events_len, MAX_LINE, |offset, l| {
             let i = self.ledger.size();
             let rec: Record =
                 serde_json::from_str(l).map_err(|e| format!("{} event {i}: {e}", Self::EVENTS))?;
@@ -1781,8 +1800,7 @@ impl Store {
             return Err("the saved index is not signed by this log's key".into());
         }
         let sn: SnapshotIn = serde_json::from_str(&f.body).map_err(|e| e.to_string())?;
-        let ev = self.dir.join(Self::EVENTS);
-        let ev_len = std::fs::metadata(&ev).map_or(0, |m| m.len());
+        let ev_len = self.events.end()?;
         if sn.version != 1 || ev_len < sn.events_len {
             return Err("events.jsonl is shorter than the saved index".into());
         }
@@ -1803,7 +1821,7 @@ impl Store {
         )?;
         if let Some(last) = sn.size.checked_sub(1) {
             let at = u64::from_be_bytes(offsets.get(last)?);
-            let line = read_line_at(&ev, at, MAX_LINE)?;
+            let line = self.events.read_line_at(at, MAX_LINE)?;
             let rec: Record = serde_json::from_str(&line).map_err(|e| e.to_string())?;
             if at + line.len() as u64 + 1 != sn.events_len
                 || Event::from(&rec.event).leaf_hash() != ledger.try_leaf(last)?
@@ -1837,8 +1855,8 @@ impl Store {
             return self.replay_problems.clone();
         }
         let (mut tracker, mut i, mut out) = (Tracker::on_disk(&self.dir), 0, Vec::new());
-        let stored = |j: usize| stored_digest(&self.dir, &self.offsets, j);
-        let read = for_each_line(&self.dir.join(Self::EVENTS), MAX_LINE, |_, l| {
+        let stored = |j: usize| stored_digest(&self.events, &self.offsets, j);
+        let read = self.events.for_each_from(0, MAX_LINE, |_, l| {
             if i < self.ledger.size() {
                 let rec: Record = serde_json::from_str(l).map_err(|e| e.to_string())?;
                 let e: Event = (&rec.event).into();
@@ -1923,7 +1941,7 @@ impl Store {
     /// Re-run the admission rules over a stored record.
     fn replay(&mut self, i: usize, rec: Record, offset: u64, check_sig: bool) {
         let e: Event = (&rec.event).into();
-        let stored = |j: usize| stored_digest(&self.dir, &self.offsets, j);
+        let stored = |j: usize| stored_digest(&self.events, &self.offsets, j);
         let problem = self
             .tracker
             .replay(i, &e, rec.auth.as_ref(), check_sig, &stored);
@@ -1947,7 +1965,7 @@ impl Store {
     /// It must be the event the log's tree holds: an event changed on disk
     /// after it was logged is an error, never served.
     fn read_record(&self, i: usize) -> Result<Record, String> {
-        let r = read_record(&self.dir, &self.offsets, i)?;
+        let r = read_record(&self.events, &self.offsets, i)?;
         if Event::from(&r.event).leaf_hash() != self.ledger.try_leaf(i)? {
             return Err(format!(
                 "event {i} in {} is not the event the log holds there (changed after it was \
@@ -1960,15 +1978,15 @@ impl Store {
 
     /// Digest of logged event `i` as stored (for re-send detection).
     fn stored_digest(&self, i: usize) -> Option<Hash> {
-        stored_digest(&self.dir, &self.offsets, i)
+        stored_digest(&self.events, &self.offsets, i)
     }
 
     fn write_record(&mut self, rec: Record) -> Result<(), String> {
         self.usable()?;
         let line = serde_json::to_string(&rec).map_err(|e| e.to_string())?;
-        let path = self.dir.join(Self::EVENTS);
-        if let Err(e) = append_line_with(&path, Some(self.events_len), &line, self.batch.is_none())
-        {
+        let path = self.events.live_path();
+        let live_len = self.events_len - self.events.base()?;
+        if let Err(e) = append_line_with(&path, Some(live_len), &line, self.batch.is_none()) {
             return Err(match self.batch.take() {
                 Some(start) => self.fail_batch(start, e),
                 None => e,
@@ -2252,7 +2270,7 @@ impl Store {
     /// Read the events from disk, up to the size this store was opened at.
     fn for_each_event(&self, mut f: impl FnMut(usize, &Event)) -> Result<(), String> {
         let mut i = 0;
-        for_each_line(&self.dir.join(Self::EVENTS), MAX_LINE, |_, l| {
+        self.events.for_each_from(0, MAX_LINE, |_, l| {
             if i == self.ledger.size() {
                 return Ok(()); // written since this store was opened
             }
@@ -2263,6 +2281,50 @@ impl Store {
             Ok(())
         })?;
         Ok(())
+    }
+
+    /// Move the events before the newest `keep` into a finished file in
+    /// `archive/` (one more each time), so events.jsonl holds only the
+    /// newer ones. Nothing is deleted, and nothing changes for proofs,
+    /// checkpoints and new events: the saved index, saved first, covers the
+    /// archived events. The archived file may then be moved elsewhere; it
+    /// is needed again only to read its events, to verify the whole log,
+    /// and to open without the saved index. `None` if no event is old
+    /// enough.
+    pub fn archive(&mut self, keep: usize) -> Result<Option<Archived>, String> {
+        if self._lock.is_none() {
+            return Err("open the store for writing to archive events".into());
+        }
+        self.usable()?;
+        if self.batch.is_some() {
+            return Err("a batch is open".into());
+        }
+        let size = self.ledger.size();
+        let first = usize::try_from(self.events.archived()?).map_err(|_| "size overflow")?;
+        let end = size.saturating_sub(keep);
+        if end <= first {
+            return Ok(None);
+        }
+        self.save_snapshot()?;
+        if self.saved_at != size || self.index.is_none() {
+            return Err(
+                "the index could not be saved now (decoy alerts waiting to be \
+                        logged?): nothing was archived; try again"
+                    .into(),
+            );
+        }
+        let cut = if end == size {
+            self.events_len
+        } else {
+            u64::from_be_bytes(self.offsets.get(end)?)
+        };
+        let (file, bytes) = self.events.archive(first as u64, end as u64, cut)?;
+        Ok(Some(Archived {
+            first,
+            end,
+            file,
+            bytes,
+        }))
     }
 
     /// Enrol a host and its epoch-0 public key (from `mnz-agent init`).
@@ -2540,7 +2602,7 @@ impl Store {
         let want: std::collections::HashSet<usize> = sizes.iter().copied().collect();
         let mut bundle = Vec::new();
         let mut i = 0usize;
-        for_each_line(&self.dir.join(Self::EVENTS), MAX_LINE, |_, line| {
+        self.events.for_each_from(0, MAX_LINE, |_, line| {
             if i >= max {
                 return Ok(());
             }
@@ -5498,5 +5560,174 @@ mod tests {
             rep.problems.iter().any(|p| p.contains("bad key rotation")),
             "{rep:?}"
         );
+    }
+
+    /// Old events moved to archive/: the store reads, proves and verifies
+    /// as before, from the saved index or reading everything, and a reader
+    /// opened before goes on as if nothing happened.
+    #[test]
+    fn archived_events_are_still_read_and_proven() {
+        let mut s = indexed_store("archive");
+        let d = s.dir.clone();
+        let n = s.ledger.size();
+        let mut reader = Store::open(&d, false).unwrap();
+        let ev = d.join(Store::EVENTS);
+        let before = std::fs::metadata(&ev).unwrap().len();
+        let a = s.archive(100).unwrap().unwrap();
+        assert_eq!((a.first, a.end), (0, n - 100));
+        let live = std::fs::metadata(&ev).unwrap().len();
+        assert!(live > 0 && live < before / 5, "{live} of {before}");
+        assert_eq!(std::fs::metadata(&a.file).unwrap().len() + live, before);
+        assert_eq!(a.bytes + live, before);
+        // nothing old enough is left
+        assert!(s.archive(100).unwrap().is_none());
+        for k in 400..450u64 {
+            s.submit(&of_host(1, k), false).unwrap();
+        }
+        s.checkpoint().unwrap();
+        same_as_full(&s);
+        let b = s.prove(None, Some(5), Some(10)).unwrap();
+        assert!(b.inclusion.unwrap().event.is_some());
+        // the reader: old events, and what was logged after
+        let json = |s: &Store, i| serde_json::to_string(&s.read_record(i).unwrap()).unwrap();
+        assert_eq!(json(&reader, 3), json(&s, 3));
+        assert_eq!(json(&reader, n - 1), json(&s, n - 1));
+        reader.refresh().unwrap();
+        same_as_full(&reader);
+        // a second file, after the first
+        let a2 = s.archive(10).unwrap().unwrap();
+        assert_eq!(a2.first, n - 100);
+        assert_ne!(a2.file, a.file);
+        reader.refresh().unwrap();
+        same_as_full(&reader);
+        drop(s);
+        for write in [false, true] {
+            let r = Store::open(&d, write).unwrap();
+            same_as_full(&r);
+            assert!(r.verify().problems.is_empty(), "{:?}", r.verify().problems);
+        }
+        let r = open_full(&d, false).unwrap();
+        same_as_full(&r);
+        assert!(r.verify().problems.is_empty(), "{:?}", r.verify().problems);
+    }
+
+    /// Archived files moved elsewhere: only the old events are missing, and
+    /// every message says which file to put back.
+    #[test]
+    fn without_the_archived_files_only_old_events_are_missing() {
+        let mut s = indexed_store("archive-moved");
+        let d = s.dir.clone();
+        let n = s.ledger.size();
+        let a = s.archive(100).unwrap().unwrap();
+        drop(s);
+        let name = a.file.file_name().unwrap().to_str().unwrap().to_string();
+        let away = d.with_file_name("away.jsonl");
+        std::fs::rename(&a.file, &away).unwrap();
+        let mut w = Store::open(&d, true).unwrap();
+        w.submit(&of_host(1, 1000), false).unwrap();
+        w.checkpoint().unwrap();
+        assert!(w.read_record(n - 50).is_ok());
+        let e = w.read_record(5).err().unwrap();
+        assert!(e.contains(&name), "{e}");
+        assert!(w.prove(None, None, Some(5)).is_ok());
+        assert!(w.prove(None, Some(n as u64 - 50), None).is_ok());
+        let r = w.verify();
+        assert!(r.problems.iter().any(|p| p.contains(&name)), "{r:?}");
+        drop(w);
+        // without its saved index the store cannot be opened, and says why
+        let snap = d.join(Store::INDEX).join(Store::SNAPSHOT);
+        std::fs::remove_file(&snap).unwrap();
+        for write in [false, true] {
+            let e = Store::open(&d, write).err().unwrap();
+            assert!(e.contains(&name), "{e}");
+        }
+        // put back: all of it again
+        std::fs::rename(&away, &a.file).unwrap();
+        let r = Store::open(&d, false).unwrap();
+        same_as_full(&r);
+        assert!(r.verify().problems.is_empty(), "{:?}", r.verify().problems);
+    }
+
+    /// A crash in the middle of archiving: before the list of archived
+    /// files changed, it is undone; after, it is finished.
+    #[test]
+    fn an_archive_cut_short_by_a_crash_is_undone_or_finished() {
+        let mut s = indexed_store("archive-crash");
+        let d = s.dir.clone();
+        let ev = d.join(Store::EVENTS);
+        let old = std::fs::read(&ev).unwrap();
+        s.archive(100).unwrap().unwrap();
+        drop(s);
+        let new = std::fs::read(&ev).unwrap();
+        let list = d.join(crate::events::ARCHIVE).join(crate::events::LIST);
+        let next = d.join(crate::events::NEXT);
+        let done = std::fs::read_to_string(&list).unwrap();
+        assert!(done.contains("\"moving\":false"), "{done}");
+        let check = || {
+            let r = Store::open(&d, false).unwrap();
+            same_as_full(&r);
+            assert!(r.verify().problems.is_empty(), "{:?}", r.verify().problems);
+        };
+        // before: undone
+        std::fs::remove_file(&list).unwrap();
+        std::fs::write(&ev, &old).unwrap();
+        std::fs::write(&next, &new).unwrap();
+        check();
+        drop(Store::open(&d, true).unwrap());
+        assert!(!next.exists());
+        assert_eq!(std::fs::read(&ev).unwrap(), old);
+        check();
+        // after: finished
+        std::fs::write(&list, done.replace("\"moving\":false", "\"moving\":true")).unwrap();
+        std::fs::write(&next, &new).unwrap();
+        check();
+        drop(Store::open(&d, true).unwrap());
+        assert!(!next.exists());
+        assert_eq!(std::fs::read(&ev).unwrap(), new);
+        assert_eq!(std::fs::read_to_string(&list).unwrap(), done);
+        check();
+    }
+
+    /// A changed list of archived files, or a changed archived event: never
+    /// a clean store.
+    #[test]
+    fn a_changed_archive_is_never_trusted() {
+        let mut s = indexed_store("archive-changed");
+        let d = s.dir.clone();
+        let a = s.archive(100).unwrap().unwrap();
+        drop(s);
+        let list = d.join(crate::events::ARCHIVE).join(crate::events::LIST);
+        let good = std::fs::read_to_string(&list).unwrap();
+        let name = a.file.file_name().unwrap().to_str().unwrap().to_string();
+        let clean = || Store::open(&d, false).is_ok_and(|s| s.verify().problems.is_empty());
+        assert!(clean());
+        // a file outside archive/, or one that is not the events it names
+        for bad in [
+            good.replace(&name, "../keys.json"),
+            good.replace(&name, &name.replace("000000", "000001")),
+            good.replace("\"from\":0", "\"from\":1"),
+        ] {
+            assert_ne!(bad, good);
+            std::fs::write(&list, &bad).unwrap();
+            let e = Store::open(&d, false).err().unwrap();
+            assert!(e.contains(crate::events::LIST), "{e}");
+        }
+        // events moved by a byte
+        let m: serde_json::Value = serde_json::from_str(&good).unwrap();
+        let to = m["segments"][0]["to"].as_u64().unwrap();
+        std::fs::write(
+            &list,
+            good.replace(&format!("\"to\":{to}"), &format!("\"to\":{}", to + 1)),
+        )
+        .unwrap();
+        assert!(!clean());
+        std::fs::write(&list, &good).unwrap();
+        assert!(clean());
+        // an archived event changed: refused when read, and verify says so
+        let rel = format!("{}/{name}", crate::events::ARCHIVE);
+        edit_line(&d, &rel, 5, "\"payload\":\"p", "\"payload\":\"q");
+        let r = Store::open(&d, false).unwrap();
+        assert!(r.read_record(5).is_err());
+        assert!(!r.verify().problems.is_empty());
     }
 }

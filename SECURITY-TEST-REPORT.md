@@ -58,6 +58,8 @@ Each row is an attack we actually ran, with the outcome we observed.
 | Rewrite history keeping the same length | **Detected** | same-size check requires the identical root |
 | Substitute an event with the same sequence number | **Detected** | root and hash-chain tip |
 | Modify an event older than the store's saved index (`index/`), which opening does not re-read | **Detected** | every event read is checked against its tree leaf, so it is refused, never served; `verify-store` re-reads the whole log and reports it (`an_event_changed_after_it_was_saved_is_never_served`) |
+| Modify an archived event (`archive/`), or the list of archived files (a file outside `archive/`, a gap, positions moved) | **Detected** | an archived event is checked against its leaf when read; `verify-store` reads the archived files; a bad list is refused (`a_changed_archive_is_never_trusted`) |
+| Remove an archived file | **Reported** | only its events become unreadable; every error, and `verify-store`, names the file to put back (`without_the_archived_files_only_old_events_are_missing`) |
 | Edit the saved index: its body, a signature by another key, a changed or shortened tree, tile or offset file, `events.jsonl` cut short or its last saved event changed | **Not used** | ML-DSA signature, roots over every tile, last-event check; the whole log is read instead (`a_saved_index_that_does_not_check_out_is_not_used`) |
 
 ### Attacker who forges proofs or signatures

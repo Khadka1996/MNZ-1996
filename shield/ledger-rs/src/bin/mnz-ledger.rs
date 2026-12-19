@@ -7,6 +7,7 @@
 //!   mnz-ledger rotate-key    --store DIR [--pkcs11-module LIB --pkcs11-token LABEL --pkcs11-key NEW-LABEL]
 //!   mnz-ledger append        --store DIR [--require-auth] [--checkpoint-every N]   (stdin: JSON lines)
 //!   mnz-ledger checkpoint    --store DIR
+//!   mnz-ledger archive       --store DIR --keep N
 //!   mnz-ledger prove         --store DIR [--counter C] [--index I] [--from-size M]
 //!   mnz-ledger add-cosig     --store DIR [FILE|-]
 //!   mnz-ledger verify-store  --store DIR
@@ -41,7 +42,13 @@
 //! key takes over. Witnesses and auditors that pinned the old key follow the
 //! rotation (bundles carry it).
 //!
-//! register-host, revoke-host, rotate-key and checkpoint also work while
+//! archive moves all but the newest N events out of events.jsonl into a new
+//! file in STORE/archive/ (nothing is deleted). Proofs, checkpoints and new
+//! events go on as before. An archived file may be moved elsewhere; it is
+//! needed again only to read its events, for verify-store, and to open the
+//! store if its saved index (STORE/index/) is lost.
+//!
+//! register-host, revoke-host, rotate-key, checkpoint and archive also work while
 //! `mnz-ingest` runs on the store: they are sent over its local admin socket
 //! (STORE/admin/admin.sock) and applied by the server between events.
 //!
@@ -66,6 +73,7 @@ USAGE:
   mnz-ledger rotate-key    --store DIR [--pkcs11-module LIB --pkcs11-token LABEL --pkcs11-key NEW-LABEL]
   mnz-ledger append        --store DIR [--require-auth] [--checkpoint-every N]  (JSON lines on stdin)
   mnz-ledger checkpoint    --store DIR
+  mnz-ledger archive       --store DIR --keep N
   mnz-ledger prove         --store DIR [--counter C] [--index I] [--from-size M]
   mnz-ledger add-cosig     --store DIR [FILE|-]
   mnz-ledger verify-store  --store DIR
@@ -117,6 +125,7 @@ fn main() {
             "url",
             "witness-vkeys",
             "timeout",
+            "keep",
         ],
         &["require-auth"],
     )
@@ -195,6 +204,13 @@ fn main() {
             num("checkpoint-every").unwrap_or(0),
         ),
         "checkpoint" => run_admin(dir, AdminRequest::Checkpoint {}),
+        "archive" => {
+            let keep = a
+                .u64_opt("keep")
+                .and_then(|v| v.ok_or_else(|| "--keep is required".into()))
+                .unwrap_or_else(|e| die(2, e));
+            run_admin(dir, AdminRequest::Archive { keep })
+        }
         "prove" => {
             let s = Store::open(dir, false).unwrap_or_else(|e| die(2, e));
             let b = s

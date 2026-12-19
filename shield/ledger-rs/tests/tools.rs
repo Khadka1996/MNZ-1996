@@ -1469,3 +1469,57 @@ fn append_says_where_to_resume_after_a_failed_batch() {
     assert_eq!(stored.lines().count(), 600);
     let _ = fs::remove_dir_all(&d);
 }
+
+/// `archive` moves old events out of events.jsonl, and the log works as
+/// before: proofs, verify-store, new events.
+#[test]
+fn old_events_are_archived_and_the_log_goes_on() {
+    let d = tmp("archive");
+    let store = d.join("log");
+    ok(LEDGER, &["init", "--store", p(&store)], None);
+    let line = |seq: u64| {
+        format!(
+            "{{\"version\":1,\"tenant_id\":\"acme\",\"host_id\":\"web-1\",\"seq_no\":{seq},\
+             \"agent_time\":1,\"type\":\"log.line\",\"severity\":\"info\",\"payload\":\"p{seq}\"}}\n"
+        )
+    };
+    let input: String = (0..600).map(line).collect();
+    ok(LEDGER, &["append", "--store", p(&store)], Some(&input));
+    ok(LEDGER, &["checkpoint", "--store", p(&store)], None);
+    let events = store.join("events.jsonl");
+    let before = fs::read_to_string(&events).unwrap().lines().count();
+    let o = run(
+        LEDGER,
+        &["archive", "--store", p(&store), "--keep", "100"],
+        None,
+    );
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{err}");
+    let first = before - 100;
+    let file = format!("archive/events-000000000000-{:012}.jsonl", first - 1);
+    assert!(err.contains(&file), "{err}");
+    assert!(store.join(&file).exists());
+    assert_eq!(fs::read_to_string(&events).unwrap().lines().count(), 100);
+    // nothing old enough is left
+    let o = run(
+        LEDGER,
+        &["archive", "--store", p(&store), "--keep", "100"],
+        None,
+    );
+    assert!(o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("nothing to archive"));
+    // an archived event is still proven; the log goes on
+    ok(
+        LEDGER,
+        &["prove", "--store", p(&store), "--index", "3"],
+        None,
+    );
+    let more: String = (600..650).map(line).collect();
+    ok(LEDGER, &["append", "--store", p(&store)], Some(&more));
+    ok(LEDGER, &["checkpoint", "--store", p(&store)], None);
+    ok(LEDGER, &["verify-store", "--store", p(&store)], None);
+    // --keep is required
+    let o = run(LEDGER, &["archive", "--store", p(&store)], None);
+    assert_eq!(code(&o), 2);
+    let _ = fs::remove_dir_all(&d);
+}

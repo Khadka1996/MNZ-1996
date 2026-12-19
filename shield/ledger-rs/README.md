@@ -198,7 +198,29 @@ Measured on a 2015 laptop (Intel i5-5200U, 2 cores, 8 GB):
   events, 32 s for 200,000 signed ones.
 - **On disk:** 381 bytes per event, 536 with agent signatures.
 
-Not yet done: archiving or deleting old events (retention).
+**Archiving old events.** `mnz-ledger archive --store DIR --keep N` moves
+every event but the newest N out of `events.jsonl` into a new file in
+`archive/` (`events-FIRST-LAST.jsonl`, listed in `archive/archived.json`).
+Nothing is deleted, and nothing changes for proofs, checkpoints and new
+events: the saved index, saved first, covers the archived events, and every
+offset in it stays the same. At 1 million events, keeping 65,536: 1.1 s
+(356 MB moved; `events.jsonl` is then 25 MB), opening still 15 ms, a proof
+of an archived event 1.5 ms. It also works while `mnz-ingest` runs (admin
+socket).
+
+- An archived file may be moved off the machine to free the disk. The
+  store, its proofs and new events go on without it. It is needed again
+  only to read the events in it, for `verify-store`, and to open the store
+  if `index/` is lost; each of these errors names the file to put back.
+- An archived event is checked against its leaf whenever it is read, like
+  any other, and `verify-store` reads the archived files too. A list that
+  names a file outside `archive/`, or files that do not follow each other,
+  is refused.
+- A crash while archiving is finished or undone the next time the writer
+  opens (the list of archived files is the commit point).
+
+Not yet done: deleting old events (only archiving), and compressing the
+archived files.
 
 ## Dependency policy
 
@@ -309,6 +331,7 @@ mnz-ledger silence --store log/ --max-silence 300    # hosts that went quiet
 mnz-ledger clock   --store log/                      # hosts whose clock is wrong
 mnz-ledger revoke-host --store log/ --tenant acme --host web-1 --reason "stolen"
 mnz-ledger rotate-key  --store log/                  # hand the log over to a new key
+mnz-ledger archive     --store log/ --keep 65536     # move older events to log/archive/
 ```
 
 ### `mnz-ledger` — persistent store
@@ -324,7 +347,8 @@ that is stored, so the lines after it can be sent again. Nothing is rewritten in
 released automatically if the process dies). A line cut off by a crash is
 removed on the next write and the repair is itself logged. The writer's
 saved index is in `index/` (see "Scale"); deleting that directory is
-safe: the store is then read in full and the index made again.
+safe while every archived file is in `archive/`: the store is then read in
+full and the index made again.
 
 Admission rules, applied when an event arrives and re-checked by
 `verify-store`:
@@ -823,7 +847,9 @@ networks. That is an operational step; the protocol is ready for it.
   (local, trusted input) does not.
 - The saved index takes about 88 bytes per event on disk, and
   `verify-store` reads the whole log (about 20 s per million events).
-  Nothing is archived or deleted yet: disk grows with the log.
+  Old events can be archived (`mnz-ledger archive`) and moved off the
+  machine, but nothing is deleted, the saved index stays, and
+  `verify-store` needs the archived files back.
 
 ## Status
 

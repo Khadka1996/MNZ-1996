@@ -33,6 +33,8 @@ pub mod cli;
 #[cfg(feature = "tools")]
 pub mod decoy;
 #[cfg(feature = "tools")]
+mod events;
+#[cfg(feature = "tools")]
 pub(crate) mod fsutil;
 #[cfg(feature = "net")]
 pub mod gossipnet;

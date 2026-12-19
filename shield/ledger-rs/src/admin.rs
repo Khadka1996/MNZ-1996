@@ -51,6 +51,10 @@ pub enum AdminRequest {
     },
     // a struct variant: serde ignores deny_unknown_fields on unit variants
     Checkpoint {},
+    /// Move all but the newest `keep` events to `archive/`.
+    Archive {
+        keep: u64,
+    },
 }
 
 /// Where to generate the new log key inside a PKCS#11 token.
@@ -165,6 +169,25 @@ pub fn apply(s: &mut Store, req: &AdminRequest) -> AdminReply {
             ),
             Err(e) => AdminReply::fail(e),
         },
+        AdminRequest::Archive { keep } => {
+            let keep = usize::try_from(*keep).unwrap_or(usize::MAX);
+            match s.archive(keep) {
+                Ok(None) => AdminReply::ok("nothing to archive".into(), None),
+                Ok(Some(a)) => AdminReply::ok(
+                    format!(
+                        "archived events {} to {} ({} bytes) in {}; events.jsonl now starts \
+                         at event {}",
+                        a.first,
+                        a.end - 1,
+                        a.bytes,
+                        a.file.strip_prefix(s.dir()).unwrap_or(&a.file).display(),
+                        a.end
+                    ),
+                    None,
+                ),
+                Err(e) => AdminReply::fail(e),
+            }
+        }
     }
 }
 
@@ -338,9 +361,14 @@ mod tests {
             read_request(&br#"{"op":"rotate-key"}"#[..]).unwrap(),
             AdminRequest::RotateKey { pkcs11: None }
         );
+        assert_eq!(
+            read_request(&br#"{"op":"archive","keep":100}"#[..]).unwrap(),
+            AdminRequest::Archive { keep: 100 }
+        );
         for bad in [
             &br#"{"op":"delete-everything"}"#[..],
             br#"{"op":"checkpoint","x":1}"#,
+            br#"{"op":"archive"}"#,
             br#"{"op":"register-host","tenant":"a","host":"b"}"#,
             b"\xff\xfe",
             b"",

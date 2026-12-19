@@ -7,7 +7,8 @@
 //! (default EVENTS/10) measures: append rate over the last step, the time
 //! to sign a checkpoint, to build an inclusion and a consistency proof for
 //! it, and the process's resident memory. At the end it reopens the store
-//! (replay from disk) and runs the full self-audit (`verify-store`).
+//! (from its saved index) and runs the full self-audit (`verify-store`),
+//! then archives all but the newest 65,536 events and reopens again.
 //!
 //! Events are unauthenticated (no agent signature), so the numbers are the
 //! store's own cost. With SIGNED=1 in the environment, eight enrolled agents
@@ -117,7 +118,7 @@ fn main() {
     let o = Instant::now();
     let s = Store::open(&dir, false).unwrap();
     println!(
-        "reopen (replay {} events): {:.0} ms",
+        "reopen ({} events, from the saved index): {:.0} ms",
         s.ledger.size(),
         ms(o)
     );
@@ -145,5 +146,27 @@ fn main() {
         bytes as f64 / 1e6,
         bytes as f64 / n as f64
     );
+    drop(s);
+    let mut w = Store::open(&dir, true).unwrap();
+    let a = Instant::now();
+    let moved = w.archive(65_536).unwrap();
+    let a_ms = ms(a);
+    let live = std::fs::metadata(dir.join("events.jsonl")).map_or(0, |m| m.len());
+    if let Some(m) = moved {
+        println!(
+            "archive all but the newest 65536: {a_ms:.0} ms ({} events, {:.1} MB moved; \
+             events.jsonl now {:.1} MB)",
+            m.end - m.first,
+            m.bytes as f64 / 1e6,
+            live as f64 / 1e6
+        );
+    }
+    drop(w);
+    let o = Instant::now();
+    let s = Store::open(&dir, false).unwrap();
+    println!("reopen after archiving: {:.0} ms", ms(o));
+    let p = Instant::now();
+    s.prove(None, Some(3), None).unwrap();
+    println!("proof of an archived event: {:.1} ms", ms(p));
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
