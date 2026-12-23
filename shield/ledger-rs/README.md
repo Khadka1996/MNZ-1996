@@ -474,7 +474,8 @@ mnz-agent run --state s.json --syslog-udp 127.0.0.1:5514 --syslog-tcp 127.0.0.1:
   agent keeps the number of the last entry it logged: entries gone before
   it read them (vacuumed, rotated away while it was stopped, or lost) are
   logged where they were, with how many (`agent.journal-gap`, a warning;
-  lines it could not read are logged as such and not counted as gone),
+  lines it could not read, and huge entries whose number it could not
+  find, are logged and counted as read, not as gone),
   and journald numbering from new, with all before it gone, is logged as
   `agent.journal-new-sequence`. This needs the whole journal: with
   `--unit`, or for a reader who may not read every journal file (not root,

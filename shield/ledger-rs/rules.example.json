@@ -28,6 +28,11 @@
       "match": {"type": "agent.journal-gap"}
     },
     {
+      "name": "journal-numbering-restarted",
+      "description": "journald numbers its entries from new: all it numbered before is gone",
+      "match": {"type": "agent.journal-new-sequence"}
+    },
+    {
       "name": "syslog-flood",
       "description": "the agent refused syslog connections",
       "match": {"type": "agent.syslog-refused"}

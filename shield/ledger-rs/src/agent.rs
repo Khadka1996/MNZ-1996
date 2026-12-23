@@ -53,6 +53,9 @@ struct StateFile {
     /// That entry's `__SEQNUM_ID` and `__SEQNUM`, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     journal_seq: Option<(String, u64)>,
+    /// Entries logged since that one whose number was not found.
+    #[serde(default)]
+    journal_unnumbered: u64,
 }
 
 impl Drop for StateFile {
@@ -100,8 +103,12 @@ pub struct Agent {
     source: Option<String>,
     /// The journal entry last turned into an event.
     pub cursor: Option<String>,
-    /// Its place in journald's numbering, to find entries gone unread.
+    /// The place in journald's numbering of the last entry whose number
+    /// was found, to find entries gone unread.
     pub journal_seq: Option<(String, u64)>,
+    /// Entries logged since then whose number was not found: read, not
+    /// gone. Saved with the next event.
+    pub journal_unnumbered: u64,
 }
 
 /// Cut a payload to the ledger's limit at a character boundary.
@@ -140,6 +147,7 @@ impl Agent {
             source: None,
             cursor: None,
             journal_seq: None,
+            journal_unnumbered: 0,
         };
         create_secret(path, &st.to_json()?)?;
         Ok(agent_public_key(&seed))
@@ -172,6 +180,7 @@ impl Agent {
             source: st.source.take(),
             cursor: st.cursor.take(),
             journal_seq: st.journal_seq.take(),
+            journal_unnumbered: st.journal_unnumbered,
         })
     }
 
@@ -190,6 +199,7 @@ impl Agent {
             source: self.source.clone(),
             cursor: self.cursor.clone(),
             journal_seq: self.journal_seq.clone(),
+            journal_unnumbered: self.journal_unnumbered,
         };
         atomic_write(&self.path, &st.to_json()?, true)
     }
@@ -293,8 +303,8 @@ impl Agent {
 
     /// Make one signed event for the journal entry at `cursor`, which is
     /// saved with it (see [`Agent::event`]), as is its place in journald's
-    /// numbering: `None` when not known, so the next entry is not compared
-    /// with an older one.
+    /// numbering. An entry whose number is not known (`None`) is counted,
+    /// and the last number known kept.
     pub fn journal_event(
         &mut self,
         typ: &str,
@@ -305,6 +315,14 @@ impl Agent {
         epoch_events: u64,
     ) -> Result<Vec<String>, String> {
         self.record(typ, severity, payload, 0, Some((cursor, seq)), epoch_events)
+    }
+
+    /// Stop comparing journal entries with the last number known (a run
+    /// for one unit, whose entries are not numbered one by one). Saved with
+    /// the next event.
+    pub fn forget_journal_numbers(&mut self) {
+        self.journal_seq = None;
+        self.journal_unnumbered = 0;
     }
 
     fn record(
@@ -325,7 +343,16 @@ impl Agent {
         self.offset = self.offset.saturating_add(consumed);
         if let Some((c, seq)) = journal {
             self.cursor = Some(c.into());
-            self.journal_seq = seq;
+            match seq {
+                Some(s) => {
+                    self.journal_seq = Some(s);
+                    self.journal_unnumbered = 0;
+                }
+                None if self.journal_seq.is_some() => {
+                    self.journal_unnumbered = self.journal_unnumbered.saturating_add(1);
+                }
+                None => {}
+            }
         }
         if out.is_empty() {
             self.pending = None; // a later event is persisted: announcement settled
@@ -442,10 +469,29 @@ mod tests {
         let b = Agent::open(&st).unwrap();
         assert_eq!(b.journal_seq, seq);
         assert_eq!(b.cursor.as_deref(), Some("s=1;i=8"));
-        // an entry whose number is not known is not compared with the next
+        // an entry whose number is not known is counted, and the last
+        // number known kept, across a restart (its cursor is passed)
         a.journal_event("journal.entry", "info", "{}", "s=1;i=9", None, 0)
             .unwrap();
-        assert_eq!(Agent::open(&st).unwrap().journal_seq, None);
+        a.journal_event("journal.entry", "info", "{}", "s=1;i=10", None, 0)
+            .unwrap();
+        let b = Agent::open(&st).unwrap();
+        assert_eq!(
+            (b.journal_seq.clone(), b.journal_unnumbered),
+            (seq.clone(), 2)
+        );
+        // a numbered entry starts the count again
+        let seq = Some(("ab".to_string(), 11));
+        a.journal_event("journal.entry", "info", "{}", "s=1;i=11", seq.clone(), 0)
+            .unwrap();
+        let b = Agent::open(&st).unwrap();
+        assert_eq!((b.journal_seq.clone(), b.journal_unnumbered), (seq, 0));
+        // forgotten (a run for one unit), it is saved with the next event
+        a.forget_journal_numbers();
+        a.journal_event("journal.entry", "info", "{}", "s=1;i=12", None, 0)
+            .unwrap();
+        let b = Agent::open(&st).unwrap();
+        assert_eq!((b.journal_seq.clone(), b.journal_unnumbered), (None, 0));
         // a state that follows one source is not used for another
         let mut a = Agent::open(&st).unwrap();
         assert!(a.claim_source("file").unwrap_err().contains("journal"));

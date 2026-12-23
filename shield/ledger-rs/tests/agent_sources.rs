@@ -264,6 +264,51 @@ fn journal_entries_gone_unread_are_logged() {
     let _ = fs::remove_dir_all(&s.dir);
 }
 
+/// An entry whose number cannot be found (huge fields around it) is
+/// counted as read, not taken as a new start: the entries after it are
+/// still compared with the last number known, across a restart.
+#[test]
+fn an_entry_without_its_number_does_not_stop_the_count() {
+    let s = Setup::new("journal-unnumbered");
+    let bin = fake_journalctl(&s.dir);
+    let x = "x".repeat(100 << 10);
+    let hidden = format!(
+        r#"{{"A":"{x}","__SEQNUM":"3","__SEQNUM_ID":"ab","MESSAGE":"{}","__CURSOR":"c2"}}"#,
+        "y".repeat(5 << 20)
+    );
+    fs::write(
+        s.dir.join("all.jsonl"),
+        format!("{}\nnot json\n{hidden}\n", numbered("c1", "ab", 1, "one")),
+    )
+    .unwrap();
+    let agent = |extra: &[&str]| {
+        let mut a = vec!["run", "--state", p(&s.state), "--journal"];
+        a.extend_from_slice(extra);
+        let o = run_in(Some(&bin), AGENT, &a, "");
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let out = String::from_utf8(o.stdout).unwrap();
+        s.append(&out);
+        events(&out)
+    };
+    let ev = agent(&["--journal-from", "start"]);
+    assert_eq!(ev.len(), 3);
+    assert_eq!(ev[1]["type"], "agent.journal-unreadable");
+    assert_eq!(ev[2]["type"], "agent.journal-oversized");
+    // entry 4 is gone; 2 could not be read and 3 was read without its
+    // number, before the restart
+    fs::write(
+        s.dir.join("after-c2.jsonl"),
+        numbered("c5", "ab", 5, "five") + "\n",
+    )
+    .unwrap();
+    let ev = agent(&[]);
+    assert_eq!(ev.len(), 2);
+    assert_eq!(ev[0]["type"], "agent.journal-gap");
+    assert_eq!(payload(&ev[0])["missing"], 1);
+    s.verified();
+    let _ = fs::remove_dir_all(&s.dir);
+}
+
 #[test]
 fn journal_entries_are_logged_and_taken_up_after_their_cursor() {
     let s = Setup::new("journal");

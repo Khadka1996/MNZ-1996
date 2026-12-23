@@ -407,8 +407,10 @@ fn lines_to(r: impl Read + Send + 'static, tx: SyncSender<JLine>) {
 }
 
 /// Sign the event for a journal entry, after one for any entries gone
-/// before it (see [`journal_seq_step`]; `unread` lines since the last entry
-/// were read, not gone, and are counted from 0 again).
+/// before it (see [`journal_seq_step`]). `unread` lines since the last entry
+/// and entries logged without their number were read, not gone; an entry
+/// without its number keeps the count, saved with it, since the lines
+/// before it are not read again.
 #[allow(clippy::too_many_arguments)]
 fn journal_signed(
     ag: &mut Agent,
@@ -421,15 +423,19 @@ fn journal_signed(
     epoch_events: u64,
 ) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
+    let read = unread.saturating_add(ag.journal_unnumbered);
     let keep = match seq {
         Some((id, n)) => {
-            let (said, keep) = journal_seq_step(ag.journal_seq.as_ref(), (&id, n), *unread);
+            let (said, keep) = journal_seq_step(ag.journal_seq.as_ref(), (&id, n), read);
             if let Some((t, p)) = said {
                 out.extend(ag.event(t, "warn", &p, 0, epoch_events)?);
             }
             Some(keep)
         }
-        None => None,
+        None => {
+            ag.journal_unnumbered = read;
+            None
+        }
     };
     out.extend(ag.journal_event(typ, severity, payload, cursor, keep, epoch_events)?);
     *unread = 0;
@@ -450,6 +456,9 @@ fn run_journal(a: &Args, state: &Path, c: &Common) {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     let mut ag = start(state, "journal", &mut out);
+    if !numbered {
+        ag.forget_journal_numbers();
+    }
     let failed = |o: &std::process::Output| {
         die(
             2,
