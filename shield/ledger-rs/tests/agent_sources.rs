@@ -161,6 +161,109 @@ fn entry(cursor: &str, priority: u8, msg: &str) -> String {
     )
 }
 
+/// An entry with journald's sequence number, as journalctl writes it.
+fn numbered(cursor: &str, id: &str, n: u64, msg: &str) -> String {
+    format!(
+        r#"{{"__CURSOR":"{cursor}","__SEQNUM":"{n}","__SEQNUM_ID":"{id}","PRIORITY":"6","MESSAGE":"{msg}"}}"#
+    )
+}
+
+/// Entries gone from the journal before the agent read them (deleted,
+/// or lost) are logged where they were, from journald's numbering.
+#[test]
+fn journal_entries_gone_unread_are_logged() {
+    let s = Setup::new("journal-gap");
+    let bin = fake_journalctl(&s.dir);
+    let lines = |l: &[String]| l.join("\n") + "\n";
+    fs::write(
+        s.dir.join("all.jsonl"),
+        lines(&[
+            numbered("c1", "ab", 10, "one"),
+            numbered("c2", "ab", 11, "two"),
+            numbered("c3", "ab", 14, "three"),
+            numbered("c4", "cd", 1, "four"),
+        ]),
+    )
+    .unwrap();
+    let agent = |extra: &[&str]| {
+        let mut a = vec!["run", "--state", p(&s.state), "--journal"];
+        a.extend_from_slice(extra);
+        let o = run_in(Some(&bin), AGENT, &a, "");
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let out = String::from_utf8(o.stdout).unwrap();
+        s.append(&out);
+        events(&out)
+    };
+    let types = |ev: &[Value]| -> Vec<String> {
+        ev.iter()
+            .map(|e| e["type"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let ev = agent(&["--journal-from", "start"]);
+    assert_eq!(
+        types(&ev),
+        [
+            "journal.entry",
+            "journal.entry",
+            "agent.journal-gap",
+            "journal.entry",
+            "agent.journal-new-sequence",
+            "journal.entry"
+        ]
+    );
+    assert_eq!(ev[2]["severity"], "warn");
+    assert_eq!(
+        payload(&ev[2]),
+        serde_json::json!({"seqnum_id": "ab", "after": 11, "next": 14, "missing": 2})
+    );
+    assert_eq!(payload(&ev[3])["message"], "three");
+    assert_eq!(ev[4]["severity"], "warn");
+    assert_eq!(payload(&ev[4])["after_seqnum_id"], "ab");
+
+    // the last number is kept across a restart; a line read but not
+    // readable is logged as such, not counted as gone
+    fs::write(
+        s.dir.join("after-c4.jsonl"),
+        format!(
+            "not json\n{}\n{}\n",
+            numbered("c5a", "cd", 5, "five"),
+            numbered("c5", "cd", 7, "five and a half")
+        ),
+    )
+    .unwrap();
+    let ev = agent(&[]);
+    assert_eq!(
+        types(&ev),
+        [
+            "agent.journal-unreadable",
+            "agent.journal-gap",
+            "journal.entry",
+            "agent.journal-gap",
+            "journal.entry"
+        ]
+    );
+    assert_eq!(payload(&ev[1])["missing"], 2);
+    // and counted once: entry 6 is gone
+    assert_eq!(payload(&ev[3])["missing"], 1);
+
+    // one unit's entries are not numbered one by one: no gaps there, and
+    // none counted from them after
+    fs::write(
+        s.dir.join("after-c5.jsonl"),
+        numbered("c6", "cd", 9, "six") + "\n",
+    )
+    .unwrap();
+    assert_eq!(types(&agent(&["--unit", "ssh.service"])), ["journal.entry"]);
+    fs::write(
+        s.dir.join("after-c6.jsonl"),
+        numbered("c7", "cd", 20, "seven") + "\n",
+    )
+    .unwrap();
+    assert_eq!(types(&agent(&[])), ["journal.entry"]);
+    s.verified();
+    let _ = fs::remove_dir_all(&s.dir);
+}
+
 #[test]
 fn journal_entries_are_logged_and_taken_up_after_their_cursor() {
     let s = Setup::new("journal");
@@ -229,8 +332,16 @@ fn journal_entries_are_logged_and_taken_up_after_their_cursor() {
 fn a_new_journal_agent_starts_at_the_newest_entry() {
     let s = Setup::new("journal-now");
     let bin = fake_journalctl(&s.dir);
-    fs::write(s.dir.join("last.jsonl"), entry("c9", 6, "old") + "\n").unwrap();
-    fs::write(s.dir.join("after-c9.jsonl"), entry("c10", 6, "new") + "\n").unwrap();
+    fs::write(
+        s.dir.join("last.jsonl"),
+        numbered("c9", "ab", 9, "old") + "\n",
+    )
+    .unwrap();
+    fs::write(
+        s.dir.join("after-c9.jsonl"),
+        numbered("c10", "ab", 12, "new") + "\n",
+    )
+    .unwrap();
     let o = run_in(
         Some(&bin),
         AGENT,
@@ -240,10 +351,13 @@ fn a_new_journal_agent_starts_at_the_newest_entry() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let out = String::from_utf8(o.stdout).unwrap();
     let ev = events(&out);
-    assert_eq!(ev.len(), 2);
+    assert_eq!(ev.len(), 3);
     assert_eq!(ev[0]["type"], "agent.journal-start");
     assert_eq!(payload(&ev[0])["cursor"], "c9");
-    assert_eq!(payload(&ev[1])["message"], "new");
+    // counted from the entry it started at
+    assert_eq!(ev[1]["type"], "agent.journal-gap");
+    assert_eq!(payload(&ev[1])["missing"], 2);
+    assert_eq!(payload(&ev[2])["message"], "new");
     s.append(&out);
     s.verified();
     let _ = fs::remove_dir_all(&s.dir);
@@ -403,13 +517,18 @@ fn syslog_listens_beyond_this_machine_only_when_told() {
 fn an_overlong_journal_entry_is_logged_and_passed() {
     let s = Setup::new("journal-huge");
     let bin = fake_journalctl(&s.dir);
-    let huge = entry("c2", 6, &"x".repeat(5 << 20));
+    // journalctl writes fields in no fixed order: here the cursor and the
+    // number come after the message
+    let huge = format!(
+        r#"{{"MESSAGE":"{}","__CURSOR":"c2","__SEQNUM":"2","__SEQNUM_ID":"ab"}}"#,
+        "x".repeat(5 << 20)
+    );
     fs::write(
         s.dir.join("all.jsonl"),
         format!(
             "{}\n{huge}\n{}\n",
-            entry("c1", 6, "one"),
-            entry("c3", 6, "three")
+            numbered("c1", "ab", 1, "one"),
+            numbered("c3", "ab", 4, "three")
         ),
     )
     .unwrap();
@@ -423,16 +542,34 @@ fn an_overlong_journal_entry_is_logged_and_passed() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let out = String::from_utf8(o.stdout).unwrap();
     let ev = events(&out);
-    assert_eq!(ev.len(), 3);
+    assert_eq!(ev.len(), 4);
     assert_eq!(payload(&ev[0])["message"], "one");
     assert_eq!(ev[1]["type"], "agent.journal-oversized");
     assert_eq!(ev[1]["severity"], "warn");
     assert_eq!(payload(&ev[1])["cursor"], "c2");
-    assert_eq!(payload(&ev[2])["message"], "three");
+    // its number counts too: only entry 3 is gone
+    assert_eq!(ev[2]["type"], "agent.journal-gap");
+    assert_eq!(payload(&ev[2])["missing"], 1);
+    assert_eq!(payload(&ev[3])["message"], "three");
     s.append(&out);
     s.verified();
+    // huge fields on both sides of its cursor: logged as unreadable, and
+    // not counted as gone
+    let hidden = format!(
+        r#"{{"A":"{0}","__CURSOR":"c4","__SEQNUM":"5","__SEQNUM_ID":"ab","MESSAGE":"{0}"}}"#,
+        "x".repeat(5 << 20)
+    );
+    fs::write(
+        s.dir.join("after-c3.jsonl"),
+        format!("{hidden}\n{}\n", numbered("c5", "ab", 6, "five")),
+    )
+    .unwrap();
     let o = run_in(Some(&bin), AGENT, &["run", "--state", st, "--journal"], "");
     assert!(o.status.success());
+    let ev = events(&String::from_utf8(o.stdout).unwrap());
+    assert_eq!(ev.len(), 2);
+    assert_eq!(ev[0]["type"], "agent.journal-unreadable");
+    assert_eq!(payload(&ev[1])["message"], "five");
     let args = fs::read_to_string(s.dir.join("args.log")).unwrap();
     assert!(args.lines().last().unwrap().contains("--after-cursor=c3"));
     let _ = fs::remove_dir_all(&s.dir);

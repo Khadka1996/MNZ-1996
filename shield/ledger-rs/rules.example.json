@@ -23,6 +23,11 @@
       "match": {"type": "agent.log-truncated"}
     },
     {
+      "name": "journal-entries-gone",
+      "description": "journal entries vanished before the agent read them",
+      "match": {"type": "agent.journal-gap"}
+    },
+    {
       "name": "syslog-flood",
       "description": "the agent refused syslog connections",
       "match": {"type": "agent.syslog-refused"}

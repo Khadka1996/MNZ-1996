@@ -40,8 +40,8 @@ use mnz1996_ledger::agent::Agent;
 use mnz1996_ledger::bundle::to_hex;
 use mnz1996_ledger::cli::Args;
 use mnz1996_ledger::sources::{
-    fit_payload, journal_cursor_in, journal_entry, next_frame, syslog_message, MAX_JOURNAL_LINE,
-    MAX_SYSLOG_MESSAGE,
+    fit_payload, journal_entry, journal_field_in, journal_seq, journal_seq_step, next_frame,
+    syslog_message, MAX_JOURNAL_LINE, MAX_SYSLOG_MESSAGE,
 };
 use mnz1996_ledger::AGENT_HEARTBEAT_EVENT;
 
@@ -339,13 +339,14 @@ fn journalctl(unit: Option<&str>) -> Command {
 /// What the journal reader hands on.
 enum JLine {
     Line(String),
-    /// A line longer than [`MAX_JOURNAL_LINE`]: its first bytes and its
-    /// length. The rest was read past, not kept.
-    Oversized(Vec<u8>, u64),
+    /// A line longer than [`MAX_JOURNAL_LINE`]: its first bytes, its last
+    /// bytes and its length. The rest was read past, not kept.
+    Oversized(Vec<u8>, Vec<u8>, u64),
     End,
 }
 
-/// The first bytes of an overlong line kept to find its cursor in.
+/// The first and the last bytes of an overlong line kept, to find its
+/// cursor and number in.
 const OVERSIZED_PREFIX: usize = 64 * 1024;
 
 /// Lines from `r`, one by one, none longer than [`MAX_JOURNAL_LINE`] in
@@ -354,6 +355,7 @@ fn lines_to(r: impl Read + Send + 'static, tx: SyncSender<JLine>) {
     std::thread::spawn(move || {
         let mut r = BufReader::new(r);
         let mut buf = Vec::new();
+        let mut tail = Vec::new(); // of a line found too long
         let mut len: u64 = 0; // of the current line, kept or not
         loop {
             let (got, newline) = match r.fill_buf() {
@@ -363,22 +365,30 @@ fn lines_to(r: impl Read + Send + 'static, tx: SyncSender<JLine>) {
                     None => (b, None),
                 },
             };
+            let was_over = len > MAX_JOURNAL_LINE as u64;
             len += got.len() as u64;
-            let keep = if len > MAX_JOURNAL_LINE as u64 {
-                OVERSIZED_PREFIX
+            if len <= MAX_JOURNAL_LINE as u64 {
+                buf.extend_from_slice(got);
             } else {
-                MAX_JOURNAL_LINE
-            };
-            let room = keep.saturating_sub(buf.len());
-            buf.extend_from_slice(&got[..got.len().min(room)]);
+                if !was_over {
+                    // too long: keep its first bytes and, from here on, its last
+                    tail = buf[buf.len().saturating_sub(OVERSIZED_PREFIX)..].to_vec();
+                    buf.truncate(OVERSIZED_PREFIX);
+                }
+                tail.extend_from_slice(got);
+                if tail.len() > 2 * OVERSIZED_PREFIX {
+                    tail.drain(..tail.len() - OVERSIZED_PREFIX);
+                }
+            }
             let used = newline.unwrap_or(got.len());
             r.consume(used);
             if newline.is_none() {
                 continue;
             }
             let item = if len > MAX_JOURNAL_LINE as u64 {
-                buf.truncate(OVERSIZED_PREFIX);
-                JLine::Oversized(std::mem::take(&mut buf), len)
+                let cut = tail.len().saturating_sub(OVERSIZED_PREFIX);
+                tail.drain(..cut);
+                JLine::Oversized(std::mem::take(&mut buf), std::mem::take(&mut tail), len)
             } else {
                 let line = String::from_utf8_lossy(&buf);
                 JLine::Line(line.trim_end_matches('\r').to_string())
@@ -396,9 +406,43 @@ fn lines_to(r: impl Read + Send + 'static, tx: SyncSender<JLine>) {
     });
 }
 
+/// Sign the event for a journal entry, after one for any entries gone
+/// before it (see [`journal_seq_step`]; `unread` lines since the last entry
+/// were read, not gone, and are counted from 0 again).
+#[allow(clippy::too_many_arguments)]
+fn journal_signed(
+    ag: &mut Agent,
+    unread: &mut u64,
+    typ: &str,
+    severity: &str,
+    payload: &str,
+    cursor: &str,
+    seq: Option<(String, u64)>,
+    epoch_events: u64,
+) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let keep = match seq {
+        Some((id, n)) => {
+            let (said, keep) = journal_seq_step(ag.journal_seq.as_ref(), (&id, n), *unread);
+            if let Some((t, p)) = said {
+                out.extend(ag.event(t, "warn", &p, 0, epoch_events)?);
+            }
+            Some(keep)
+        }
+        None => None,
+    };
+    out.extend(ag.journal_event(typ, severity, payload, cursor, keep, epoch_events)?);
+    *unread = 0;
+    Ok(out)
+}
+
 fn run_journal(a: &Args, state: &Path, c: &Common) {
     let typ = a.get("type").unwrap_or("journal.entry");
     let unit = a.get("unit");
+    // one unit's entries are not numbered one by one: no gaps to find
+    let numbered = unit.is_none();
+    // lines read since the last entry logged that could not be read
+    let mut unread = 0;
     let from = a.get("journal-from").unwrap_or("now");
     if from != "now" && from != "start" {
         die(2, format!("--journal-from: now or start, not {from}"));
@@ -426,14 +470,15 @@ fn run_journal(a: &Args, state: &Path, c: &Common) {
             failed(&o);
         }
         let text = String::from_utf8_lossy(&o.stdout);
-        let cursor = text
-            .lines()
-            .rev()
-            .find_map(|l| journal_entry(l).ok())
-            .map(|e| e.cursor);
+        let newest = text.lines().rev().find_map(|l| journal_entry(l).ok());
+        let cursor = newest.as_ref().map(|e| e.cursor.clone());
         let p = serde_json::json!({ "from": "now", "cursor": cursor }).to_string();
-        let lines = match &cursor {
-            Some(cur) => ag.journal_event("agent.journal-start", "info", &p, cur, c.epoch_events),
+        let lines = match newest {
+            Some(e) => {
+                let seq = e.seq.filter(|_| numbered);
+                let (t, ep) = ("agent.journal-start", c.epoch_events);
+                journal_signed(&mut ag, &mut unread, t, "info", &p, &e.cursor, seq, ep)
+            }
             None => ag.event("agent.journal-start", "info", &p, 0, c.epoch_events),
         };
         emit(&mut out, &lines.unwrap_or_else(|e| die(2, e)));
@@ -462,27 +507,44 @@ fn run_journal(a: &Args, state: &Path, c: &Common) {
     loop {
         let lines = match rx.recv_timeout(c.wait(last)) {
             Ok(JLine::Line(line)) if line.is_empty() => continue,
-            Ok(JLine::Oversized(start, bytes)) => match journal_cursor_in(&start) {
-                Some(cur) => {
-                    let p = serde_json::json!({ "cursor": cur, "bytes": bytes });
-                    let p = p.to_string();
-                    ag.journal_event("agent.journal-oversized", "warn", &p, &cur, c.epoch_events)
+            Ok(JLine::Oversized(head, tail, bytes)) => {
+                match journal_field_in(&head, &tail, "__CURSOR") {
+                    Some(cur) => {
+                        let p = serde_json::json!({ "cursor": cur, "bytes": bytes });
+                        let p = p.to_string();
+                        let field = |k| journal_field_in(&head, &tail, k);
+                        let seq = journal_seq(
+                            field("__SEQNUM_ID").as_deref(),
+                            field("__SEQNUM").as_deref(),
+                        )
+                        .filter(|_| numbered);
+                        let t = "agent.journal-oversized";
+                        let ep = c.epoch_events;
+                        journal_signed(&mut ag, &mut unread, t, "warn", &p, &cur, seq, ep)
+                    }
+                    None => {
+                        let p = serde_json::json!({
+                            "error": format!("an entry of {bytes} bytes, no cursor at its ends"),
+                        });
+                        let p = p.to_string();
+                        unread += 1;
+                        ag.event("agent.journal-unreadable", "warn", &p, 0, c.epoch_events)
+                    }
                 }
-                None => {
-                    let p = serde_json::json!({
-                        "error": format!("an entry of {bytes} bytes, no cursor at its start"),
-                    });
-                    let p = p.to_string();
-                    ag.event("agent.journal-unreadable", "warn", &p, 0, c.epoch_events)
-                }
-            },
+            }
             Ok(JLine::Line(line)) => match journal_entry(&line) {
-                Ok(e) => ag.journal_event(typ, e.severity, &e.payload, &e.cursor, c.epoch_events),
+                Ok(e) => {
+                    let seq = e.seq.filter(|_| numbered);
+                    let (sev, ep) = (e.severity, c.epoch_events);
+                    let un = &mut unread;
+                    journal_signed(&mut ag, un, typ, sev, &e.payload, &e.cursor, seq, ep)
+                }
                 // never skipped without a word; the position stays put
                 Err(err) => {
                     let mut f = serde_json::Map::new();
                     f.insert("error".into(), err.into());
                     let p = fit_payload(f, &line);
+                    unread += 1;
                     ag.event("agent.journal-unreadable", "warn", &p, 0, c.epoch_events)
                 }
             },

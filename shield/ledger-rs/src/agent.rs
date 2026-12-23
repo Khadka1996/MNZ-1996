@@ -50,6 +50,9 @@ struct StateFile {
     /// The journal entry last logged (`journalctl --after-cursor`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cursor: Option<String>,
+    /// That entry's `__SEQNUM_ID` and `__SEQNUM`, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    journal_seq: Option<(String, u64)>,
 }
 
 impl Drop for StateFile {
@@ -68,7 +71,8 @@ impl StateFile {
             + self.seed.len()
             + self.file_id.as_ref().map_or(0, String::len)
             + self.source.as_ref().map_or(0, String::len)
-            + self.cursor.as_ref().map_or(0, String::len);
+            + self.cursor.as_ref().map_or(0, String::len)
+            + self.journal_seq.as_ref().map_or(0, |(id, _)| id.len() + 20);
         let size = 6 * (text + self.pending.as_ref().map_or(0, String::len)) + 512;
         let mut b = Zeroizing::new(Vec::with_capacity(size));
         serde_json::to_writer(&mut *b, self).map_err(|e| e.to_string())?;
@@ -96,6 +100,8 @@ pub struct Agent {
     source: Option<String>,
     /// The journal entry last turned into an event.
     pub cursor: Option<String>,
+    /// Its place in journald's numbering, to find entries gone unread.
+    pub journal_seq: Option<(String, u64)>,
 }
 
 /// Cut a payload to the ledger's limit at a character boundary.
@@ -133,6 +139,7 @@ impl Agent {
             file_id: None,
             source: None,
             cursor: None,
+            journal_seq: None,
         };
         create_secret(path, &st.to_json()?)?;
         Ok(agent_public_key(&seed))
@@ -164,6 +171,7 @@ impl Agent {
             file_id: st.file_id.take(),
             source: st.source.take(),
             cursor: st.cursor.take(),
+            journal_seq: st.journal_seq.take(),
         })
     }
 
@@ -181,6 +189,7 @@ impl Agent {
             file_id: self.file_id.clone(),
             source: self.source.clone(),
             cursor: self.cursor.clone(),
+            journal_seq: self.journal_seq.clone(),
         };
         atomic_write(&self.path, &st.to_json()?, true)
     }
@@ -283,16 +292,19 @@ impl Agent {
     }
 
     /// Make one signed event for the journal entry at `cursor`, which is
-    /// saved with it (see [`Agent::event`]).
+    /// saved with it (see [`Agent::event`]), as is its place in journald's
+    /// numbering: `None` when not known, so the next entry is not compared
+    /// with an older one.
     pub fn journal_event(
         &mut self,
         typ: &str,
         severity: &str,
         payload: &str,
         cursor: &str,
+        seq: Option<(String, u64)>,
         epoch_events: u64,
     ) -> Result<Vec<String>, String> {
-        self.record(typ, severity, payload, 0, Some(cursor), epoch_events)
+        self.record(typ, severity, payload, 0, Some((cursor, seq)), epoch_events)
     }
 
     fn record(
@@ -301,7 +313,7 @@ impl Agent {
         severity: &str,
         payload: &str,
         consumed: u64,
-        cursor: Option<&str>,
+        journal: Option<(&str, Option<(String, u64)>)>,
         epoch_events: u64,
     ) -> Result<Vec<String>, String> {
         let mut out = Vec::new();
@@ -311,8 +323,9 @@ impl Agent {
         let line = self.sign_line(self.next_seq, typ, severity, payload)?;
         self.next_seq = self.next_seq.checked_add(1).ok_or("sequence exhausted")?;
         self.offset = self.offset.saturating_add(consumed);
-        if let Some(c) = cursor {
+        if let Some((c, seq)) = journal {
             self.cursor = Some(c.into());
+            self.journal_seq = seq;
         }
         if out.is_empty() {
             self.pending = None; // a later event is persisted: announcement settled
@@ -412,13 +425,27 @@ mod tests {
         a.claim_source("journal").unwrap();
         assert_eq!(a.cursor, None);
         for (i, c) in ["s=1;i=5", "s=1;i=6", "s=1;i=7"].iter().enumerate() {
-            let lines = a.journal_event("journal.entry", "err", "{}", c, 2).unwrap();
+            let lines = a
+                .journal_event("journal.entry", "err", "{}", c, None, 2)
+                .unwrap();
             assert_eq!(lines.len(), if i == 2 { 2 } else { 1 }); // rotated before the third
             let b = Agent::open(&st).unwrap();
             assert_eq!(b.cursor.as_deref(), Some(*c));
             assert_eq!(b.next_seq, a.next_seq);
         }
         assert_eq!(a.offset, 0);
+        // the journal's sequence number goes with the cursor
+        assert_eq!(a.journal_seq, None);
+        let seq = Some(("ab".to_string(), 8));
+        a.journal_event("journal.entry", "info", "{}", "s=1;i=8", seq.clone(), 0)
+            .unwrap();
+        let b = Agent::open(&st).unwrap();
+        assert_eq!(b.journal_seq, seq);
+        assert_eq!(b.cursor.as_deref(), Some("s=1;i=8"));
+        // an entry whose number is not known is not compared with the next
+        a.journal_event("journal.entry", "info", "{}", "s=1;i=9", None, 0)
+            .unwrap();
+        assert_eq!(Agent::open(&st).unwrap().journal_seq, None);
         // a state that follows one source is not used for another
         let mut a = Agent::open(&st).unwrap();
         assert!(a.claim_source("file").unwrap_err().contains("journal"));

@@ -1,6 +1,6 @@
 //! What `mnz-agent` takes from the network and from journalctl: syslog
 //! messages (anyone who reaches the port), TCP syslog framing, journal
-//! entries.
+//! entries, and the fields of journal entries too long to read whole.
 //!
 //! Every payload is a JSON object within the ledger's limit, the severity
 //! is the one the priority names, and the TCP framing hands on exactly the
@@ -9,7 +9,8 @@
 #![no_main]
 use libfuzzer_sys::fuzz_target;
 use mnz1996_ledger::sources::{
-    journal_entry, next_frame, severity_name, syslog_message, MAX_SYSLOG_MESSAGE, PAYLOAD_LIMIT,
+    journal_entry, journal_field_in, journal_seq, next_frame, severity_name, syslog_message,
+    MAX_SYSLOG_MESSAGE, PAYLOAD_LIMIT,
 };
 use serde_json::Value;
 
@@ -54,6 +55,15 @@ fuzz_target!(|data: &[u8]| {
             assert_eq!(object(&e.payload)["cursor"], e.cursor.as_str());
         }
     }
+
+    // an overlong entry's first and last bytes, cut anywhere
+    let cut = usize::from(data.first().copied().unwrap_or(0)).min(data.len());
+    let (head, tail) = data.split_at(cut);
+    let field = |k| journal_field_in(head, tail, k);
+    for v in ["__CURSOR", "__SEQNUM", "__SEQNUM_ID"].map(field).iter().flatten() {
+        assert!(!v.is_empty() && !v.contains(['"', '\\']), "{v:?}");
+    }
+    let _ = journal_seq(field("__SEQNUM_ID").as_deref(), field("__SEQNUM").as_deref());
 
     // the stream arrives in pieces cut where the first byte says
     let step = usize::from(data.first().copied().unwrap_or(1)).max(1);

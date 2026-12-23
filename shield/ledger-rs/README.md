@@ -470,7 +470,16 @@ mnz-agent run --state s.json --syslog-udp 127.0.0.1:5514 --syslog-tcp 127.0.0.1:
   (`agent.journal-unreadable`), never skipped; an entry longer than 4 MiB
   is not read whole but logged by its cursor and passed
   (`agent.journal-oversized`), so a huge entry cannot exhaust the agent's
-  memory. Fields starting with `_`
+  memory. journald numbers its entries one by one (`__SEQNUM`), and the
+  agent keeps the number of the last entry it logged: entries gone before
+  it read them (vacuumed, rotated away while it was stopped, or lost) are
+  logged where they were, with how many (`agent.journal-gap`, a warning;
+  lines it could not read are logged as such and not counted as gone),
+  and journald numbering from new, with all before it gone, is logged as
+  `agent.journal-new-sequence`. This needs the whole journal: with
+  `--unit`, or for a reader who may not read every journal file (not root,
+  nor in the `adm` or `systemd-journal` group), the numbers jump anyway
+  and no gaps are looked for or wrongly found. Fields starting with `_`
   (UID, PID, unit, executable) are set by journald; the message, priority
   and identifier are whatever the sender said.
 - **Syslog:** RFC 5424 and RFC 3164 messages, over UDP or over TCP
@@ -952,8 +961,12 @@ networks. That is an operational step; the protocol is ready for it.
 - The agent sees only what reaches the file, the journal or its syslog
   port. A host that is already compromised can lie before signing
   (THREAT-MODEL.md, residual risks). Journal entries removed before the
-  agent read them (vacuuming, rotation while it was stopped) are not
-  noticed. Syslog has no position to resume from: messages sent while the
+  agent read them are noticed only when it reads the next entry, only
+  without `--unit`, and not when someone with root rewrites the journal
+  files with their numbers made whole. journald can leave gaps in its own
+  numbering too (one test machine had a few hundred, cause unknown), so a
+  gap is something to look into, not proof of deletion; it may be logged
+  again after a crash. Syslog has no position to resume from: messages sent while the
   agent is down, or received but not yet signed when it crashes, are lost
   without a gap; UDP may also drop them under load.
 - A flood of junk input grows the log (each rejection is logged).

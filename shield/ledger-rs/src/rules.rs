@@ -539,7 +539,7 @@ mod tests {
     #[test]
     fn the_example_rules_file_is_valid() {
         let r = Rules::parse(include_str!("../rules.example.json")).unwrap();
-        assert_eq!(r.rules.len(), 5);
+        assert_eq!(r.rules.len(), 6);
     }
 
     #[test]

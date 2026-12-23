@@ -43,6 +43,9 @@ pub struct JournalEntry {
     pub cursor: String,
     pub severity: &'static str,
     pub payload: String,
+    /// `__SEQNUM_ID` and `__SEQNUM`: journald numbers its entries one by
+    /// one, so a jump means entries gone before they were read.
+    pub seq: Option<(String, u64)>,
 }
 
 /// Journal fields kept, and their names in the payload. Fields whose names
@@ -120,11 +123,22 @@ pub fn journal_entry(line: &str) -> Result<JournalEntry, String> {
         Some(Value::Null) | None => String::new(),
         Some(other) => other.to_string(),
     };
+    let text = |k: &str| m.get(k).and_then(Value::as_str);
+    let seq = journal_seq(text("__SEQNUM_ID"), text("__SEQNUM"));
     Ok(JournalEntry {
         cursor,
         severity,
         payload: fit_payload(out, &message),
+        seq,
     })
+}
+
+/// An entry's place in journald's numbering, from its `__SEQNUM_ID` and
+/// `__SEQNUM` fields.
+pub fn journal_seq(id: Option<&str>, n: Option<&str>) -> Option<(String, u64)> {
+    let id = id.filter(|i| !i.is_empty())?;
+    let n = n.filter(|n| n.bytes().all(|b| b.is_ascii_digit()))?;
+    Some((id.to_string(), n.parse().ok()?))
 }
 
 /// One syslog message as the agent logs it.
@@ -331,17 +345,64 @@ fn json_len(c: char) -> usize {
     }
 }
 
-/// The `__CURSOR` of a journal entry from the start of its JSON line, for
-/// an entry too long to read whole (journalctl writes the cursor first).
-pub fn journal_cursor_in(prefix: &[u8]) -> Option<String> {
-    const KEY: &[u8] = br#""__CURSOR":""#;
-    let start = prefix.windows(KEY.len()).position(|w| w == KEY)? + KEY.len();
-    let rest = &prefix[start..];
-    let end = rest.iter().position(|&b| b == b'"' || b == b'\\')?;
-    if rest[end] != b'"' || end == 0 {
-        return None;
+/// A plain text field (`__CURSOR`, `__SEQNUM`, `__SEQNUM_ID`) of a journal
+/// entry too long to read whole, from the first or the last bytes of its
+/// JSON line: journalctl writes fields in no fixed order, but one huge
+/// field cannot hide a small one from both ends.
+///
+/// A message cannot fake one: inside a JSON string every `"` is escaped, so
+/// `"KEY":"` is only ever a field of the entry itself.
+pub fn journal_field_in(head: &[u8], tail: &[u8], key: &str) -> Option<String> {
+    let find = |b: &[u8]| -> Option<String> {
+        let k = format!("\"{key}\":\"");
+        let k = k.as_bytes();
+        let start = b.windows(k.len()).position(|w| w == k)? + k.len();
+        let rest = &b[start..];
+        let end = rest.iter().position(|&c| c == b'"' || c == b'\\')?;
+        if rest[end] != b'"' || end == 0 {
+            return None;
+        }
+        String::from_utf8(rest[..end].to_vec()).ok()
+    };
+    find(head).or_else(|| find(tail))
+}
+
+/// What reading the entry numbered `next` after the one numbered `prev`,
+/// with `unread` lines between that could not be read (and were logged as
+/// such), says, and the number to compare the entry after it with.
+///
+/// journald numbers every entry it writes one by one, so a jump means
+/// entries gone before they were read: deleted, rotated or vacuumed away,
+/// or lost. A new `__SEQNUM_ID` means journald numbering from new, with
+/// all it numbered before gone. A step back (seen where journal files are
+/// merged) is passed over, and the highest number kept.
+pub fn journal_seq_step(
+    prev: Option<&(String, u64)>,
+    next: (&str, u64),
+    unread: u64,
+) -> (Option<(&'static str, String)>, (String, u64)) {
+    let (id, n) = next;
+    let keep = (id.to_string(), n);
+    let Some((pid, pn)) = prev else {
+        return (None, keep);
+    };
+    if pid != id {
+        let p = serde_json::json!({
+            "seqnum_id": id, "next": n, "after_seqnum_id": pid, "after": pn,
+        });
+        return (Some(("agent.journal-new-sequence", p.to_string())), keep);
     }
-    String::from_utf8(rest[..end].to_vec()).ok()
+    if n <= *pn {
+        return (None, (pid.clone(), *pn));
+    }
+    let missing = (n - pn - 1).saturating_sub(unread);
+    if missing > 0 {
+        let p = serde_json::json!({
+            "seqnum_id": id, "after": pn, "next": n, "missing": missing,
+        });
+        return (Some(("agent.journal-gap", p.to_string())), keep);
+    }
+    (None, keep)
 }
 
 /// `fields` plus `"message"`, as JSON of at most [`PAYLOAD_LIMIT`] bytes:
@@ -607,16 +668,113 @@ mod tests {
     }
 
     #[test]
-    fn the_cursor_is_found_at_the_start_of_an_overlong_entry() {
-        let line = r#"{"__CURSOR":"s=ab;i=10;b=cd","MESSAGE":"xxxxxxxx"#;
+    fn a_field_is_found_in_either_end_of_an_overlong_entry() {
+        // journalctl writes fields in no fixed order: the cursor may come
+        // before or after a huge message
+        let head = br#"{"__CURSOR":"s=ab;i=10;b=cd","__SEQNUM":"16","MESSAGE":"xxxx"#;
+        let tail = br#"xxxx","__SEQNUM_ID":"ab","_PID":"1"}"#;
         assert_eq!(
-            journal_cursor_in(line.as_bytes()).as_deref(),
+            journal_field_in(head, tail, "__CURSOR").as_deref(),
             Some("s=ab;i=10;b=cd")
         );
-        assert_eq!(journal_cursor_in(br#"{"MESSAGE":"__CURSOR"}"#), None);
-        assert_eq!(journal_cursor_in(br#"{"__CURSOR":"unended"#), None);
-        assert_eq!(journal_cursor_in(br#"{"__CURSOR":"a\"b"}"#), None);
-        assert_eq!(journal_cursor_in(br#"{"__CURSOR":""}"#), None);
+        assert_eq!(
+            journal_field_in(tail, head, "__CURSOR").as_deref(),
+            Some("s=ab;i=10;b=cd")
+        );
+        assert_eq!(
+            journal_field_in(head, tail, "__SEQNUM").as_deref(),
+            Some("16")
+        );
+        assert_eq!(
+            journal_field_in(head, tail, "__SEQNUM_ID").as_deref(),
+            Some("ab")
+        );
+        let none = |b: &[u8]| journal_field_in(b, b"", "__CURSOR");
+        assert_eq!(none(br#"{"MESSAGE":"__CURSOR"}"#), None);
+        assert_eq!(none(br#"{"__CURSOR":"unended"#), None);
+        assert_eq!(none(br#"{"__CURSOR":"a\"b"}"#), None);
+        assert_eq!(none(br#"{"__CURSOR":""}"#), None);
+        // the key must be the whole key: "__SEQNUM" is not "__SEQNUM_ID"
+        assert_eq!(
+            journal_field_in(br#"{"__SEQNUM_ID":"ab"}"#, b"", "__SEQNUM"),
+            None
+        );
+    }
+
+    #[test]
+    fn entries_gone_before_they_were_read_are_counted() {
+        let at = |id: &str, n: u64| Some((id.to_string(), n));
+        let step = |prev: Option<(String, u64)>, id: &str, n: u64| {
+            let (said, keep) = journal_seq_step(prev.as_ref(), (id, n), 0);
+            (said.map(|(t, p)| (t, json(&p))), keep)
+        };
+        // nothing to compare with, or the next entry: nothing to say
+        assert_eq!(step(None, "ab", 7), (None, ("ab".into(), 7)));
+        assert_eq!(step(at("ab", 7), "ab", 8), (None, ("ab".into(), 8)));
+        // a jump: the entries between are gone
+        let (said, keep) = step(at("ab", 8), "ab", 12);
+        assert_eq!(keep, ("ab".into(), 12));
+        let (typ, p) = said.unwrap();
+        assert_eq!(typ, "agent.journal-gap");
+        assert_eq!(
+            p,
+            json(r#"{"seqnum_id":"ab","after":8,"next":12,"missing":3}"#)
+        );
+        // journald numbering again from new: the old numbers are gone
+        let (said, keep) = step(at("ab", 12), "cd", 1);
+        assert_eq!(keep, ("cd".into(), 1));
+        let (typ, p) = said.unwrap();
+        assert_eq!(typ, "agent.journal-new-sequence");
+        assert_eq!(
+            p,
+            json(r#"{"seqnum_id":"cd","next":1,"after_seqnum_id":"ab","after":12}"#)
+        );
+        // a step back (seen in merged journals) is passed, and the highest
+        // number kept, so the entries after it are not counted as gone
+        assert_eq!(step(at("ab", 12), "ab", 10), (None, ("ab".into(), 12)));
+        assert_eq!(step(at("ab", 12), "ab", 12), (None, ("ab".into(), 12)));
+        // entries read but not readable (logged as such) are not gone
+        let (said, _) = journal_seq_step(at("ab", 12).as_ref(), ("ab", 16), 1);
+        assert_eq!(json(&said.unwrap().1)["missing"], 2);
+        assert_eq!(
+            journal_seq_step(at("ab", 12).as_ref(), ("ab", 14), 1).0,
+            None
+        );
+        assert_eq!(
+            journal_seq_step(at("ab", 12).as_ref(), ("ab", 14), 5).0,
+            None
+        );
+        // one entry gone is a gap too
+        let (said, _) = step(at("ab", 12), "ab", 14);
+        assert_eq!(said.unwrap().1["missing"], 1);
+        // the most there can be, without overflow
+        let (said, _) = step(at("ab", 0), "ab", u64::MAX);
+        assert_eq!(said.unwrap().1["missing"], u64::MAX - 1);
+    }
+
+    #[test]
+    fn a_journal_entry_has_its_sequence_number() {
+        let e = journal_entry(
+            r#"{"__CURSOR":"c","__SEQNUM":"14065660","__SEQNUM_ID":"c33d","MESSAGE":"x"}"#,
+        )
+        .unwrap();
+        assert_eq!(e.seq, Some(("c33d".to_string(), 14065660)));
+        assert_eq!(journal_entry(r#"{"__CURSOR":"c"}"#).unwrap().seq, None);
+        assert_eq!(journal_seq(Some(""), Some("5")), None);
+        assert_eq!(journal_seq(Some("a"), Some("+5")), None);
+        assert_eq!(journal_seq(Some("a"), Some("")), None);
+        assert_eq!(
+            journal_entry(r#"{"__CURSOR":"c","__SEQNUM":"x","__SEQNUM_ID":"a"}"#)
+                .unwrap()
+                .seq,
+            None
+        );
+        assert_eq!(
+            journal_entry(r#"{"__CURSOR":"c","__SEQNUM":"5"}"#)
+                .unwrap()
+                .seq,
+            None
+        );
     }
 
     #[test]
