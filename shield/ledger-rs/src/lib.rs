@@ -62,6 +62,8 @@ pub mod store;
 #[cfg(any(feature = "tools", kani))]
 mod timed;
 pub mod tlog_witness;
+#[cfg(feature = "tools")]
+pub mod tpm;
 mod tree;
 #[cfg(feature = "tools")]
 pub mod witness;

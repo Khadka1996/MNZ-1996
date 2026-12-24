@@ -126,6 +126,15 @@ jobs:
           MNZ_REQUIRE_HSM_TESTS: "1"
         run: cargo test --locked --test hsm -- --nocapture
 
+      - name: Install swtpm and tpm2-tools (a software TPM, for the TPM tests)
+        run: sudo apt-get install -y -q swtpm swtpm-tools tpm2-tools
+
+      - name: Agent seeds sealed by a TPM (must run, never skip)
+        working-directory: shield/ledger-rs
+        env:
+          MNZ_REQUIRE_TPM_TESTS: "1"
+        run: cargo test --locked --test tpm -- --nocapture
+
       - name: Verifier-only build (no operational tools)
         working-directory: shield/ledger-rs
         run: cargo test --locked --no-default-features --features bundle --lib --bins

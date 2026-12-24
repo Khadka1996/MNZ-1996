@@ -1,6 +1,8 @@
 //! mnz-agent — host agent MVP (MNZ-1996-SHIELD).
 //!
 //!   mnz-agent init   --state FILE --tenant T --host H   (prints the key to register)
+//!                    [--tpm [--tpm-pcrs LIST] [--tpm-tcti TCTI]]
+//!   mnz-agent seal   --state FILE [--tpm-pcrs LIST] [--tpm-tcti TCTI]
 //!   mnz-agent pubkey --state FILE
 //!   mnz-agent run    --state FILE SOURCE [--follow] [--heartbeat SECS]
 //!                    [--epoch-events N] [--type T]
@@ -25,6 +27,14 @@
 //! * Syslog (RFC 5424 or RFC 3164; over TCP octet-counted or one per line)
 //!   is taken on loopback addresses only unless `--allow-remote` is given:
 //!   anyone who can reach the port can send anything.
+//!
+//! With `--tpm` (or `seal` later) the state file holds the agent's seed
+//! sealed by this machine's TPM 2.0 instead of the seed, sealed again at
+//! every new epoch: a copied state file signs nothing on another machine.
+//! `--tpm-pcrs 7` also binds it to those PCRs (SHA-256 bank) as they are
+//! now: after a firmware or boot change the agent must be enrolled again.
+//! The TPM is used through the tpm2-tools programs; `--tpm-tcti` says how
+//! they reach it (TPM2TOOLS_TCTI; default: the kernel's /dev/tpmrm0).
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -43,6 +53,7 @@ use mnz1996_ledger::sources::{
     fit_payload, journal_entry, journal_field_in, journal_seq, journal_seq_step, next_frame,
     syslog_message, MAX_JOURNAL_LINE, MAX_SYSLOG_MESSAGE,
 };
+use mnz1996_ledger::tpm;
 use mnz1996_ledger::AGENT_HEARTBEAT_EVENT;
 
 const CHUNK: u64 = 1 << 20;
@@ -51,6 +62,8 @@ const USAGE: &str = "mnz-agent — host agent
 
 USAGE:
   mnz-agent init   --state FILE --tenant T --host H
+                   [--tpm [--tpm-pcrs LIST] [--tpm-tcti TCTI]]
+  mnz-agent seal   --state FILE [--tpm-pcrs LIST] [--tpm-tcti TCTI]
   mnz-agent pubkey --state FILE
   mnz-agent run    --state FILE SOURCE [--follow] [--heartbeat SECS]
                    [--epoch-events N] [--type T]
@@ -93,8 +106,10 @@ fn main() {
             "syslog-udp",
             "syslog-tcp",
             "syslog-idle",
+            "tpm-pcrs",
+            "tpm-tcti",
         ],
-        &["follow", "journal", "allow-remote"],
+        &["follow", "journal", "allow-remote", "tpm"],
     )
     .unwrap_or_else(|e| die(2, format!("{e}\n\n{USAGE}")));
     if a.command.is_empty() || a.command == "help" {
@@ -106,7 +121,15 @@ fn main() {
         "init" => {
             let t = a.req("tenant").unwrap_or_else(|e| die(2, e));
             let h = a.req("host").unwrap_or_else(|e| die(2, e));
-            let pk = Agent::init(&state, t, h).unwrap_or_else(|e| die(2, e));
+            let pk = if a.flag("tpm") {
+                let (pcrs, tcti) = tpm_args(&a);
+                Agent::init_sealed(&state, t, h, &pcrs, tcti)
+            } else if a.get("tpm-pcrs").is_some() || a.get("tpm-tcti").is_some() {
+                die(2, "--tpm-pcrs and --tpm-tcti go with --tpm")
+            } else {
+                Agent::init(&state, t, h)
+            }
+            .unwrap_or_else(|e| die(2, e));
             println!("{}", to_hex(&pk));
             eprintln!("register it: mnz-ledger register-host --store DIR --tenant {t} --host {h} --key {}", to_hex(&pk));
         }
@@ -114,9 +137,24 @@ fn main() {
             let ag = Agent::open(&state).unwrap_or_else(|e| die(2, e));
             println!("{}", to_hex(&ag.public_key()));
         }
+        "seal" => {
+            let (pcrs, tcti) = tpm_args(&a);
+            let mut ag = Agent::open(&state).unwrap_or_else(|e| die(2, e));
+            ag.seal(&pcrs, tcti).unwrap_or_else(|e| die(2, e));
+            eprintln!("the seed is now sealed by this machine's TPM; the key is unchanged");
+        }
         "run" => run(&a, &state),
         other => die(2, format!("unknown command '{other}'\n\n{USAGE}")),
     }
+}
+
+/// `--tpm-pcrs` and `--tpm-tcti`.
+fn tpm_args(a: &Args) -> (Vec<u8>, Option<&str>) {
+    let pcrs = match a.get("tpm-pcrs") {
+        Some(l) => tpm::parse_pcrs(l).unwrap_or_else(|e| die(2, e)),
+        None => Vec::new(),
+    };
+    (pcrs, a.get("tpm-tcti"))
 }
 
 fn emit(out: &mut impl Write, lines: &[String]) {

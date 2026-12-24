@@ -14,7 +14,11 @@
 //! * the latest key announcement is kept and re-sent on restart until a
 //!   later event is persisted, so a crash mid-rotation cannot strand the
 //!   agent on a key the ledger never heard about (the ledger treats an
-//!   exact re-send as a no-op).
+//!   exact re-send as a no-op);
+//! * **sealed by a TPM** (optional, [`Agent::init_sealed`], [`Agent::seal`]):
+//!   the state file holds the seed sealed by this machine's TPM instead of
+//!   the seed, sealed again at every new epoch, so a copied state file signs
+//!   nothing elsewhere (see [`crate::tpm`]).
 
 use std::path::{Path, PathBuf};
 
@@ -24,6 +28,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::bundle::{from_hex, to_hex};
 use crate::fsutil::{atomic_write, create_secret, now_secs, random32, read_secret};
 use crate::store::{AgentKeyPayload, Submission, WireAuth, MAX_PAYLOAD};
+use crate::tpm::{self, Sealed};
 use crate::{agent_public_key, agent_sign, ratchet_seed, Event, AGENT_KEY_EVENT};
 
 #[derive(Serialize, Deserialize)]
@@ -33,7 +38,11 @@ struct StateFile {
     tenant_id: String,
     host_id: String,
     epoch: u64,
+    /// The seed, hex; empty when the TPM holds it sealed (`tpm`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     seed: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tpm: Option<Sealed>,
     next_seq: u64,
     offset: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -75,7 +84,10 @@ impl StateFile {
             + self.file_id.as_ref().map_or(0, String::len)
             + self.source.as_ref().map_or(0, String::len)
             + self.cursor.as_ref().map_or(0, String::len)
-            + self.journal_seq.as_ref().map_or(0, |(id, _)| id.len() + 20);
+            + self.journal_seq.as_ref().map_or(0, |(id, _)| id.len() + 20)
+            + self.tpm.as_ref().map_or(0, |t| {
+                t.public.len() + t.private.len() + t.tcti.as_ref().map_or(0, String::len) + 128
+            });
         let size = 6 * (text + self.pending.as_ref().map_or(0, String::len)) + 512;
         let mut b = Zeroizing::new(Vec::with_capacity(size));
         serde_json::to_writer(&mut *b, self).map_err(|e| e.to_string())?;
@@ -90,6 +102,8 @@ pub struct Agent {
     pub host_id: String,
     pub epoch: u64,
     seed: Zeroizing<[u8; 32]>,
+    /// The seed as this machine's TPM sealed it, when it is kept so.
+    tpm: Option<Sealed>,
     pub next_seq: u64,
     /// bytes of the watched file already turned into events
     pub offset: u64,
@@ -128,17 +142,50 @@ impl Agent {
     /// Create a new agent state with a fresh epoch-0 key. Returns the public
     /// key to enrol with `mnz-ledger register-host`.
     pub fn init(path: &Path, tenant: &str, host: &str) -> Result<[u8; 32], String> {
+        Self::create(path, tenant, host, None)
+    }
+
+    /// [`Agent::init`], the seed sealed by this machine's TPM (bound to
+    /// `pcrs` too, if any; reached through `tcti`, else the tools' default).
+    pub fn init_sealed(
+        path: &Path,
+        tenant: &str,
+        host: &str,
+        pcrs: &[u8],
+        tcti: Option<&str>,
+    ) -> Result<[u8; 32], String> {
+        Self::create(path, tenant, host, Some((pcrs, tcti)))
+    }
+
+    fn create(
+        path: &Path,
+        tenant: &str,
+        host: &str,
+        tpm: Option<(&[u8], Option<&str>)>,
+    ) -> Result<[u8; 32], String> {
         if tenant.is_empty() || host.is_empty() || tenant.starts_with('@') || host.starts_with('@')
         {
             return Err("tenant and host must be non-empty and must not start with '@'".into());
         }
+        if path.exists() {
+            return Err(format!("{} already exists", path.display()));
+        }
         let seed = random32()?;
+        let sealed = match tpm {
+            Some((pcrs, tcti)) => Some(tpm::seal(&seed, pcrs, tcti)?),
+            None => None,
+        };
         let st = StateFile {
             version: 1,
             tenant_id: tenant.into(),
             host_id: host.into(),
             epoch: 0,
-            seed: to_hex(&seed[..]),
+            seed: if sealed.is_some() {
+                String::new()
+            } else {
+                to_hex(&seed[..])
+            },
+            tpm: sealed,
             next_seq: 0,
             offset: 0,
             pending: None,
@@ -160,18 +207,31 @@ impl Agent {
         if st.version != 1 {
             return Err("unsupported agent state version".into());
         }
-        let v = Zeroizing::new(from_hex(&st.seed)?);
-        if v.len() != 32 {
-            return Err("agent seed must be 32 bytes".into());
-        }
-        let mut seed = Zeroizing::new([0u8; 32]);
-        seed.copy_from_slice(&v);
+        let seed = match &st.tpm {
+            Some(_) if !st.seed.is_empty() => {
+                return Err(format!(
+                    "{}: holds both a seed and a sealed seed",
+                    path.display()
+                ))
+            }
+            Some(t) => tpm::unseal(t).map_err(|e| format!("{}: {e}", path.display()))?,
+            None => {
+                let v = Zeroizing::new(from_hex(&st.seed)?);
+                if v.len() != 32 {
+                    return Err("agent seed must be 32 bytes".into());
+                }
+                let mut seed = Zeroizing::new([0u8; 32]);
+                seed.copy_from_slice(&v);
+                seed
+            }
+        };
         Ok(Agent {
             path: path.to_path_buf(),
             tenant_id: std::mem::take(&mut st.tenant_id),
             host_id: std::mem::take(&mut st.host_id),
             epoch: st.epoch,
             seed,
+            tpm: st.tpm.take(),
             next_seq: st.next_seq,
             offset: st.offset,
             pending: st.pending.take(),
@@ -190,7 +250,12 @@ impl Agent {
             tenant_id: self.tenant_id.clone(),
             host_id: self.host_id.clone(),
             epoch: self.epoch,
-            seed: to_hex(&self.seed[..]),
+            seed: if self.tpm.is_some() {
+                String::new()
+            } else {
+                to_hex(&self.seed[..])
+            },
+            tpm: self.tpm.clone(),
             next_seq: self.next_seq,
             offset: self.offset,
             pending: self.pending.clone(),
@@ -230,6 +295,24 @@ impl Agent {
             self.save()?;
         }
         Ok(())
+    }
+
+    /// Have this machine's TPM seal the seed, and keep it only so from now
+    /// on (see [`Agent::init_sealed`]). Refused if it is sealed already.
+    pub fn seal(&mut self, pcrs: &[u8], tcti: Option<&str>) -> Result<(), String> {
+        if self.tpm.is_some() {
+            return Err(format!(
+                "{}: the seed is sealed by a TPM already",
+                self.path.display()
+            ));
+        }
+        self.tpm = Some(tpm::seal(&self.seed, pcrs, tcti)?);
+        self.save()
+    }
+
+    /// Whether the TPM holds the seed.
+    pub fn sealed(&self) -> bool {
+        self.tpm.is_some()
     }
 
     /// Current epoch public key.
@@ -278,8 +361,16 @@ impl Agent {
         })
         .map_err(|e| e.to_string())?;
         let ann = self.sign_line(self.next_seq, AGENT_KEY_EVENT, "info", &payload)?;
+        // sealed before anything changes: a TPM failure changes nothing
+        let sealed = match &self.tpm {
+            Some(t) => Some(tpm::seal(&next, &t.pcrs, t.tcti.as_deref())?),
+            None => None,
+        };
         self.next_seq = self.next_seq.checked_add(1).ok_or("sequence exhausted")?;
         *self.seed = *next;
+        if sealed.is_some() {
+            self.tpm = sealed;
+        }
         self.epoch = next_epoch;
         self.pending = Some(ann.clone());
         self.events_in_epoch = 0;
@@ -368,6 +459,41 @@ impl Agent {
 mod tests {
     use super::*;
     use crate::store::{Outcome, Store};
+
+    /// A state holds its seed, or a TPM's sealed seed: one, never both,
+    /// never neither. (Sealing itself is tested against a TPM in tests/tpm.rs.)
+    #[test]
+    fn a_state_holds_its_seed_or_a_sealed_seed() {
+        let base = crate::fsutil::test_dir("agent-sealed");
+        let st = base.join("agent.json");
+        Agent::init(&st, "acme", "web-1").unwrap();
+        let plain: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&st).unwrap()).unwrap();
+        let sealed = serde_json::json!({"public": "00", "private": "00"});
+        let write = |v: &serde_json::Value| {
+            let f = base.join("other.json");
+            let _ = std::fs::remove_file(&f);
+            crate::fsutil::create_secret(&f, &serde_json::to_vec(v).unwrap()).unwrap();
+            f
+        };
+        let mut both = plain.clone();
+        both["tpm"] = sealed.clone();
+        let e = Agent::open(&write(&both)).err().unwrap();
+        assert!(e.contains("both"), "{e}");
+        let mut neither = plain.clone();
+        neither.as_object_mut().unwrap().remove("seed");
+        assert!(Agent::open(&write(&neither)).is_err());
+        // a sealed state needs its TPM: a clean error without one
+        let mut sealed_only = plain.clone();
+        sealed_only.as_object_mut().unwrap().remove("seed");
+        sealed_only["tpm"] = serde_json::json!({
+            "public": "00", "private": "00", "tcti": "swtpm:host=127.0.0.1,port=1"
+        });
+        let e = Agent::open(&write(&sealed_only)).err().unwrap();
+        assert!(e.contains("TPM"), "{e}");
+        // an agent already sealed is not sealed again
+        assert!(Agent::open(&st).is_ok());
+    }
 
     #[test]
     fn agent_events_are_accepted_through_rotations_and_restarts() {
