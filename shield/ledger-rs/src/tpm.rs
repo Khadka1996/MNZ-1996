@@ -12,6 +12,9 @@
 //! default: the kernel's resource manager, `/dev/tpmrm0`). The seed goes in
 //! on a pipe and comes back on a pipe; the files the tools need hold only
 //! the TPM's encrypted objects, in a private directory removed afterwards.
+//! After each program, the objects and sessions it left loaded are flushed:
+//! a TPM reached directly, not through a resource manager, keeps them, and
+//! it then flushes those of anyone else using that TPM directly too.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -147,11 +150,33 @@ fn tool(
     Ok(out)
 }
 
+/// [`tool`], then flush what it left loaded in the TPM. Through the
+/// kernel's resource manager the TPM is flushed for each program anyway;
+/// reached directly (a raw `/dev/tpm0`, or swtpm) objects stay loaded, and
+/// the few slots a TPM has fill up. Flushed when the program failed too.
+fn step(
+    tcti: Option<&str>,
+    program: &str,
+    args: &[&str],
+    input: &[u8],
+    max_out: usize,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let out = tool(tcti, program, args, input, max_out);
+    for what in ["-t", "-l", "-s"] {
+        let flushed = tool(tcti, "tpm2_flushcontext", &[what], b"", 0);
+        if out.is_ok() {
+            flushed?;
+        }
+    }
+    out
+}
+
 /// What to do about a failure the tools report, when it is a known one.
 fn hint(why: &str) -> &'static str {
     if why.contains("Could not load tcti") {
-        " (install the TCTI library for it: libtss2-tcti-device0 for /dev/tpmrm0, \
-         libtss2-tcti-swtpm0 for swtpm)"
+        " (the TPM could not be reached: check --tpm-tcti and that the TPM is \
+         there, and that its TCTI library is installed: libtss2-tcti-device0 for \
+         /dev/tpmrm0, libtss2-tcti-swtpm0 for swtpm)"
     } else {
         ""
     }
@@ -161,7 +186,7 @@ fn hint(why: &str) -> &'static str {
 /// owner seed) into `primary.ctx`.
 fn primary(tcti: Option<&str>, w: &Work) -> Result<PathBuf, String> {
     let ctx = w.path("primary.ctx");
-    tool(
+    step(
         tcti,
         "tpm2_createprimary",
         &[
@@ -205,7 +230,7 @@ pub fn seal(seed: &[u8; 32], pcrs: &[u8], tcti: Option<&str>) -> Result<Sealed, 
     let policy = w.path("policy.dat");
     let list = pcr_list(pcrs);
     if !pcrs.is_empty() {
-        tool(
+        step(
             tcti,
             "tpm2_createpolicy",
             &["-Q", "--policy-pcr", "-l", &list, "-L", s(&policy)?],
@@ -215,7 +240,7 @@ pub fn seal(seed: &[u8; 32], pcrs: &[u8], tcti: Option<&str>) -> Result<Sealed, 
         // only the PCR policy opens it, not an empty password
         args.extend(["-L", s(&policy)?, "-a", "fixedtpm|fixedparent|noda"]);
     }
-    tool(tcti, "tpm2_create", &args, seed, 0)?;
+    step(tcti, "tpm2_create", &args, seed, 0)?;
     let read = |p: &Path| std::fs::read(p).map_err(|e| format!("TPM: {}: {e}", p.display()));
     let sealed = Sealed {
         pcrs: pcrs.to_vec(),
@@ -242,7 +267,7 @@ pub fn unseal(sealed: &Sealed) -> Result<Zeroizing<[u8; 32]>, String> {
     };
     write(&public, &sealed.public)?;
     write(&private, &sealed.private)?;
-    tool(
+    step(
         tcti,
         "tpm2_load",
         &[
@@ -264,7 +289,7 @@ pub fn unseal(sealed: &Sealed) -> Result<Zeroizing<[u8; 32]>, String> {
     if !sealed.pcrs.is_empty() {
         args.extend(["-p", auth.as_str()]);
     }
-    let out = tool(tcti, "tpm2_unseal", &args, b"", 32)?;
+    let out = step(tcti, "tpm2_unseal", &args, b"", 32)?;
     if out.len() != 32 {
         return Err("TPM: the sealed object is not an agent seed".into());
     }

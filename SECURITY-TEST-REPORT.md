@@ -199,6 +199,8 @@ tests and `demo-network.sh` (in CI).
 | Stolen client certificate, revoked in the CRL while connected | **Cut off** before its next line, within the reload interval; new handshakes refused |
 | Corrupt CRL written over a good one | **Previous CRL stays in force** (reload failure logged), the revocation is not lifted |
 | CRL past its `nextUpdate` | **Every client refused** (fail closed) |
+| Copy a TPM-sealed agent state file to another machine (or point it at another TPM) | **Useless**: no other TPM unseals the seed, so it signs nothing (`agent_seeds_are_sealed_by_the_tpm`) |
+| Change the boot chain of a machine whose agent seed is bound to PCRs | **Refused**: the seed does not unseal after a PCR changes, and never opens with the empty password (`agent_seeds_are_sealed_by_the_tpm`) |
 | Stolen agent key after `revoke-host` | **Rejected**, signed or unsigned; the revocation is a checkpointed log event |
 | Re-enrol a revoked host with its old (stolen) key | **Refused**: an agent key can be enrolled only once |
 

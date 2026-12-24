@@ -37,7 +37,7 @@ does not exist as code yet.
 | Monotonic checkpoint counter enforced | ✅ | `check_progression`: rejects rollback, equivocation, shrink, time reversal, and any key change not backed by a logged, doubly-signed rotation (`check_progression_with` + `KeySchedule`) |
 | **Persistent storage** (PostgreSQL append-only role) | 🟡 | `mnz-ledger`: append-only JSON-lines files, fsync per event or per batch (group commit: about 29,500 unsigned events a second on a SATA SSD, 4,200 with agent signatures), OS lock, crash repair, full self-audit (`verify-store`). Events stay on disk, and so do the trees' leaves and the per-event indexes (`index/`, saved and signed by the writer); memory does not grow with the log (5 MB at 1 million events), and opening reads only what was logged after the saved index (13 ms at 1 million events); checkpoints and proofs take O(log² n), measured flat up to 1 million events (`examples/scale.rs`, shield/ledger-rs/README.md). Not PostgreSQL; `verify-store` re-reads and re-checks the whole file (about 20 s per million events). Old events can be archived (`mnz-ledger archive`: 1.1 s at 1 million events), compressed with gzip (`mnz-ledger compress-archive`, checked byte for byte before the original is removed) and moved off the machine; nothing is deleted |
 | Offline verifier CLI `mnz-verify` | ✅ | strict, fuzzed, hostile-input tested; trust (log keys, witnesses, TSA roots, recorded tree head) comes only from the auditor's policy, never from the bundle; reports each outcome (signature, identity, inclusion, history continuity, witness quorum, time anchor) separately |
-| Agent event signatures, forward-secure epoch keys | ✅ | `mnz-agent`: SHA3 seed ratchet, next key announced under the previous key; ledger enforces the key chain; enrolment revocable (`revoke-host`). Agent keys are files, not TPM |
+| Agent event signatures, forward-secure epoch keys | ✅ | `mnz-agent`: SHA3 seed ratchet, next key announced under the previous key; ledger enforces the key chain; enrolment revocable (`revoke-host`). The seed can be sealed by the machine's TPM (`mnz-agent init --tpm`, optional PCR binding), tested against swtpm in CI |
 | Witnesses, gossip, split-view detection | 🟡 | `mnz-witness`: append-only countersigning, rollback refusal, offline-checkable equivocation/fork/truncation/time-reversal evidence checked against every checkpoint it ever accepted; signed witness heads exchanged by `gossip` (catch up with a log proof, convict split views); `mnz-verify` enforces a k-of-n witness threshold (`demo-gossip.sh`). Gossip over mutual TLS with `mnz-gossip` (witnesses serve signed heads, the log serves consistency proofs, `sync` catches up or convicts); peers configured by hand, no discovery; no external timestamp anchor |
 | External timestamping / Ethereum anchor | 🟡 | RFC 3161 TSA anchors (`mnz-anchor`): tokens over checkpoints stored in the log, carried in bundles, checked offline by `mnz-verify` against pinned TSA roots; tested against a real TSA (`openssl ts`). No blockchain anchor; anchoring is manual |
 
@@ -201,8 +201,8 @@ host-to-auditor pipeline, external time anchors).
    (13 ms at 1 million events instead of 15 s). Old events can be
    archived out of `events.jsonl` (`mnz-ledger archive`) and compressed
    (`mnz-ledger compress-archive`); deleting them is not done.
-5. ML-DSA in the HSM once a PKCS#11 3.2 token runs in CI, agent keys in a
-   TPM.
+5. ML-DSA in the HSM once a PKCS#11 3.2 token runs in CI. Agent seeds
+   sealed by a TPM are done (tested against swtpm).
 6. Then Month 2 onward: honeytokens (done as an MVP), detection, policy
    engine. An independent security audit needs an outside firm; it cannot
    be done in-house.

@@ -34,6 +34,18 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// A free port whose next port is free too: the swtpm TCTI reaches the
+/// TPM on `port` and its control channel on `port + 1`.
+fn free_pair() -> u16 {
+    loop {
+        let a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = a.local_addr().unwrap().port();
+        if port < u16::MAX && TcpListener::bind(("127.0.0.1", port + 1)).is_ok() {
+            return port;
+        }
+    }
+}
+
 fn have(program: &str) -> bool {
     Command::new(program)
         .arg("--version")
@@ -55,7 +67,8 @@ fn swtpm(dir: &Path) -> Option<Tpm> {
         return None;
     }
     fs::create_dir_all(dir).unwrap();
-    let (port, ctrl) = (free_port(), free_port());
+    let port = free_pair();
+    let ctrl = port + 1;
     let child = Command::new("swtpm")
         .args(["socket", "--tpm2", "--tpmstate"])
         .arg(format!("dir={}", dir.display()))
@@ -240,6 +253,10 @@ fn agent_seeds_are_sealed_by_the_tpm() {
     );
     assert_eq!(state(&st3)["tpm"]["pcrs"], serde_json::json!([16]));
     assert_eq!(ok(AGENT, &["pubkey", "--state", p(&st3)], None), pk3);
+    // only its PCR policy opens it, never the empty password (while a
+    // seed bound to no PCR opens on this TPM so: the check works)
+    assert!(unseal_with_password(t, &state(&st), &d.join("raw-1")));
+    assert!(!unseal_with_password(t, &state(&st3), &d.join("raw-2")));
     let o = Command::new("tpm2_pcrextend")
         .env("TPM2TOOLS_TCTI", t)
         .arg(format!("16:sha256={}", "01".repeat(32)))
@@ -273,6 +290,26 @@ fn agent_seeds_are_sealed_by_the_tpm() {
     let o = run(AGENT, &["seal", "--state", p(&st4), "--tpm-tcti", t], None);
     assert_eq!(o.status.code(), Some(2));
 
+    // TPM options without --tpm are refused
+    let f = d.join("no-tpm.json");
+    let o = run(
+        AGENT,
+        &[
+            "init",
+            "--state",
+            p(&f),
+            "--tenant",
+            "acme",
+            "--host",
+            "h",
+            "--tpm-pcrs",
+            "7",
+        ],
+        None,
+    );
+    assert_eq!(o.status.code(), Some(2));
+    assert!(!f.exists());
+
     // PCR lists that are not PCRs are refused
     for bad in ["24", "7,x", "", "7,7"] {
         let f = d.join(format!("bad-{}.json", bad.len()));
@@ -299,6 +336,65 @@ fn agent_seeds_are_sealed_by_the_tpm() {
     }
     drop((tpm, other));
     let _ = fs::remove_dir_all(&d);
+}
+
+/// Whether the sealed seed in an agent state opens with the empty password
+/// (no policy), straight through tpm2-tools.
+fn unseal_with_password(tcti: &str, st: &serde_json::Value, dir: &Path) -> bool {
+    fs::create_dir_all(dir).unwrap();
+    let hex = |k: &str| {
+        let h = st["tpm"][k].as_str().unwrap();
+        (0..h.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap())
+            .collect::<Vec<u8>>()
+    };
+    fs::write(dir.join("s.pub"), hex("public")).unwrap();
+    fs::write(dir.join("s.priv"), hex("private")).unwrap();
+    let tool = |args: &[&str]| {
+        let ok = Command::new(args[0])
+            .args(&args[1..])
+            .current_dir(dir)
+            .env("TPM2TOOLS_TCTI", tcti)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        for f in ["-t", "-l", "-s"] {
+            Command::new("tpm2_flushcontext")
+                .arg(f)
+                .env("TPM2TOOLS_TCTI", tcti)
+                .status()
+                .unwrap();
+        }
+        ok
+    };
+    assert!(tool(&[
+        "tpm2_createprimary",
+        "-Q",
+        "-C",
+        "o",
+        "-g",
+        "sha256",
+        "-G",
+        "ecc256:aes128cfb",
+        "-c",
+        "p.ctx"
+    ]));
+    assert!(tool(&[
+        "tpm2_load",
+        "-Q",
+        "-C",
+        "p.ctx",
+        "-u",
+        "s.pub",
+        "-r",
+        "s.priv",
+        "-c",
+        "o.ctx"
+    ]));
+    tool(&["tpm2_unseal", "-Q", "-c", "o.ctx"])
 }
 
 fn set_mode(path: &Path) {

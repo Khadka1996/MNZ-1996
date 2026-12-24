@@ -796,6 +796,42 @@ short-lived server certificates can be renewed in place. If a reload fails
 logged; a revocation is never silently lifted. A CRL past its `nextUpdate`
 refuses every client (fail closed): reissue it on time (`dev-certs.sh DIR crl`).
 
+### Agent keys sealed by a TPM
+
+`mnz-agent init --tpm` (or `mnz-agent seal` for an agent that exists) keeps
+the agent's seed sealed by the machine's TPM 2.0 instead of in its state
+file. The file then holds only the sealed object, which no other TPM can
+open, so a copied state file signs nothing elsewhere. The seed is sealed
+again at every new epoch, before anything else changes; signatures, the
+forward-secure ratchet and the ledger are the same as without a TPM.
+
+```sh
+mnz-agent init --state agent.json --tenant acme --host web-1 --tpm
+mnz-agent init --state agent.json --tenant acme --host web-1 --tpm --tpm-pcrs 7
+mnz-agent seal --state agent.json            # an agent that exists; its key stays
+```
+
+- `--tpm-pcrs 7` also binds the seed to those PCRs (SHA-256 bank) as they
+  are when it is sealed: a changed boot chain (PCR 7: Secure Boot state)
+  cannot open it. A firmware or Secure Boot update then needs the agent
+  enrolled again. Bound so, the seed opens only through that PCR policy,
+  never with the empty password.
+- Without PCRs it is bound to this TPM only: any program on this machine
+  that can use the TPM can open it, as any program that can read a 0600
+  file can read a plain seed. What it adds is that the file is useless off
+  the machine (a backup, a copied disk).
+- The TPM is used through the `tpm2-tools` programs (no new crates); the
+  seed goes in and comes back on pipes. `--tpm-tcti` says how they reach it
+  (`TPM2TOOLS_TCTI`; default: the kernel's resource manager, `/dev/tpmrm0`).
+  A TPM reached directly (no resource manager) is flushed of loaded objects
+  and sessions after each step, also those of others using it directly.
+- The TPM keeps every seed it ever sealed openable: someone who saved an
+  old state file and later gets on the machine can open an old epoch's
+  seed. That signs only events the ledger already holds, so they are
+  refused as replays.
+- Tested against swtpm in CI (`tests/tpm.rs`, never skipped there); not yet
+  on a hardware TPM.
+
 ### Keys in an HSM (PKCS#11)
 
 The log's Ed25519 key and a witness's key can be generated **inside** a
@@ -1037,7 +1073,8 @@ networks. That is an operational step; the protocol is ready for it.
   with `zeroize`, but intermediate copies (JSON parsing, inside the crypto
   libraries) are not guaranteed to be. Copies of an overwritten seed can also
   survive on disk blocks or in backups; forward security assumes they do not.
-  Agent keys in a TPM are not built yet.
+  Agent seeds can be sealed by a TPM (`--tpm`, see above), tested against
+  swtpm only.
 - **Gossip:** `mnz-gossip` moves heads and proofs over mutual TLS, but
   peers are configured by hand (no discovery), `sync` talks to one peer per
   run, and a new cosignature still has to be handed to the log
