@@ -54,6 +54,10 @@ const PAYLOAD_IN_ALERT: usize = 500;
 #[derive(Debug)]
 pub struct Rules {
     rules: Vec<Rule>,
+    /// The tenant and host of the agent that signs the alerts into the log
+    /// (`mnz-ledger alerts --log`): its alerts are passed over by rules
+    /// that do not name their type.
+    alerts_from: Option<(String, String)>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -147,7 +151,9 @@ impl Rule {
         }
     }
 
-    fn matches(&self, e: &Event, payload: &mut Option<Option<Value>>) -> bool {
+    /// Does event `e` match? `own_alert`: it is an alert logged by the
+    /// alerts' own agent.
+    fn matches(&self, e: &Event, own_alert: bool, payload: &mut Option<Option<Value>>) -> bool {
         let m = &self.when;
         let same = |want: &Option<String>, got: &str| want.as_deref().is_none_or(|w| w == got);
         if !same(&m.event_type, &e.event_type)
@@ -158,7 +164,7 @@ impl Rule {
         }
         // an alert logged holds what it matched: only a rule naming its
         // type looks at it, or the rule would fire on its own alert
-        if m.event_type.is_none() && is_alert(&e.event_type) {
+        if m.event_type.is_none() && own_alert {
             return false;
         }
         if let Some(s) = &m.severity_at_least {
@@ -218,6 +224,15 @@ pub fn is_alert(event_type: &str) -> bool {
 }
 
 impl Rules {
+    /// Pass over the alerts logged by the agent of `tenant` and `host`
+    /// (signed with its registered key), unless a rule names their type.
+    /// Any other host's events are matched whatever their type: a host
+    /// cannot hide its events by calling them alerts.
+    pub fn with_alerts_from(mut self, tenant: &str, host: &str) -> Rules {
+        self.alerts_from = Some((tenant.to_string(), host.to_string()));
+        self
+    }
+
     pub fn parse(text: &str) -> Result<Rules, String> {
         let f: File = serde_json::from_str(text).map_err(|e| format!("rules: {e}"))?;
         if f.version != 1 {
@@ -233,7 +248,10 @@ impl Rules {
                 return Err(format!("rules: rule {} is there twice", r.name));
             }
         }
-        Ok(Rules { rules: f.rules })
+        Ok(Rules {
+            rules: f.rules,
+            alerts_from: None,
+        })
     }
 
     pub fn load(path: &Path) -> Result<Rules, String> {
@@ -250,10 +268,15 @@ impl Rules {
         e: &Event,
         now: u64,
     ) -> Vec<Value> {
+        let own_alert = is_alert(&e.event_type)
+            && self
+                .alerts_from
+                .as_ref()
+                .is_some_and(|(t, h)| *t == e.tenant_id && *h == e.host_id);
         let mut payload = None;
         let mut out = Vec::new();
         for r in &self.rules {
-            if !r.matches(e, &mut payload) {
+            if !r.matches(e, own_alert, &mut payload) {
                 continue;
             }
             let (group, who) = if r.per_host() {
@@ -435,6 +458,8 @@ mod tests {
 
     /// An alert logged (`mnz-ledger alerts --log`, signed by an agent)
     /// holds what it matched: the rule would fire on it again, and again.
+    /// Only the alerts' own agent is passed over: any other host calling
+    /// its events alerts is matched like any.
     #[test]
     fn alerts_in_the_log_are_matched_only_by_rules_for_them() {
         let r = Rules::parse(
@@ -442,7 +467,8 @@ mod tests {
                 {"name":"new-user","match":{"contains":"new user: name="}},
                 {"name":"any-alert","match":{"type":"alert"}}]}"#,
         )
-        .unwrap();
+        .unwrap()
+        .with_alerts_from("acme", "ops");
         let mut w = BTreeMap::new();
         let names = |out: Vec<Value>| -> Vec<String> {
             out.iter()
@@ -460,6 +486,34 @@ mod tests {
         // only alerts: other types that start the same are logs like any
         let other = ev("web-1", "alerting.log", "info", "new user: name=eve", 1);
         assert_eq!(names(r.event(&mut w, 2, &other, 1)), ["new-user"]);
+        // a host that is not the alerts' agent cannot hide behind the type
+        let forged = ev("web-1", "alert", "warn", "new user: name=eve", 1);
+        assert_eq!(
+            names(r.event(&mut w, 3, &forged, 1)),
+            ["new-user", "any-alert"]
+        );
+        // nor can a tenant and host whose names run together
+        let mut joined = ev("ops", "alert", "warn", "new user: name=eve", 1);
+        joined.tenant_id = "acm".into();
+        joined.host_id = "eops".into();
+        assert_eq!(
+            names(r.event(&mut w, 4, &joined, 1)),
+            ["new-user", "any-alert"]
+        );
+        // nor a host of the same name in another tenant
+        let mut elsewhere = ev("ops", "alert", "warn", "new user: name=eve", 1);
+        elsewhere.tenant_id = "other".into();
+        assert_eq!(
+            names(r.event(&mut w, 6, &elsewhere, 1)),
+            ["new-user", "any-alert"]
+        );
+        // with no alerts' agent named, every alert is matched like any
+        let plain = Rules::parse(
+            r#"{"version":1,"rules":[{"name":"new-user","match":{"contains":"new user: name="}}]}"#,
+        )
+        .unwrap();
+        let mine = ev("ops", "alert", "warn", line, 1);
+        assert_eq!(names(plain.event(&mut w, 5, &mine, 1)), ["new-user"]);
     }
 
     #[test]

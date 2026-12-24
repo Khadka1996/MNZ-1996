@@ -38,7 +38,7 @@ webpki = { package = "rustls-webpki", version = "0.103", default-features = fals
 # Free space on the store's disk (statvfs), which the standard library
 # cannot tell: for `mnz-ledger alerts` and network ingest. A safe API, so this crate stays free of
 # `unsafe`. Tier C.
-rustix = { version = "1", default-features = false, features = ["std", "fs"], optional = true }
+rustix = { version = "1", default-features = false, features = ["std", "fs", "process"], optional = true }
 # Only for hardware keys (feature `hsm`): the standard PKCS#11 interface to
 # HSMs, smart cards and cloud HSMs. Signing happens INSIDE the token; this
 # crate only marshals calls. The token's library is loaded at run time from

@@ -311,6 +311,10 @@ fn bad_arguments_are_refused() {
     for extra in [
         &["--every", "0"][..],
         &["--exec", ""],
+        // whose alerts in the log are its own must be said
+        &["--log", "x.jsonl"],
+        &["--log", "x.jsonl", "--log-tenant", "acme"],
+        &["--log-tenant", "acme", "--log-host", "alerts"],
         &["--max-silence", "x"],
     ] {
         let (_, code, _) = s.alerts(extra);
@@ -455,7 +459,9 @@ fn alerts_are_logged_once_and_do_not_feed_their_own_rules() {
     // a file in a folder that is not there yet cannot be written
     let file = s.dir.join("out").join("alerts.jsonl");
     let mut args = QUIET.to_vec();
+    let named = ["--log-tenant", "acme", "--log-host", "alerts"];
     args.extend_from_slice(&["--rules", p(&rules), "--log", p(&file)]);
+    args.extend_from_slice(&named);
     // the rules start from now
     let (a, code, err) = s.alerts(&args);
     assert_eq!((a.len(), code), (0, 0), "{err}");
@@ -463,26 +469,31 @@ fn alerts_are_logged_once_and_do_not_feed_their_own_rules() {
 
     s.log("Failed password for root\n", true);
     let (a, code, err) = s.alerts(&args);
-    assert_eq!(kinds(&a), ["seen rule"]);
+    // a file that cannot be written is an alert too
+    assert_eq!(kinds(&a), ["seen rule", "raised log"]);
     assert_eq!(code, 1);
     assert!(err.contains("kept for the next try"), "{err}");
-    // nothing new, but the alert is still owed to the file
+    // nothing new, but the alerts are still owed to the file
     let (a, code, _) = s.alerts(&args);
     assert_eq!((a.len(), code), (0, 1));
     fs::create_dir(s.dir.join("out")).unwrap();
     let (a, code, err) = s.alerts(&args);
-    assert_eq!((a.len(), code), (0, 0), "{err}");
+    assert_eq!(
+        (kinds(&a), code),
+        (vec!["cleared log".to_string()], 0),
+        "{err}"
+    );
     let text = fs::read_to_string(&file).unwrap();
     let lines: Vec<Value> = text
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(kinds(&lines), ["seen rule"]);
+    assert_eq!(kinds(&lines), ["seen rule", "raised log", "cleared log"]);
     use std::os::unix::fs::PermissionsExt;
-    assert_eq!(
-        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
+    let mode = |f: &Path| fs::metadata(f).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&file), 0o600);
+    // the state holds alerts waiting, so it is the owner's alone too
+    assert_eq!(mode(&s.state), 0o600);
     s.alerts(&args);
     assert_eq!(fs::read_to_string(&file).unwrap(), text, "written once");
 
@@ -511,16 +522,43 @@ fn alerts_are_logged_once_and_do_not_feed_their_own_rules() {
     let (a, code, err) = s.alerts(&args);
     assert_eq!((a.len(), code), (0, 0), "{a:?} {err}");
 
+    // another host that calls its events alerts is matched all the same
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&s.log)
+        .unwrap()
+        .write_all(b"Failed password for admin\n")
+        .unwrap();
+    let out = ok(
+        AGENT,
+        &[
+            "run",
+            "--state",
+            p(&s.agent),
+            "--file",
+            p(&s.log),
+            "--type",
+            "alert",
+        ],
+        "",
+    );
+    ok(
+        LEDGER,
+        &["append", "--store", p(&s.store), "--require-auth"],
+        &out,
+    );
+    let (a, _, _) = s.alerts(&args);
+    assert_eq!(kinds(&a), ["seen rule"]);
+    assert_eq!(a[0]["host"], "web-1");
+
     // the file is there from the start, for the agent to follow
     let early = s.dir.join("early.jsonl");
     let mut args = QUIET.to_vec();
     args.extend_from_slice(&["--log", p(&early)]);
+    args.extend_from_slice(&named);
     let (a, code, err) = s.alerts(&args);
     assert_eq!((a.len(), code), (0, 0), "{err}");
     assert_eq!(fs::read_to_string(&early).unwrap(), "");
-    assert_eq!(
-        fs::metadata(&early).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
+    assert_eq!(mode(&early), 0o600);
     let _ = fs::remove_dir_all(&s.dir);
 }

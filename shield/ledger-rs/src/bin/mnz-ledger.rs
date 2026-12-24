@@ -138,6 +138,8 @@ fn main() {
             "state",
             "exec",
             "log",
+            "log-tenant",
+            "log-host",
             "every",
             "min-free-mb",
             "rules",
@@ -751,6 +753,24 @@ fn hand_on(prog: &str, alert: &serde_json::Value) -> Result<(), String> {
 /// Watch the store for silence, gaps, a nearly full disk and a log that
 /// shrank. Each alert is a JSON line on stdout and, with --exec, given to
 /// PROGRAM on its stdin; one it does not take waits in the state file.
+/// Write the alerts owed to the `--log` file, in order, each saved as
+/// written: a crash between a write and its save writes that one again,
+/// and none is lost. The error, if one could not be written.
+fn write_owed(f: &Path, st: &mut State, save: &impl Fn(&State)) -> Option<String> {
+    while let Some(x) = st.log_outbox.first() {
+        if let Err(e) = alerts::log_alert(f, x) {
+            eprintln!(
+                "mnz-ledger alerts: {e}; {} kept for the next try",
+                st.log_outbox.len()
+            );
+            return Some(e);
+        }
+        st.log_outbox.remove(0);
+        save(st);
+    }
+    None
+}
+
 fn alerts_cmd(a: &Args, dir: &Path) {
     let num = |n: &str| a.u64_opt(n).unwrap_or_else(|e| die(2, e));
     let min_free_mb = num("min-free-mb").unwrap_or(512);
@@ -772,10 +792,30 @@ fn alerts_cmd(a: &Args, dir: &Path) {
     if a.get("log") == Some("") {
         die(2, "--log: a file to write the alerts to");
     }
+    // the agent that signs the alerts into the log: only its alerts are
+    // passed over by the rules (any host could call its events alerts)
+    let signer = match (a.get("log-tenant"), a.get("log-host")) {
+        (Some(t), Some(h)) if !t.is_empty() && !h.is_empty() => Some((t, h)),
+        (None, None) => None,
+        _ => die(
+            2,
+            "--log-tenant and --log-host: the agent that signs the alerts, both",
+        ),
+    };
+    if log.is_some() != signer.is_some() {
+        die(
+            2,
+            "--log goes with --log-tenant and --log-host (the agent that signs the alerts)",
+        );
+    }
     let fixed_now = num("now");
     let rules = a
         .get("rules")
-        .map(|f| Rules::load(Path::new(f)).unwrap_or_else(|e| die(2, e)));
+        .map(|f| Rules::load(Path::new(f)).unwrap_or_else(|e| die(2, e)))
+        .map(|r| match signer {
+            Some((t, h)) => r.with_alerts_from(t, h),
+            None => r,
+        });
     let from_start = match a.get("rules-from") {
         None | Some("now") => false,
         Some("start") => true,
@@ -808,38 +848,38 @@ fn alerts_cmd(a: &Args, dir: &Path) {
     loop {
         let now = fixed_now.unwrap_or_else(now_secs);
         let r = rules.as_ref().map(|r| (r, from_start));
-        let new = look(&mut store, dir, &mut st, limits, r, now).unwrap_or_else(|e| {
+        let mut new = look(&mut store, dir, &mut st, limits, r, now).unwrap_or_else(|e| {
             store = None;
             eprintln!("mnz-ledger alerts: {e}");
             alerts::unreadable(&mut st, now, &e)
         });
-        let mut out = std::io::stdout().lock();
-        for x in &new {
-            if writeln!(out, "{x}").and_then(|_| out.flush()).is_err() {
-                die(2, "output closed");
-            }
-        }
-        drop(out);
-        if exec.is_some() {
-            st.outbox.extend(new.iter().cloned());
-        }
-        if log.is_some() {
-            st.log_outbox.extend(new.iter().cloned());
-        }
-        save(&st);
-        if let Some(f) = &log {
-            // in order; a crash between a write and its save writes that
-            // one again: owed alerts are never lost
-            while let Some(x) = st.log_outbox.first() {
-                if let Err(e) = alerts::log_alert(f, x) {
-                    eprintln!(
-                        "mnz-ledger alerts: {e}; {} kept for the next try",
-                        st.log_outbox.len()
-                    );
-                    break;
+        // said, and owed to the program and to the file
+        let tell = |st: &mut State, these: &[serde_json::Value]| {
+            let mut out = std::io::stdout().lock();
+            for x in these {
+                if writeln!(out, "{x}").and_then(|_| out.flush()).is_err() {
+                    die(2, "output closed");
                 }
-                st.log_outbox.remove(0);
-                save(&st);
+            }
+            if exec.is_some() {
+                st.outbox.extend(these.iter().cloned());
+            }
+            if log.is_some() {
+                st.log_outbox.extend(these.iter().cloned());
+            }
+            save(st);
+        };
+        tell(&mut st, &new);
+        if let Some(f) = &log {
+            let failed = write_owed(f, &mut st, &save);
+            let trouble = alerts::log_trouble(&mut st, now, failed.as_deref());
+            if !trouble.is_empty() {
+                tell(&mut st, &trouble);
+                if failed.is_none() {
+                    // that it is over goes to the file at once
+                    write_owed(f, &mut st, &save);
+                }
+                new.extend(trouble);
             }
         }
         if let Some(prog) = exec {

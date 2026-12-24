@@ -85,7 +85,8 @@ impl State {
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let text = serde_json::to_vec(self).map_err(|e| e.to_string())?;
-        crate::fsutil::atomic_write(path, &text, false)
+        // alerts waiting carry what they matched: the owner's alone
+        crate::fsutil::atomic_write(path, &text, true)
     }
 }
 
@@ -102,35 +103,89 @@ pub struct Observed<'a> {
     pub free: Option<u64>,
 }
 
-/// Make the `--log` file if it is not there, readable by its owner only
-/// (alerts carry what they matched), and check it is a plain file.
-pub fn prepare_alerts_log(path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::OpenOptionsExt;
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
+/// The `--log` file, opened once to append to: made if it is not there,
+/// readable by its owner only (alerts carry what they matched). Refused
+/// unless it is a plain file of this user with no other name: alerts may
+/// run as root, and a link or a second name put in its place would have
+/// them written elsewhere. A file others may read is made the owner's
+/// alone.
+fn open_alerts_log(path: &Path) -> Result<std::fs::File, String> {
+    use rustix::fs::OFlags;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let plain = || format!("{}: not a plain file of this user", path.display());
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
         .mode(0o600)
+        // not through a link, and no wait on a pipe put in its place
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
         .open(path)
-    {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(format!("{}: {e}", path.display())),
+        .map_err(|e| match rustix::io::Errno::from_io_error(&e) {
+            Some(rustix::io::Errno::LOOP) => plain(),
+            _ => err(e),
+        })?;
+    // what was opened, not what the name points to now
+    let m = f.metadata().map_err(err)?;
+    if !m.file_type().is_file() || m.nlink() != 1 {
+        return Err(plain());
     }
-    // not a link put in its place: alerts may run as root (whoever can
-    // swap files in that folder can replace the file anyway)
-    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(format!("{}: not a plain file", path.display()));
+    if m.uid() != rustix::process::geteuid().as_raw() {
+        return Err(plain());
     }
-    Ok(())
+    if m.mode() & 0o077 != 0 {
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(err)?;
+    }
+    Ok(f)
+}
+
+/// Make the `--log` file if it is not there (see [`log_alert`]).
+pub fn prepare_alerts_log(path: &Path) -> Result<(), String> {
+    open_alerts_log(path).map(|_| ())
 }
 
 /// Write one alert to the `--log` file, as one line made durable at once,
 /// for an agent to sign into the log (`mnz-agent run --file FILE --type
-/// alert`).
+/// alert`). A line cut short by a crash is ended first, never cut back: the
+/// file only grows, as the agent following it expects. A write that fails
+/// is taken back.
 pub fn log_alert(path: &Path, alert: &Value) -> Result<(), String> {
-    prepare_alerts_log(path)?;
-    crate::fsutil::append_line(path, &alert.to_string())
+    use std::io::Write;
+    use std::os::unix::fs::FileExt;
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut f = open_alerts_log(path)?;
+    let len = f.metadata().map_err(err)?.len();
+    let mut line = Vec::new();
+    if len > 0 {
+        let mut last = [0u8];
+        f.read_exact_at(&mut last, len - 1).map_err(err)?;
+        if last != *b"\n" {
+            line.push(b'\n');
+        }
+    }
+    line.extend_from_slice(alert.to_string().as_bytes());
+    line.push(b'\n');
+    f.write_all(&line).and_then(|_| f.sync_data()).map_err(|e| {
+        let _ = f.set_len(len).and_then(|_| f.sync_all());
+        err(e)
+    })
+}
+
+/// The `--log` file could not be written: raised once, cleared once it
+/// could (`None`). The alerts wait in the state meanwhile.
+pub fn log_trouble(state: &mut State, now: u64, error: Option<&str>) -> Vec<Value> {
+    let mut out = Vec::new();
+    match error {
+        Some(e) => {
+            let message = format!("alerts cannot be written to the log file: {e}");
+            let d = json!({ "error": e });
+            raise(state, &mut out, now, "log", "log", message, d);
+        }
+        None => clear_unless(state, &mut out, now, "log", |_| false),
+    }
+    out
 }
 
 /// A tenant and host as one part of a key, unambiguous whatever the names
@@ -341,14 +396,34 @@ mod tests {
             std::fs::read_to_string(&f).unwrap(),
             "{\"alert\":\"seen\"}\n{\"alert\":\"raised\"}\n"
         );
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&f), 0o600);
+        // a line cut short by a crash is ended, not cut back (the agent may
+        // have read it) and not left to swallow the next
+        let mut torn = std::fs::read_to_string(&f).unwrap();
+        torn.push_str("{\"ale");
+        std::fs::write(&f, &torn).unwrap();
+        // and a file others may read is made the owner's alone
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        log_alert(&f, &json!({"alert": "cleared"})).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            torn + "\n{\"alert\":\"cleared\"}\n"
+        );
+        assert_eq!(mode(&f), 0o600);
         // a link put in its place is not followed: alerts may run as root
         let other = d.join("other");
         std::fs::write(&other, "").unwrap();
         let link = d.join("link.jsonl");
         std::os::unix::fs::symlink(&other, &link).unwrap();
-        assert!(log_alert(&link, &json!({}))
-            .unwrap_err()
-            .contains("not a plain file"));
+        let refused = |p: &Path| log_alert(p, &json!({})).unwrap_err();
+        assert!(refused(&link).contains("not a plain file"));
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "");
+        // nor a second name for another file
+        let hard = d.join("hard.jsonl");
+        std::fs::hard_link(&other, &hard).unwrap();
+        assert!(refused(&hard).contains("not a plain file"));
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "");
         let _ = std::fs::remove_dir_all(&d);
     }

@@ -388,6 +388,7 @@ runs) and reports, as one JSON line each on stdout:
 | `rollback` | the log, or its list of anomalies, is shorter than at the last look: replaced or rolled back | once |
 | `store` | the store cannot be read | raised, then cleared |
 | `rules` | the detection rules cannot read the new events (an event changed on disk) | raised, then cleared |
+| `log` | the `--log` file cannot be written (see below) | raised, then cleared |
 
 ```json
 {"alert":"seen","kind":"gap","key":"gap:acme/web-1:3","host":"web-1","tenant":"acme","event":3,"expected":2,"got":3,"missing":1,"message":"acme/web-1: events missing before they were logged (event 3: expected sequence 2, got 3)","time":1797705910}
@@ -412,21 +413,29 @@ unnoticed:
 
 ```sh
 mnz-agent init --state alerts-agent.json --tenant acme --host alerts   # register it like any host
-mnz-ledger alerts --store log/ --state alerts.json --log alerts.jsonl --every 60 &
+mnz-ledger alerts --store log/ --state alerts.json --log alerts.jsonl \
+  --log-tenant acme --log-host alerts --every 60 &
 mnz-agent run --state alerts-agent.json --file alerts.jsonl --type alert --severity warn \
   --follow --heartbeat 60 | mnz-send ...   # or | mnz-ledger append
 ```
 
 `alerts` makes the file when it starts, so start it before the agent
-that follows it. The file is readable by its owner only (alerts carry what
-they matched), and a link put in its place is refused. An alert that cannot be
-written (a full disk is one) waits in the state file and is written later,
-in order; the exit status is 1 meanwhile. After a crash between a write
-and the state's save, that one alert may be written twice. `alerts` does
+that follows it. The file, like the state file, is readable by its owner
+only (alerts carry what they matched; a file others may read is made so),
+and must be a plain file of the user running `alerts` with no other name:
+a link or a second name put in its place is refused. An alert that cannot
+be written (a full disk is one) waits in the state file and is written
+later, in order, and the file being unwritable is itself an alert (`log`);
+the exit status is 1 meanwhile. A line cut short by a crash is ended, not
+cut back, so the file only grows; after a crash between a write and the
+state's save, that one alert may be written twice. `alerts` does
 not write into the store itself: its writer (`mnz-ingest`) is another
-process. The agent's `--type alert` matters: a rule's alert carries what it
-matched, so rules pass over events of type `alert` (or `alert.*`) unless
-their `match.type` names it, or a rule would fire on its own alerts.
+process. A rule's alert carries what it matched, so it would set off the
+same rule again once logged: rules pass over events of type `alert` (or
+`alert.*`) from the agent named by `--log-tenant` and `--log-host` (both
+required with `--log`), unless their `match.type` names it. Events of any
+other host are matched whatever their type, so a host cannot hide its
+events by calling them alerts.
 
 #### Detection rules
 
