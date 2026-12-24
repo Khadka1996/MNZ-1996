@@ -133,7 +133,11 @@ fn tool(
             .rev()
             .find(|l| !l.trim().is_empty())
             .unwrap_or("");
-        return Err(format!("TPM: {program} failed: {}", why.trim()));
+        return Err(format!(
+            "TPM: {program} failed: {}{}",
+            why.trim(),
+            hint(why)
+        ));
     }
     fed.map_err(|e| format!("TPM: {program}: {e}"))?;
     if n > max_out {
@@ -141,6 +145,16 @@ fn tool(
     }
     out.truncate(n);
     Ok(out)
+}
+
+/// What to do about a failure the tools report, when it is a known one.
+fn hint(why: &str) -> &'static str {
+    if why.contains("Could not load tcti") {
+        " (install the TCTI library for it: libtss2-tcti-device0 for /dev/tpmrm0, \
+         libtss2-tcti-swtpm0 for swtpm)"
+    } else {
+        ""
+    }
 }
 
 /// Make the storage primary key (the same key each time, from the TPM's
@@ -272,6 +286,13 @@ mod tests {
             assert!(parse_pcrs(bad).is_err(), "{bad:?}");
         }
         assert_eq!(pcr_list(&[7, 16]), "sha256:7,16");
+    }
+
+    #[test]
+    fn a_missing_tcti_says_what_to_install() {
+        let why = "ERROR: Could not load tcti, got: \"swtpm:host=127.0.0.1,port=1\"";
+        assert!(hint(why).contains("libtss2-tcti-swtpm0"));
+        assert_eq!(hint("ERROR: something else"), "");
     }
 
     #[test]

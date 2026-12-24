@@ -127,7 +127,9 @@ jobs:
         run: cargo test --locked --test hsm -- --nocapture
 
       - name: Install swtpm and tpm2-tools (a software TPM, for the TPM tests)
-        run: sudo apt-get install -y -q swtpm swtpm-tools tpm2-tools
+        # tpm2-tools needs the swtpm TCTI library to reach swtpm; it is not
+        # one of its dependencies
+        run: sudo apt-get install -y -q swtpm swtpm-tools tpm2-tools libtss2-tcti-swtpm0t64
 
       - name: Agent seeds sealed by a TPM (must run, never skip)
         working-directory: shield/ledger-rs
