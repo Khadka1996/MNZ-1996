@@ -248,12 +248,11 @@ pub fn use_token(dir: &Path, secret: &[u8; 32], now: u64) -> Result<(), String> 
     save(dir, b, now)
 }
 
-/// The certificates mnz-ingest issued, per host: only these are renewed,
-/// and only while the enrolment they were issued in lasts.
+/// What mnz-ingest issued: every intermediate it has issued from, and per
+/// host the certificates that still work. A certificate from one of those
+/// intermediates works only if it is listed here, for the host's current
+/// enrolment.
 pub const ISSUED_FILE: &str = "issued-certs.json";
-/// Serials kept per host: the newest and the one before (still in use
-/// on connections opened before the renewal).
-const KEEP_SERIALS: usize = 2;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -262,14 +261,33 @@ struct Issued {
     host: String,
     /// log index of the registration the certificates belong to
     enrolment: u64,
+    /// at most two serials: the one before (if any), then the newest
     serials: Vec<String>,
+    /// has the newest been used on a connection?
+    #[serde(default)]
+    newest_used: bool,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct IssuedBook {
     version: u32,
+    /// the intermediates' certificates (DER, hex)
+    #[serde(default)]
+    issuers: Vec<String>,
     hosts: Vec<Issued>,
+}
+
+/// Where a certificate stands in its host's current enrolment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// the newest: it sends, and it renews
+    Newest,
+    /// the one before the newest: it sends; it renews only while the
+    /// newest has not been used (its answer may have been lost)
+    Previous,
+    /// from an earlier enrolment, or replaced twice: refused
+    Gone,
 }
 
 fn load_issued(dir: &Path) -> Result<IssuedBook, String> {
@@ -279,6 +297,7 @@ fn load_issued(dir: &Path) -> Result<IssuedBook, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(IssuedBook {
                 version: 1,
+                issuers: Vec::new(),
                 hosts: Vec::new(),
             })
         }
@@ -296,9 +315,62 @@ fn load_issued(dir: &Path) -> Result<IssuedBook, String> {
     Ok(b)
 }
 
-/// Note that certificate `serial` was issued to `tenant`/`host` in the
-/// enrolment registered at log index `enrolment`. A new enrolment forgets
-/// every certificate of the one before.
+fn save_issued(dir: &Path, b: &IssuedBook) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(b).map_err(|e| e.to_string())?;
+    crate::fsutil::atomic_write(&dir.join(ISSUED_FILE), text.as_bytes(), true)
+}
+
+fn entry<'a>(b: &'a mut IssuedBook, tenant: &str, host: &str) -> Option<&'a mut Issued> {
+    b.hosts
+        .iter_mut()
+        .find(|e| e.tenant == tenant && e.host == host)
+}
+
+fn standing_in(b: &IssuedBook, tenant: &str, host: &str, enrolment: u64, serial: &str) -> Standing {
+    let Some(e) = b
+        .hosts
+        .iter()
+        .find(|e| e.tenant == tenant && e.host == host && e.enrolment == enrolment)
+    else {
+        return Standing::Gone;
+    };
+    match e.serials.iter().rposition(|s| s == serial) {
+        Some(i) if i + 1 == e.serials.len() => Standing::Newest,
+        Some(_) => Standing::Previous,
+        None => Standing::Gone,
+    }
+}
+
+/// The refusal for a certificate that is [`Standing::Gone`].
+pub fn gone(tenant: &str, host: &str) -> String {
+    format!(
+        "this certificate is from an earlier enrolment of {tenant}/{host}, or was replaced by newer ones"
+    )
+}
+
+/// Note the intermediate (its certificate, DER) mnz-ingest issues from.
+pub fn note_issuer(dir: &Path, der: &[u8]) -> Result<(), String> {
+    let mut b = load_issued(dir)?;
+    let hex = crate::bundle::to_hex(der);
+    if b.issuers.contains(&hex) {
+        return Ok(());
+    }
+    b.issuers.push(hex);
+    save_issued(dir, &b)
+}
+
+/// Every intermediate mnz-ingest has issued from (DER).
+pub fn issuers(dir: &Path) -> Result<Vec<Vec<u8>>, String> {
+    load_issued(dir)?
+        .issuers
+        .iter()
+        .map(|h| crate::bundle::from_hex(h))
+        .collect()
+}
+
+/// A host joined: certificate `serial` is its only one, in the enrolment
+/// registered at log index `enrolment`. Every certificate of an earlier
+/// enrolment stops working.
 pub fn record_issued(
     dir: &Path,
     tenant: &str,
@@ -307,46 +379,88 @@ pub fn record_issued(
     serial: &str,
 ) -> Result<(), String> {
     let mut b = load_issued(dir)?;
-    match b
-        .hosts
-        .iter_mut()
-        .find(|e| e.tenant == tenant && e.host == host)
-    {
-        Some(e) if e.enrolment == enrolment => {
-            e.serials.push(serial.to_string());
-            let extra = e.serials.len().saturating_sub(KEEP_SERIALS);
-            e.serials.drain(..extra);
-        }
-        Some(e) => {
-            e.enrolment = enrolment;
-            e.serials = vec![serial.to_string()];
-        }
-        None => b.hosts.push(Issued {
-            tenant: tenant.into(),
-            host: host.into(),
-            enrolment,
-            serials: vec![serial.to_string()],
-        }),
+    let fresh = Issued {
+        tenant: tenant.into(),
+        host: host.into(),
+        enrolment,
+        serials: vec![serial.to_string()],
+        newest_used: false,
+    };
+    match entry(&mut b, tenant, host) {
+        Some(e) => *e = fresh,
+        None => b.hosts.push(fresh),
     }
-    let text = serde_json::to_string_pretty(&b).map_err(|e| e.to_string())?;
-    crate::fsutil::atomic_write(&dir.join(ISSUED_FILE), text.as_bytes(), true)
+    save_issued(dir, &b)
 }
 
-/// Is `serial` one of the newest certificates issued to `tenant`/`host`
-/// in the enrolment registered at log index `enrolment`?
-pub fn is_current(
+/// Where certificate `serial` of `tenant`/`host` stands, in the enrolment
+/// registered at log index `enrolment`.
+pub fn standing(
     dir: &Path,
     tenant: &str,
     host: &str,
     enrolment: u64,
     serial: &str,
-) -> Result<bool, String> {
-    Ok(load_issued(dir)?.hosts.iter().any(|e| {
-        e.tenant == tenant
-            && e.host == host
-            && e.enrolment == enrolment
-            && e.serials.iter().any(|s| s == serial)
-    }))
+) -> Result<Standing, String> {
+    Ok(standing_in(
+        &load_issued(dir)?,
+        tenant,
+        host,
+        enrolment,
+        serial,
+    ))
+}
+
+/// Certificate `serial` was used on a connection: if it is the newest,
+/// the one before no longer renews.
+pub fn note_used(
+    dir: &Path,
+    tenant: &str,
+    host: &str,
+    enrolment: u64,
+    serial: &str,
+) -> Result<(), String> {
+    let mut b = load_issued(dir)?;
+    if standing_in(&b, tenant, host, enrolment, serial) != Standing::Newest {
+        return Ok(());
+    }
+    match entry(&mut b, tenant, host) {
+        Some(e) if !e.newest_used => {
+            e.newest_used = true;
+            save_issued(dir, &b)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Certificate `old` of `tenant`/`host` was renewed into `new`. Refused
+/// unless `old` is the newest, or the one before while the newest has
+/// never been used (then the unused one is dropped).
+pub fn record_renewal(
+    dir: &Path,
+    tenant: &str,
+    host: &str,
+    enrolment: u64,
+    old: &str,
+    new: &str,
+) -> Result<(), String> {
+    let mut b = load_issued(dir)?;
+    let standing = standing_in(&b, tenant, host, enrolment, old);
+    let Some(e) = entry(&mut b, tenant, host) else {
+        return Err(gone(tenant, host));
+    };
+    match standing {
+        Standing::Gone => return Err(gone(tenant, host)),
+        Standing::Previous if e.newest_used => {
+            return Err(format!(
+                "this certificate of {tenant}/{host} was replaced by a newer one, which is in use: only that one renews (if the host did not renew it, its key may be copied: revoke the host)"
+            ))
+        }
+        Standing::Previous | Standing::Newest => {}
+    }
+    e.serials = vec![old.to_string(), new.to_string()];
+    e.newest_used = false;
+    save_issued(dir, &b)
 }
 
 /// Remove every token for `tenant`/`host` (it was enrolled, or its join
@@ -467,33 +581,71 @@ mod tests {
     }
 
     #[test]
-    fn only_the_newest_certificates_of_the_current_enrolment_are_current() {
+    fn a_certificate_works_in_its_enrolment_and_only_the_newest_renews() {
+        use Standing::*;
         let d = tmp("issued");
         let dir = d.as_path();
+        let st = |e: u64, s: &str| standing(dir, "acme", "web-1", e, s).unwrap();
         // nothing issued yet
-        assert!(!is_current(dir, "acme", "web-1", 7, "aa").unwrap());
+        assert_eq!(st(7, "aa"), Gone);
         record_issued(dir, "acme", "web-1", 7, "aa").unwrap();
-        assert!(is_current(dir, "acme", "web-1", 7, "aa").unwrap());
+        assert_eq!(st(7, "aa"), Newest);
         // bound to the host and to the enrolment
-        assert!(!is_current(dir, "acme", "web-2", 7, "aa").unwrap());
-        assert!(!is_current(dir, "beta", "web-1", 7, "aa").unwrap());
-        assert!(!is_current(dir, "acme", "web-1", 8, "aa").unwrap());
-        // a renewal keeps the one before, not older ones
-        record_issued(dir, "acme", "web-1", 7, "bb").unwrap();
-        assert!(is_current(dir, "acme", "web-1", 7, "aa").unwrap());
-        record_issued(dir, "acme", "web-1", 7, "cc").unwrap();
-        assert!(!is_current(dir, "acme", "web-1", 7, "aa").unwrap());
-        assert!(is_current(dir, "acme", "web-1", 7, "bb").unwrap());
-        assert!(is_current(dir, "acme", "web-1", 7, "cc").unwrap());
+        assert_eq!(standing(dir, "acme", "web-2", 7, "aa").unwrap(), Gone);
+        assert_eq!(standing(dir, "beta", "web-1", 7, "aa").unwrap(), Gone);
+        assert_eq!(st(8, "aa"), Gone);
+        // a renewal keeps the one before for sending
+        record_renewal(dir, "acme", "web-1", 7, "aa", "bb").unwrap();
+        assert_eq!((st(7, "aa"), st(7, "bb")), (Previous, Newest));
+        // the new one never used (its answer lost): the one before renews
+        // again, and the unused one is dropped
+        record_renewal(dir, "acme", "web-1", 7, "aa", "cc").unwrap();
+        assert_eq!(
+            (st(7, "aa"), st(7, "bb"), st(7, "cc")),
+            (Previous, Gone, Newest)
+        );
+        // once the newest is used, only it renews
+        note_used(dir, "acme", "web-1", 7, "aa").unwrap(); // the one before: no effect
+        record_renewal(dir, "acme", "web-1", 7, "aa", "x1").unwrap();
+        note_used(dir, "acme", "web-1", 7, "x1").unwrap();
+        let err = record_renewal(dir, "acme", "web-1", 7, "aa", "dd").unwrap_err();
+        assert!(err.contains("may be copied"), "{err}");
+        assert_eq!(
+            (st(7, "aa"), st(7, "x1"), st(7, "dd")),
+            (Previous, Newest, Gone)
+        );
+        let err = record_renewal(dir, "acme", "web-1", 7, "bb", "dd").unwrap_err();
+        assert!(err.contains("earlier enrolment"), "{err}");
+        record_renewal(dir, "acme", "web-1", 7, "x1", "e0").unwrap();
+        assert_eq!(
+            (st(7, "aa"), st(7, "x1"), st(7, "e0")),
+            (Gone, Previous, Newest)
+        );
+        // a new renewal starts unused again: its answer lost, x1 retries
+        record_renewal(dir, "acme", "web-1", 7, "x1", "ee").unwrap();
+        assert_eq!(
+            (st(7, "x1"), st(7, "e0"), st(7, "ee")),
+            (Previous, Gone, Newest)
+        );
         // another host is kept apart
-        record_issued(dir, "acme", "web-2", 9, "dd").unwrap();
-        assert!(is_current(dir, "acme", "web-1", 7, "cc").unwrap());
+        record_issued(dir, "acme", "web-2", 9, "w2").unwrap();
+        assert!(record_renewal(dir, "acme", "web-2", 9, "ee", "zz").is_err());
         // a new enrolment starts again: nothing from the one before works
-        record_issued(dir, "acme", "web-1", 12, "ee").unwrap();
-        assert!(!is_current(dir, "acme", "web-1", 7, "cc").unwrap());
-        assert!(!is_current(dir, "acme", "web-1", 12, "cc").unwrap());
-        assert!(is_current(dir, "acme", "web-1", 12, "ee").unwrap());
-        assert!(is_current(dir, "acme", "web-2", 9, "dd").unwrap());
+        record_issued(dir, "acme", "web-1", 12, "gg").unwrap();
+        assert_eq!(
+            (st(7, "ee"), st(12, "ee"), st(12, "gg")),
+            (Gone, Gone, Newest)
+        );
+        assert!(record_renewal(dir, "acme", "web-1", 12, "ee", "hh").is_err());
+        assert!(record_renewal(dir, "acme", "web-1", 7, "ee", "hh").is_err());
+        assert_eq!(standing(dir, "acme", "web-2", 9, "w2").unwrap(), Newest);
+        // every intermediate used is kept, once
+        assert!(issuers(dir).unwrap().is_empty());
+        note_issuer(dir, &[1, 2, 3]).unwrap();
+        note_issuer(dir, &[1, 2, 3]).unwrap();
+        note_issuer(dir, &[4]).unwrap();
+        assert_eq!(issuers(dir).unwrap(), vec![vec![1, 2, 3], vec![4]]);
+        assert_eq!(st(12, "gg"), Newest);
         // the file is private and fails closed when unreadable
         use std::os::unix::fs::PermissionsExt;
         let f = dir.join(ISSUED_FILE);
@@ -502,10 +654,11 @@ mod tests {
             0o600
         );
         std::fs::write(&f, "{").unwrap();
-        assert!(is_current(dir, "acme", "web-1", 12, "ee").is_err());
+        assert!(standing(dir, "acme", "web-1", 12, "gg").is_err());
+        assert!(issuers(dir).is_err());
         assert!(record_issued(dir, "acme", "web-1", 12, "ff").is_err());
-        std::fs::write(&f, r#"{"version":2,"hosts":[]}"#).unwrap();
-        assert!(is_current(dir, "acme", "web-1", 12, "ee").is_err());
+        std::fs::write(&f, r#"{"version":2,"issuers":[],"hosts":[]}"#).unwrap();
+        assert!(issuers(dir).is_err());
     }
 
     #[test]

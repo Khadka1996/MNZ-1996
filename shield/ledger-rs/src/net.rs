@@ -1073,6 +1073,15 @@ fn write_reply(w: &mut impl Write, reply: &Reply) -> Result<(), String> {
 
 /// Tell the client why its connection is being closed. Not "rejected": the
 /// event it sent has not been looked at, and must not be given up.
+/// Refuse a connection just after its handshake: take its first line
+/// first (bounded, within the handshake timeout), so the refusal is its
+/// answer. Closing with that line unread could reset the connection and
+/// lose the reason.
+fn refuse(s: &mut (impl Read + Write), why: String) -> Result<(), String> {
+    let _ = read_line_bounded(&mut BufReader::new(&mut *s), MAX_LINE);
+    hang_up(s, why)
+}
+
 fn hang_up(w: &mut impl Write, why: String) -> Result<(), String> {
     let closed = Reply {
         result: "closed".into(),
@@ -1125,19 +1134,17 @@ fn handle(
     let peer = chain.first().ok_or("no client certificate")?.clone();
     if let Some(max) = cfg.max_cert_validity {
         if let Err(e) = lifetime_ok(&*current(&tls).lifetime, &chain, UnixTime::now(), max) {
-            return hang_up(&mut s, e);
+            return refuse(&mut s, e);
         }
     }
     let names = cert_names(&peer)?;
     let slot = match hosts.enter(&names, cfg) {
         Ok(slot) => slot,
-        Err(e) => return hang_up(&mut s, e),
+        Err(e) => return refuse(&mut s, e),
     };
-    // a certificate this server issued works only while its enrolment does
-    if let Some(issuer) = issuer {
-        if let Err(e) = check_issued(&peer, issuer, &jobs) {
-            return hang_up(&mut s, e);
-        }
+    // a certificate this server issued works only while it is current
+    if let Err(e) = check_issued(&peer, &jobs, true) {
+        return refuse(&mut s, e);
     }
     log(&format!(
         "connected: {names} (certificate serial {})",
@@ -1165,10 +1172,8 @@ fn handle(
                 let why = format!("client certificate no longer valid: {e}");
                 return hang_up(r.get_mut(), why);
             }
-            if let Some(issuer) = issuer {
-                if let Err(e) = check_issued(&peer, issuer, &jobs) {
-                    return hang_up(r.get_mut(), e);
-                }
+            if let Err(e) = check_issued(&peer, &jobs, false) {
+                return hang_up(r.get_mut(), e);
             }
             checked = (now_tls.generation, Instant::now());
         }
@@ -1251,58 +1256,60 @@ fn renew(
         &[&req.tls_key],
         &hex_proof(&req.proof)?,
     )?;
-    if !issuer.issued_by_me(peer) {
-        return Err(
-            "only certificates this server issued are renewed: join with a token (mnz-agent join)"
-                .into(),
-        );
-    }
     let name = cert_names(peer)?;
-    let (tenant, host) =
-        identity_of(&name).ok_or_else(|| format!("'{name}' is not one HOST.TENANT.mnz name"))?;
-    let old = crate::issuer::serial_of(peer)?;
-    // made first, never sent unless the old one is still current
+    identity_of(&name).ok_or_else(|| format!("'{name}' is not one HOST.TENANT.mnz name"))?;
+    // made first, never sent unless the old one may renew
     let pem = issuer.issue(&name, &key)?;
     let new = crate::issuer::pem_serial(&pem)?;
+    let leaf = peer.clone().into_owned();
     on_store(jobs, move |s| -> Result<(), String> {
-        let enrolment = current_enrolment(s, &tenant, &host, &old)?;
-        crate::enroll::record_issued(s.dir(), &tenant, &host, enrolment, &new)
+        let (tenant, host, old) = ours(s, &leaf)?.ok_or(
+            "only certificates this server issued are renewed: join with a token (mnz-agent join)",
+        )?;
+        let enrolment = s
+            .enrolment(&tenant, &host)
+            .ok_or_else(|| format!("host {tenant}/{host} is not enrolled (revoked?)"))?;
+        crate::enroll::record_renewal(s.dir(), &tenant, &host, enrolment, &old, &new)
     })??;
     Ok((name, pem))
 }
 
-/// The enrolment `serial` (a certificate this server issued to
-/// `tenant`/`host`) belongs to, if it is still current: the host is
-/// enrolled, has not been enrolled again since, and has not renewed
-/// twice since.
-fn current_enrolment(s: &Store, tenant: &str, host: &str, serial: &str) -> Result<u64, String> {
-    let enrolment = s
-        .enrolment(tenant, host)
-        .ok_or_else(|| format!("host {tenant}/{host} is not enrolled (revoked?)"))?;
-    if !crate::enroll::is_current(s.dir(), tenant, host, enrolment, serial)? {
-        return Err(format!(
-            "this certificate is from an earlier enrolment of {tenant}/{host}, or was replaced by newer ones"
-        ));
+/// For a certificate from an intermediate this server has issued from (now
+/// or before): its tenant, host and serial. `None` for one from elsewhere.
+fn ours(s: &Store, leaf: &CertificateDer<'_>) -> Result<Option<(String, String, String)>, String> {
+    let issuers = crate::enroll::issuers(s.dir())?;
+    if !issuers.iter().any(|ca| crate::issuer::issued_by(leaf, ca)) {
+        return Ok(None);
     }
-    Ok(enrolment)
-}
-
-/// A certificate this server issued works only while it is current (see
-/// `current_enrolment`); other certificates are left to the CA checks.
-fn check_issued(
-    peer: &CertificateDer<'_>,
-    issuer: &CertIssuer,
-    jobs: &mpsc::Sender<Work>,
-) -> Result<(), String> {
-    if !issuer.issued_by_me(peer) {
-        return Ok(());
-    }
-    let name = cert_names(peer)?;
+    let name = cert_names(leaf)?;
     let (tenant, host) =
         identity_of(&name).ok_or_else(|| format!("'{name}' is not one HOST.TENANT.mnz name"))?;
-    let serial = crate::issuer::serial_of(peer)?;
-    on_store(jobs, move |s| {
-        current_enrolment(s, &tenant, &host, &serial).map(|_| ())
+    Ok(Some((tenant, host, crate::issuer::serial_of(leaf)?)))
+}
+
+/// A certificate this server issued works only while its host is enrolled,
+/// in the enrolment it was issued in, and it has not been replaced twice
+/// since. `first`: a new connection (the newest certificate is then in
+/// use, and the one before no longer renews). Other certificates are left
+/// to the CA checks.
+fn check_issued(
+    peer: &CertificateDer<'_>,
+    jobs: &mpsc::Sender<Work>,
+    first: bool,
+) -> Result<(), String> {
+    let leaf = peer.clone().into_owned();
+    on_store(jobs, move |s| -> Result<(), String> {
+        let Some((tenant, host, serial)) = ours(s, &leaf)? else {
+            return Ok(());
+        };
+        let enrolment = s
+            .enrolment(&tenant, &host)
+            .ok_or_else(|| format!("host {tenant}/{host} is not enrolled (revoked?)"))?;
+        match crate::enroll::standing(s.dir(), &tenant, &host, enrolment, &serial)? {
+            crate::enroll::Standing::Gone => Err(crate::enroll::gone(&tenant, &host)),
+            _ if first => crate::enroll::note_used(s.dir(), &tenant, &host, enrolment, &serial),
+            _ => Ok(()),
+        }
     })?
 }
 
@@ -1523,9 +1530,10 @@ pub fn serve_with(
                 }
                 still_valid(&*st.verifier, chain)
             };
-            Some(Arc::new(CertIssuer::load(
-                &i.cert, &i.key, i.lifetime, check,
-            )?))
+            let issuer = CertIssuer::load(&i.cert, &i.key, i.lifetime, check)?;
+            // its certificates stay checked after it is replaced
+            crate::enroll::note_issuer(store.dir(), issuer.ca_der())?;
+            Some(Arc::new(issuer))
         }
     };
     let listener = TcpListener::bind(listen).map_err(|e| format!("{listen}: {e}"))?;

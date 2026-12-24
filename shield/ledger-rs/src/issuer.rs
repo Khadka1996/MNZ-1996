@@ -114,6 +114,28 @@ fn first_cert(pem: &str) -> Result<x509_cert::Certificate, String> {
 }
 
 /// A certificate's serial number, in hex.
+/// Did the CA whose certificate (DER) is `ca` make `leaf`? Checked with
+/// rustls-webpki, with that CA as the only trust anchor.
+pub fn issued_by(leaf: &CertificateDer<'_>, ca: &[u8]) -> bool {
+    let ca = CertificateDer::from(ca);
+    let Ok(anchor) = webpki::anchor_from_trusted_cert(&ca) else {
+        return false;
+    };
+    let Ok(ee) = webpki::EndEntityCert::try_from(leaf) else {
+        return false;
+    };
+    ee.verify_for_usage(
+        webpki::ALL_VERIFICATION_ALGS,
+        &[anchor],
+        &[],
+        rustls::pki_types::UnixTime::now(),
+        webpki::KeyUsage::client_auth(),
+        None,
+        None,
+    )
+    .is_ok()
+}
+
 /// The serial number (hex) of the first certificate in `pem`.
 pub fn pem_serial(pem: &str) -> Result<String, String> {
     Ok(crate::bundle::to_hex(
@@ -322,25 +344,9 @@ impl CertIssuer {
         Ok(me)
     }
 
-    /// Did this issuer make `leaf`? Checked with rustls-webpki, with the
-    /// intermediate itself as the only trust anchor.
-    pub fn issued_by_me(&self, leaf: &CertificateDer<'_>) -> bool {
-        let Ok(anchor) = webpki::anchor_from_trusted_cert(&self.ca) else {
-            return false;
-        };
-        let Ok(ee) = webpki::EndEntityCert::try_from(leaf) else {
-            return false;
-        };
-        ee.verify_for_usage(
-            webpki::ALL_VERIFICATION_ALGS,
-            &[anchor],
-            &[],
-            rustls::pki_types::UnixTime::now(),
-            webpki::KeyUsage::client_auth(),
-            None,
-            None,
-        )
-        .is_ok()
+    /// The intermediate's own certificate (DER).
+    pub fn ca_der(&self) -> &[u8] {
+        &self.ca
     }
 
     /// How long issued certificates last.

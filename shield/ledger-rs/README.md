@@ -883,7 +883,7 @@ mnz-agent run --state /etc/mnz/agent.json --file /var/log/auth.log --follow --he
 | The host's keys | the agent key and a new P-256 TLS key are made on the host and never leave it. The host signs its request with the TLS key (proof of possession over the tenant, host, agent key and TLS key), so a certificate is only ever issued for a key its owner holds |
 | The join | a wrong token is refused before any signature is checked or made, and without the store's writer; a right one is checked again and used up first (a token never works twice, even if what follows fails), then the agent key is enrolled in the ledger (a logged `ledger.host-registered` event, as with `register-host`), then the certificate is sent. A refused join tells the host why |
 | The certificate | for `HOST.TENANT.mnz` only, client authentication only, a random serial, valid `--cert-hours` (24 by default, shorter than `--max-cert-days`), with the intermediate after it. `DIR/client.pem` holds the key and the certificates, readable by its owner only |
-| Renewal | `mnz-send` renews when two thirds of the lifetime have passed (or `--renew-before SECS` before the end), over its current connection: a new key, a new proof, a new certificate for the name it already has, the file replaced atomically, the next connection uses it. Lines are sent one at a time, so none is lost. Renewal is checked before each line: run the agent with `--heartbeat`. It needs `--cert` and `--key` to be one file, as `mnz-agent join` writes it. Only a certificate this server issued is renewed (checked with rustls-webpki against the intermediate), and only while it is current: `STORE/issued-certs.json` (0600) keeps, for each host, which enrolment it is in (the log index of its registration) and its two newest serials. Missing or unreadable, it fails closed: no issued certificate works |
+| Renewal | `mnz-send` renews when two thirds of the lifetime have passed (or `--renew-before SECS` before the end), over its current connection: a new key, a new proof, a new certificate for the name it already has, the file replaced atomically, the next connection uses it. Lines are sent one at a time, so none is lost. Renewal is checked before each line: run the agent with `--heartbeat`. It needs `--cert` and `--key` to be one file, as `mnz-agent join` writes it. Only a certificate this server issued is renewed (checked with rustls-webpki against the intermediate), and only the host's newest one. The one before still sends, and renews again only while the newest has never been used (its answer may have been lost). Once the newest is in use, a renewal from an older copy is refused as a sign the key may be copied. `STORE/issued-certs.json` (0600) keeps every intermediate the server has issued from, and for each host its enrolment (the log index of its registration) and two newest serials. Certificates from any of those intermediates are checked against it, also after the intermediate is replaced or issuing is switched off. Unreadable, it fails closed: no connection is let in |
 | A revoked host | `mnz-ledger revoke-host` refuses its events at once; its certificates are refused when it connects, its open connections are closed at the next recheck (`--cert-recheck`, 60 s by default), and none is renewed. Enrolled again, it starts afresh: certificates from the earlier enrolment stay refused. A certificate is also refused once its host has renewed twice since. Each connection may renew once |
 | At start | `mnz-ingest` refuses an intermediate that is not name-constrained to `.mnz`, whose key does not match, or whose certificates its own client check would refuse (another root, too long-lived, revoked by the root's CRL): it issues a throwaway certificate and checks it like a client's |
 | With `--crl` | the root's CRL is still checked for every certificate it issued, the intermediate included (revoking the intermediate cuts off all its hosts, without a restart). The day-long certificates the server issues have no CRL of their own: revoke the host in the ledger instead |
@@ -1228,15 +1228,17 @@ networks. That is an operational step; the protocol is ready for it.
   server, in a 0600 file (no HSM for it yet): whoever takes over that
   server can issue `.mnz` client certificates until the root revokes the
   intermediate. Issued certificates are not logged one by one (the join's
-  enrolment is) and have no CRL of their own: only the server that issued
+  enrolment is) and have no CRL of their own: only the store that issued
   them refuses a revoked host's certificates; another server trusting the
   same root would accept them for up to `--cert-hours`. Renewal happens only while lines flow (`--heartbeat`), and a host
   off for longer than its certificate lasts must join again. The
   intermediate's subject name must be plain (one attribute per part, each
   type once): anything else is refused at start. Changing the intermediate
-  needs a restart. A stolen `client.pem` can be renewed by the thief until
-  the host is revoked; it lets them connect as the host, not sign its
-  events (that needs the agent key).
+  needs a restart. A stolen `client.pem` lets the thief connect as the
+  host until it expires, not sign its events (that needs the agent key). A
+  thief who renews it first, and uses the new certificate first, keeps
+  renewing, and the host's own renewal is refused; that refusal is the
+  sign to revoke the host.
 - A flood of junk input grows the log (each rejection is logged).
   `mnz-ingest` rate-limits and closes noisy connections; `mnz-ledger append`
   (local, trusted input) does not.

@@ -275,18 +275,23 @@ fn start_with(name: &str, hours: u64, cfg: IngestConfig) -> Env {
 
 /// A token from the operator's command (through the running server).
 fn token(e: &Env, host: &str) -> Token {
+    token_at(&e.d, host)
+}
+
+/// A token for `host` from the store in `d` (and the root in `d`).
+fn token_at(d: &Path, host: &str) -> Token {
     let out = ok(
         LEDGER,
         &[
             "join-token",
             "--store",
-            p(&e.store),
+            p(&d.join("store")),
             "--tenant",
             "acme",
             "--host",
             host,
             "--ca",
-            p(&e.d.join("root.pem")),
+            p(&d.join("root.pem")),
         ],
     );
     Token::parse(out.trim()).unwrap()
@@ -298,7 +303,11 @@ fn join_addr(e: &Env) -> String {
 
 /// A new agent for `host`: its state file and public key.
 fn agent(e: &Env, host: &str) -> (PathBuf, [u8; 32]) {
-    let state = e.d.join(format!("{host}.agent.json"));
+    agent_at(&e.d, host)
+}
+
+fn agent_at(d: &Path, host: &str) -> (PathBuf, [u8; 32]) {
+    let state = d.join(format!("{host}.agent.json"));
     let _ = fs::remove_file(&state);
     let pk = Agent::init(&state, "acme", host).unwrap();
     (state, pk)
@@ -316,18 +325,16 @@ fn lines(state: &Path, from: usize, n: usize) -> Vec<String> {
 
 /// A client using the key and certificates in `pem` (one file).
 fn client_for(e: &Env, ca_pem: &str, pem: &str, tag: &str) -> Client {
-    let ca = e.d.join(format!("{tag}-ca.pem"));
-    let c = e.d.join(format!("{tag}-client.pem"));
+    client_at(&e.d, &e.bound.ingest.to_string(), ca_pem, pem, tag)
+}
+
+fn client_at(d: &Path, addr: &str, ca_pem: &str, pem: &str, tag: &str) -> Client {
+    let ca = d.join(format!("{tag}-ca.pem"));
+    let c = d.join(format!("{tag}-client.pem"));
     fs::write(&ca, ca_pem).unwrap();
     write_secret(&c, pem);
     let tls = client_config(&ca, &c, &c).unwrap();
-    Client::new(
-        &e.bound.ingest.to_string(),
-        "localhost",
-        tls,
-        Duration::from_secs(10),
-    )
-    .unwrap()
+    Client::new(addr, "localhost", tls, Duration::from_secs(10)).unwrap()
 }
 
 fn send_all(c: &mut Client, lines: &[String]) {
@@ -538,7 +545,11 @@ fn a_revoked_host_is_refused_renewal() {
     assert!(e.said("renewal refused"));
     // a new connection with its certificate is refused at once
     let mut again = client_for(&e, &j.ca_pem, &j.client_pem, "rv2");
-    assert!(again.send(&lines(&state, 1, 1)[0]).is_err());
+    let err = again.send(&lines(&state, 1, 1)[0]).err().unwrap();
+    assert!(
+        err.contains("not enrolled"),
+        "the reason reaches the host: {err}"
+    );
     assert!(e.said("closed: host acme/web-1 is not enrolled"));
 
     // web-1 rebuilt and enrolled again: the old certificate stays dead
@@ -555,7 +566,8 @@ fn a_revoked_host_is_refused_renewal() {
     let err = c.renew().err().unwrap();
     assert!(err.contains("earlier enrolment"), "{err}");
     let mut old = client_for(&e, &j.ca_pem, &j.client_pem, "rv3");
-    assert!(old.send(&lines(&state, 1, 1)[0]).is_err());
+    let err = old.send(&lines(&state, 1, 1)[0]).err().unwrap();
+    assert!(err.contains("earlier enrolment"), "{err}");
     assert!(e.said("closed: this certificate is from an earlier enrolment"));
     // the new one works and renews
     let _ = state2;
@@ -1026,7 +1038,10 @@ impl Drop for KillOnDrop {
 /// what it logs.
 fn ingest_binary(d: &Path, extra: &[&str]) -> (KillOnDrop, String, String, Log) {
     let store = d.join("store");
-    ok(LEDGER, &["init", "--store", p(&store)]);
+    if !store.exists() {
+        ok(LEDGER, &["init", "--store", p(&store)]);
+    }
+    let issuing = extra.contains(&"--issuer-cert");
     let (root, cert, key) = (
         d.join("root.pem"),
         d.join("server.pem"),
@@ -1062,7 +1077,7 @@ fn ingest_binary(d: &Path, extra: &[&str]) -> (KillOnDrop, String, String, Log) 
     });
     let (mut ingest, mut joins) = (String::new(), String::new());
     let deadline = Instant::now() + Duration::from_secs(20);
-    while ingest.is_empty() || joins.is_empty() {
+    while ingest.is_empty() || (issuing && joins.is_empty()) {
         let l = rx
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .expect("mnz-ingest did not say where it listens");
@@ -1452,4 +1467,181 @@ fn command_line_errors() {
         ],
     );
     assert!(e.contains("--issuer-cert"), "{e}");
+}
+
+#[test]
+fn only_the_newest_certificate_renews_unless_it_was_never_used() {
+    let e = start("newest", 24);
+    let t = token(&e, "web-1");
+    let (state, pk) = agent(&e, "web-1");
+    let j = join(
+        &t,
+        &join_addr(&e),
+        "localhost",
+        &pk,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let mut a = client_for(&e, &j.ca_pem, &j.client_pem, "na");
+    send_all(&mut a, &lines(&state, 0, 1));
+    let b = a.renew().unwrap();
+    // its answer "lost": the one before renews again, the unused one is dropped
+    let mut a2 = client_for(&e, &j.ca_pem, &j.client_pem, "na2");
+    let c = a2.renew().unwrap();
+    let mut cb = client_for(&e, &j.ca_pem, &b, "nb");
+    assert!(cb.send(&lines(&state, 1, 1)[0]).is_err());
+    assert!(e.said(
+        "closed: this certificate is from an earlier enrolment of acme/web-1, or was replaced"
+    ));
+    // the newest in use: the one before still sends, but no longer renews
+    let mut cc = client_for(&e, &j.ca_pem, &c, "nc");
+    send_all(&mut cc, &lines(&state, 1, 1));
+    let mut a3 = client_for(&e, &j.ca_pem, &j.client_pem, "na3");
+    send_all(&mut a3, &lines(&state, 2, 1));
+    let err = a3.renew().err().unwrap();
+    assert!(err.contains("may be copied"), "{err}");
+    assert!(e.said("renewal refused"));
+    cc.renew().unwrap();
+}
+
+#[test]
+fn certificates_from_an_earlier_intermediate_are_still_checked() {
+    let d = tmp("rotate");
+    let first = pki(&d, Some("mnz"));
+    let ten = Duration::from_secs(10);
+    let int1 = ["--issuer-cert", "int.pem", "--issuer-key", "int-key.pem"];
+    let with = |c: [&'static str; 4]| -> Vec<String> {
+        vec![
+            c[0].into(),
+            p(&d.join(c[1])).into(),
+            c[2].into(),
+            p(&d.join(c[3])).into(),
+            "--join-listen".into(),
+            "127.0.0.1:0".into(),
+        ]
+    };
+    let args1 = with(int1);
+    let refs1: Vec<&str> = args1.iter().map(String::as_str).collect();
+    let (srv, ingest, joins, _) = ingest_binary(&d, &refs1);
+    let mut joined = Vec::new();
+    for host in ["web-1", "web-2"] {
+        let t = token_at(&d, host);
+        let (state, pk) = agent_at(&d, host);
+        let j = join(&t, &joins, "localhost", &pk, ten).unwrap();
+        let mut c = client_at(&d, &ingest, &j.ca_pem, &j.client_pem, host);
+        send_all(&mut c, &lines(&state, 0, 1));
+        joined.push((state, j));
+    }
+    drop(srv);
+    ok(
+        LEDGER,
+        &[
+            "revoke-host",
+            "--store",
+            p(&d.join("store")),
+            "--tenant",
+            "acme",
+            "--host",
+            "web-1",
+            "--reason",
+            "laptop stolen",
+        ],
+    );
+    // a new intermediate from the same root
+    let key2 = KeyPair::generate().unwrap();
+    let mut p2 = intermediate_params(Some("mnz"));
+    p2.serial_number = Some(SerialNumber::from(78u64));
+    let int2 = p2.signed_by(&key2, &first.root).unwrap();
+    fs::write(d.join("int2.pem"), int2.pem()).unwrap();
+    write_secret(&d.join("int2-key.pem"), &key2.serialize_pem());
+    let args2 = with(["--issuer-cert", "int2.pem", "--issuer-key", "int2-key.pem"]);
+    let refs2: Vec<&str> = args2.iter().map(String::as_str).collect();
+    let (srv, ingest, _, log) = ingest_binary(&d, &refs2);
+    let said = |what: &str| {
+        let deadline = Instant::now() + ten;
+        while Instant::now() < deadline {
+            if log.lock().unwrap().iter().any(|l| l.contains(what)) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    };
+    // the revoked host's certificate from the first intermediate: refused
+    let (s1, j1) = &joined[0];
+    let mut c1 = client_at(&d, &ingest, &j1.ca_pem, &j1.client_pem, "r1");
+    assert!(c1.send(&lines(s1, 1, 1)[0]).is_err());
+    assert!(said("closed: host acme/web-1 is not enrolled"));
+    // the other host goes on, and renews into the new intermediate
+    let (s2, j2) = &joined[1];
+    let mut c2 = client_at(&d, &ingest, &j2.ca_pem, &j2.client_pem, "r2");
+    send_all(&mut c2, &lines(s2, 1, 1));
+    let renewed = c2.renew().unwrap();
+    let mut n2 = client_at(&d, &ingest, &j2.ca_pem, &renewed, "n2");
+    send_all(&mut n2, &lines(s2, 2, 1));
+    drop(srv);
+    // issuing switched off: still refused
+    let (_srv, ingest, _, log) = ingest_binary(&d, &[]);
+    let mut c1 = client_at(&d, &ingest, &j1.ca_pem, &j1.client_pem, "r3");
+    assert!(c1.send(&lines(s1, 1, 1)[0]).is_err());
+    let deadline = Instant::now() + ten;
+    while !log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|l| l.contains("closed: host acme/web-1 is not enrolled"))
+    {
+        assert!(Instant::now() < deadline, "no refusal logged");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_host_enrolled_again_by_hand_does_not_revive_its_old_certificate() {
+    let e = start("byhand", 24);
+    let t = token(&e, "web-1");
+    let (state, pk) = agent(&e, "web-1");
+    let j = join(
+        &t,
+        &join_addr(&e),
+        "localhost",
+        &pk,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let mut c = client_for(&e, &j.ca_pem, &j.client_pem, "bh");
+    send_all(&mut c, &lines(&state, 0, 1));
+    let store = p(&e.store);
+    ok(
+        LEDGER,
+        &[
+            "revoke-host",
+            "--store",
+            store,
+            "--tenant",
+            "acme",
+            "--host",
+            "web-1",
+            "--reason",
+            "rebuilt",
+        ],
+    );
+    let (_, pk2) = agent(&e, "web-1");
+    ok(
+        LEDGER,
+        &[
+            "register-host",
+            "--store",
+            store,
+            "--tenant",
+            "acme",
+            "--host",
+            "web-1",
+            "--key",
+            &to_hex(&pk2),
+        ],
+    );
+    let mut old = client_for(&e, &j.ca_pem, &j.client_pem, "bh2");
+    let err = old.send(&lines(&state, 1, 1)[0]).err().unwrap();
+    assert!(err.contains("earlier enrolment"), "{err}");
 }
