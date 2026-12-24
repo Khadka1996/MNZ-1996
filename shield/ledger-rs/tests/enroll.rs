@@ -1645,3 +1645,61 @@ fn a_host_enrolled_again_by_hand_does_not_revive_its_old_certificate() {
     let err = old.send(&lines(&state, 1, 1)[0]).err().unwrap();
     assert!(err.contains("earlier enrolment"), "{err}");
 }
+
+#[test]
+fn a_refused_certificate_holds_none_of_its_hosts_connection_slots() {
+    let cfg = IngestConfig {
+        max_conns_per_host: 1,
+        ..IngestConfig::default()
+    };
+    let e = start_with("slots", 24, cfg);
+    let ten = Duration::from_secs(10);
+    let t = token(&e, "web-1");
+    let (_, pk) = agent(&e, "web-1");
+    let old = join(&t, &join_addr(&e), "localhost", &pk, ten).unwrap();
+    ok(
+        LEDGER,
+        &[
+            "revoke-host",
+            "--store",
+            p(&e.store),
+            "--tenant",
+            "acme",
+            "--host",
+            "web-1",
+            "--reason",
+            "stolen",
+        ],
+    );
+    let t2 = token(&e, "web-1");
+    let (state, pk2) = agent(&e, "web-1");
+    let new = join(&t2, &join_addr(&e), "localhost", &pk2, ten).unwrap();
+    // the thief connects with the old certificate and sends nothing
+    let ca = e.d.join("sl-ca.pem");
+    let c = e.d.join("sl-client.pem");
+    fs::write(&ca, &old.ca_pem).unwrap();
+    write_secret(&c, &old.client_pem);
+    let tls = client_config(&ca, &c, &c).unwrap();
+    let conn = rustls::ClientConnection::new(tls, "localhost".try_into().unwrap()).unwrap();
+    let tcp = std::net::TcpStream::connect(e.bound.ingest).unwrap();
+    tcp.set_read_timeout(Some(ten)).unwrap();
+    let mut thief = rustls::StreamOwned::new(conn, tcp);
+    let started = Instant::now();
+    while thief.conn.is_handshaking() {
+        thief.conn.complete_io(&mut thief.sock).unwrap();
+    }
+    // (time for the server to take in the thief's handshake)
+    std::thread::sleep(Duration::from_millis(500));
+    // the host itself still gets in
+    let mut host = client_for(&e, &new.ca_pem, &new.client_pem, "sl-host");
+    send_all(&mut host, &lines(&state, 0, 1));
+    // and the thief is answered soon, not at the end of the handshake time
+    let mut answer = String::new();
+    let _ = BufReader::new(&mut thief).read_line(&mut answer);
+    assert!(answer.contains("earlier enrolment"), "{answer:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}

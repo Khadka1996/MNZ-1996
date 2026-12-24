@@ -1077,10 +1077,17 @@ fn write_reply(w: &mut impl Write, reply: &Reply) -> Result<(), String> {
 /// first (bounded, within the handshake timeout), so the refusal is its
 /// answer. Closing with that line unread could reset the connection and
 /// lose the reason.
-fn refuse(s: &mut (impl Read + Write), why: String) -> Result<(), String> {
+fn refuse(s: &mut StreamOwned<ServerConnection, Timed>, why: String) -> Result<(), String> {
+    // briefly: a refused peer holds nothing for long
+    s.sock.restart(REFUSE_WAIT);
     let _ = read_line_bounded(&mut BufReader::new(&mut *s), MAX_LINE);
+    s.sock.restart(REFUSE_WAIT);
     hang_up(s, why)
 }
+
+/// How long a refused connection is waited on, for its first line and then
+/// for the refusal to go out.
+const REFUSE_WAIT: Duration = Duration::from_secs(1);
 
 fn hang_up(w: &mut impl Write, why: String) -> Result<(), String> {
     let closed = Reply {
@@ -1138,14 +1145,16 @@ fn handle(
         }
     }
     let names = cert_names(&peer)?;
+    // a certificate this server issued works only while it is current;
+    // checked before the host's connection slots are counted, so a refused
+    // one takes none of them
+    if let Err(e) = check_issued(&peer, &jobs, true) {
+        return refuse(&mut s, e);
+    }
     let slot = match hosts.enter(&names, cfg) {
         Ok(slot) => slot,
         Err(e) => return refuse(&mut s, e),
     };
-    // a certificate this server issued works only while it is current
-    if let Err(e) = check_issued(&peer, &jobs, true) {
-        return refuse(&mut s, e);
-    }
     log(&format!(
         "connected: {names} (certificate serial {})",
         crate::issuer::serial_of(&peer).unwrap_or_else(|_| "?".into())
