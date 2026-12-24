@@ -237,14 +237,19 @@ expect much less on real logs.
 - Reading one event decompresses only its block and its line: a proof of
   the first archived event took 0.5 ms, of the last of 934,464 in one file
   0.7 ms. So a re-sent event, which is compared with the logged one before
-  its signature is checked, never makes the writer decompress a whole file.
+  its signature is checked, never makes the writer decompress a whole file
+  (and the logged one is checked against its leaf first).
+- Every read, `verify-store` too, decodes each block as one gzip member of
+  exactly its length, starting where the list says: a block table that
+  does not fit the file is refused by all of them, not only by some.
 - A compressed file is never decompressed past the length its events had
   (and one byte), so a file that decompresses to more is refused without
   filling memory or disk; anything after the last block (more gzip data,
   which `zcat` would show, or other bytes) is refused too.
 - A crash while compressing is safe: before the list changes the original
   is read; after, the writer removes the original when it opens, but only
-  if the compressed copy holds the same bytes; otherwise both are kept.
+  if the compressed copy holds the same bytes in the listed blocks;
+  otherwise both are kept.
 
 Not yet done: deleting old events (only archiving).
 

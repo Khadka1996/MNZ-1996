@@ -127,14 +127,21 @@ impl Segment {
             return Ok(Some((path, Box::new(file))));
         }
         // from the block `at` is in; List::load checked the table fits
-        let k = (at / BLOCK).min(self.blocks.len() as u64 - 1);
-        let start = k * BLOCK;
-        file.seek(SeekFrom::Start(self.blocks[k as usize]))
-            .map_err(err)?;
-        let mut r = flate2::read::MultiGzDecoder::new(std::io::BufReader::new(file))
-            .take(self.len() - start + 1);
+        let k = (at / BLOCK).min(self.blocks.len() as u64 - 1) as usize;
+        file.seek(SeekFrom::Start(self.blocks[k])).map_err(err)?;
+        let mut r = Blocks {
+            seg: self.clone(),
+            k,
+            file: Some(std::io::BufReader::new(file)),
+            member: None,
+            left: 0,
+        };
         // a shorter file then reads as nothing, which callers refuse
-        std::io::copy(&mut r.by_ref().take(at - start), &mut std::io::sink()).map_err(err)?;
+        std::io::copy(
+            &mut r.by_ref().take(at - k as u64 * BLOCK),
+            &mut std::io::sink(),
+        )
+        .map_err(err)?;
         Ok(Some((path, Box::new(r))))
     }
 
@@ -146,6 +153,79 @@ impl Segment {
             self.end - 1,
             self.file
         )
+    }
+}
+
+/// A compressed archived file's events, read from the start of block `k`:
+/// each block one gzip member of exactly its length, ending where the list
+/// says the next block starts, and nothing after the last. So every read,
+/// in order or not, sees the same bytes, or an error.
+struct Blocks {
+    seg: Segment,
+    /// the next block to start
+    k: usize,
+    file: Option<std::io::BufReader<File>>,
+    member: Option<flate2::bufread::GzDecoder<std::io::BufReader<File>>>,
+    /// bytes of the current block still to read
+    left: u64,
+}
+
+impl Blocks {
+    fn bad(&self) -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, self.seg.not_archived())
+    }
+
+    /// Close the current member: it must end here, and the next block (or
+    /// the end of the file) must start here.
+    fn end_member(&mut self) -> std::io::Result<()> {
+        use std::io::BufRead;
+        let Some(mut m) = self.member.take() else {
+            return Ok(());
+        };
+        if m.read(&mut [0u8])? != 0 {
+            return Err(self.bad());
+        }
+        let mut f = m.into_inner();
+        let here = f.stream_position()?;
+        let fits = match self.seg.blocks.get(self.k) {
+            Some(&next) => next == here,
+            None => f.fill_buf()?.is_empty(),
+        };
+        if !fits {
+            return Err(self.bad());
+        }
+        self.file = Some(f);
+        Ok(())
+    }
+}
+
+impl Read for Blocks {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.left == 0 {
+            self.end_member()?;
+            if self.k == self.seg.blocks.len() {
+                return Ok(0);
+            }
+            let f = self.file.take().ok_or_else(|| self.bad())?;
+            self.left = BLOCK.min(self.seg.len() - self.k as u64 * BLOCK);
+            self.member = Some(flate2::bufread::GzDecoder::new(f));
+            self.k += 1;
+        }
+        let want = buf
+            .len()
+            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let n = match self.member.as_mut() {
+            Some(m) => m.read(&mut buf[..want])?,
+            None => return Err(self.bad()),
+        };
+        if n == 0 {
+            return Err(self.bad()); // the block is shorter
+        }
+        self.left -= n as u64;
+        Ok(n)
     }
 }
 
@@ -259,7 +339,7 @@ impl EventFiles {
                 let mut src = File::open(&original).ok()?;
                 blocks_of(&mut src, &original, &gz).ok().flatten()
             };
-            if gz.exists() && original.exists() && same().is_some() {
+            if gz.exists() && original.exists() && same().as_ref() == Some(&s.blocks) {
                 std::fs::remove_file(&original)
                     .map_err(|e| format!("{}: {e}", original.display()))?;
                 sync_parent(&original);

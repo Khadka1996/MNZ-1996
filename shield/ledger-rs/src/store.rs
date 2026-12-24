@@ -2040,9 +2040,12 @@ impl Store {
         Ok(r)
     }
 
-    /// Digest of logged event `i` as stored (for re-send detection).
+    /// Digest of logged event `i` as stored (for re-send detection), only
+    /// if it is the event the log's tree holds: a changed one never
+    /// vouches for a re-send (which is then judged as a replay).
     fn stored_digest(&self, i: usize) -> Option<Hash> {
-        stored_digest(&self.events, &self.offsets, i)
+        let r = self.read_record(i).ok()?;
+        Some(event_digest(&(&r.event).into(), r.auth.as_ref()))
     }
 
     fn write_record(&mut self, rec: Record) -> Result<(), String> {
@@ -5799,6 +5802,32 @@ mod tests {
         out
     }
 
+    /// `data` compressed in blocks as the store does, put in `gz`, with the
+    /// list of archived files saying where its blocks start.
+    fn put_blocked(d: &Path, gz: &Path, data: &[u8]) {
+        let (mut z, mut blocks) = (Vec::new(), Vec::new());
+        for c in data.chunks(4096) {
+            blocks.push(z.len() as u64);
+            z.extend(gzip(c));
+        }
+        std::fs::write(gz, z).unwrap();
+        set_blocks(d, &blocks);
+    }
+
+    fn set_blocks(d: &Path, blocks: &[u64]) {
+        let list = d.join(crate::events::ARCHIVE).join(crate::events::LIST);
+        let mut m: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+        m["segments"][0]["blocks"] = serde_json::json!(blocks);
+        std::fs::write(&list, serde_json::to_vec(&m).unwrap()).unwrap();
+    }
+
+    fn blocks_listed(d: &Path) -> Vec<u64> {
+        let list = d.join(crate::events::ARCHIVE).join(crate::events::LIST);
+        let m: serde_json::Value = serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+        serde_json::from_value(m["segments"][0]["blocks"].clone()).unwrap()
+    }
+
     fn gzip(data: &[u8]) -> Vec<u8> {
         let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         std::io::Write::write_all(&mut e, data).unwrap();
@@ -5913,6 +5942,14 @@ mod tests {
         drop(Store::open(&d, true).unwrap());
         assert!(a.file.exists());
         std::fs::write(&gz, &committed).unwrap();
+        // the same bytes, but not where the list says its blocks are: kept
+        let good = blocks_listed(&d);
+        let mut moved = good.clone();
+        moved[1] += 1;
+        set_blocks(&d, &moved);
+        drop(Store::open(&d, true).unwrap());
+        assert!(a.file.exists());
+        set_blocks(&d, &good);
         drop(Store::open(&d, true).unwrap());
         assert!(!a.file.exists());
         // the compressed file gone and the original put back: kept
@@ -5988,6 +6025,37 @@ mod tests {
         );
     }
 
+    /// An archived event changed on disk never vouches for a re-send that
+    /// matches the change: it is checked against its leaf first.
+    #[test]
+    fn a_changed_archived_event_never_vouches_for_a_resend() {
+        let mut s = indexed_store("compress-resend");
+        let d = s.dir.clone();
+        s.archive(100).unwrap().unwrap();
+        Store::prepare_compressed(&d).unwrap();
+        s.compress_archive().unwrap();
+        let list = d.join(crate::events::ARCHIVE).join(crate::events::LIST);
+        let m: serde_json::Value = serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+        let gz = d
+            .join(crate::events::ARCHIVE)
+            .join(m["segments"][0]["file"].as_str().unwrap());
+        let text = String::from_utf8(gunzip(&gz)).unwrap();
+        let changed: String = text
+            .split_inclusive('\n')
+            .map(|l| {
+                if l.contains("\"host_id\":\"h0\"") && l.contains("\"seq_no\":200,") {
+                    l.replace("\"payload\":\"p200\"", "\"payload\":\"q200\"")
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect();
+        assert_ne!(changed, text);
+        put_blocked(&d, &gz, changed.as_bytes());
+        let forged = of_host(0, 200).replace("\"payload\":\"p200\"", "\"payload\":\"q200\"");
+        assert_ne!(s.submit(&forged, false).unwrap(), Outcome::AlreadyLogged);
+    }
+
     /// A reader part-way through the archived files while they are
     /// compressed reads on from the compressed ones.
     #[test]
@@ -6061,13 +6129,22 @@ mod tests {
         }
         std::fs::write(&gz, &committed).unwrap();
         same_as_full(&s);
+        // a block table that fits the events but not the file: refused by
+        // every read, verify-store too
+        let good = blocks_listed(&d);
+        let mut moved = good.clone();
+        moved[5] += 1;
+        set_blocks(&d, &moved);
+        let e = s.events_from(0, |_, _| {}).unwrap_err();
+        assert!(e.contains("is not the file that was archived"), "{e}");
+        assert!(!Store::open(&d, false).unwrap().verify().problems.is_empty());
+        set_blocks(&d, &good);
+        same_as_full(&s);
         // one event changed
         let text = String::from_utf8(original.clone()).unwrap();
-        let first = text.lines().next().unwrap();
-        let rec: Record = serde_json::from_str(first).unwrap();
-        let changed = text.replacen(&format!("\"{}\"", rec.event.payload), "\"changed\"", 1);
+        let changed = text.replacen("\"payload\":\"p", "\"payload\":\"q", 1);
         assert_ne!(changed, text);
-        std::fs::write(&gz, gzip(changed.as_bytes())).unwrap();
+        put_blocked(&d, &gz, changed.as_bytes());
         assert!(s
             .events_from(0, |_, _| {})
             .unwrap_err()
@@ -6084,6 +6161,7 @@ mod tests {
         assert!(e.contains("is not the file that was archived"), "{e}");
         // put right
         std::fs::write(&gz, &committed).unwrap();
+        set_blocks(&d, &good);
         same_as_full(&s);
         let r = Store::open(&d, false).unwrap();
         assert!(r.verify().problems.is_empty(), "{:?}", r.verify().problems);
@@ -6165,6 +6243,20 @@ mod tests {
         .unwrap();
         assert!(!clean());
         std::fs::write(&list, &good).unwrap();
+        assert!(clean());
+        // a part of a line after the archived events: refused
+        let file = d.join(crate::events::ARCHIVE).join(&name);
+        let whole = std::fs::read(&file).unwrap();
+        let mut torn = whole.clone();
+        torn.extend_from_slice(b"{\"x\":");
+        std::fs::write(&file, torn).unwrap();
+        let e = Store::open(&d, false)
+            .unwrap()
+            .events_from(0, |_, _| {})
+            .unwrap_err();
+        assert!(e.contains("is not the file that was archived"), "{e}");
+        assert!(!clean());
+        std::fs::write(&file, whole).unwrap();
         assert!(clean());
         // an archived event changed: refused when read, and verify says so
         let rel = format!("{}/{name}", crate::events::ARCHIVE);
