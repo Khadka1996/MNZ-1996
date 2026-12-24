@@ -5792,7 +5792,7 @@ mod tests {
     fn gunzip(p: &Path) -> Vec<u8> {
         let mut out = Vec::new();
         std::io::Read::read_to_end(
-            &mut flate2::read::GzDecoder::new(std::fs::File::open(p).unwrap()),
+            &mut flate2::read::MultiGzDecoder::new(std::fs::File::open(p).unwrap()),
             &mut out,
         )
         .unwrap();
@@ -5906,6 +5906,15 @@ mod tests {
         same_as_full(&r);
         assert!(r.verify().problems.is_empty());
         drop(r);
+        // a listed copy that is not the original: both kept
+        let committed = std::fs::read(&gz).unwrap();
+        std::fs::write(&gz, gzip(b"not the events\n")).unwrap();
+        std::fs::write(&a.file, &original).unwrap();
+        drop(Store::open(&d, true).unwrap());
+        assert!(a.file.exists());
+        std::fs::write(&gz, &committed).unwrap();
+        drop(Store::open(&d, true).unwrap());
+        assert!(!a.file.exists());
         // the compressed file gone and the original put back: kept
         let moved = gz.with_extension("away");
         std::fs::rename(&gz, &moved).unwrap();
@@ -5921,6 +5930,62 @@ mod tests {
         drop(Store::open(&d, true).unwrap());
         assert!(!a.file.exists());
         same_as_full(&Store::open(&d, false).unwrap());
+    }
+
+    /// One event in a compressed file is read without the rest of the file
+    /// (it is compressed in blocks): not even a re-sent event, checked
+    /// before its signature, can make the writer decompress a whole file.
+    #[test]
+    fn one_compressed_event_is_read_without_the_rest_of_its_file() {
+        let mut s = indexed_store("compress-blocks");
+        let d = s.dir.clone();
+        s.archive(100).unwrap().unwrap();
+        Store::prepare_compressed(&d).unwrap();
+        s.compress_archive().unwrap();
+        let list = d.join(crate::events::ARCHIVE).join(crate::events::LIST);
+        let good = std::fs::read_to_string(&list).unwrap();
+        let m: serde_json::Value = serde_json::from_str(&good).unwrap();
+        let gz = d
+            .join(crate::events::ARCHIVE)
+            .join(m["segments"][0]["file"].as_str().unwrap());
+        let blocks = m["segments"][0]["blocks"].as_array().unwrap().clone();
+        assert!(blocks.len() > 10, "{blocks:?}");
+        // a block table that does not fit the file is refused
+        let last = blocks.last().unwrap().as_u64().unwrap();
+        for bad in [
+            good.replace(&format!(",{last}]"), "]"),
+            good.replace("\"blocks\":[0,", "\"blocks\":[1,"),
+            good.replace("\"blocks\":[0,", "\"blocks\":["),
+        ] {
+            assert_ne!(bad, good);
+            std::fs::write(&list, &bad).unwrap();
+            let e = Store::open(&d, false).err().unwrap();
+            assert!(e.contains(crate::events::LIST), "{e}");
+        }
+        std::fs::write(&list, &good).unwrap();
+        // the first block destroyed: later events are still read
+        let mut z = std::fs::read(&gz).unwrap();
+        let second = blocks[1].as_u64().unwrap() as usize;
+        for b in &mut z[10..second - 8] {
+            *b = 0;
+        }
+        std::fs::write(&gz, &z).unwrap();
+        let r = Store::open(&d, false).unwrap();
+        assert!(r.read_record(0).is_err());
+        let i = (0..r.ledger.size())
+            .rev()
+            .find(|&i| {
+                r.read_record(i)
+                    .is_ok_and(|x| x.event.host_id == "h0" && x.event.seq_no == 200)
+            })
+            .unwrap();
+        assert!(r.read_record(i).is_ok());
+        drop(r);
+        // and an exact re-send of it is known, not taken for a replay
+        assert_eq!(
+            s.submit(&of_host(0, 200), false).unwrap(),
+            Outcome::AlreadyLogged
+        );
     }
 
     /// A reader part-way through the archived files while they are
@@ -5976,7 +6041,26 @@ mod tests {
             assert_eq!(Store::prepare_compressed(&d).unwrap(), 1);
             assert_eq!(gunzip(&gz), original);
         }
+        let mut junk = std::fs::read(&gz).unwrap();
+        junk.extend_from_slice(b"junk");
+        std::fs::write(&gz, junk).unwrap();
+        assert_eq!(Store::prepare_compressed(&d).unwrap(), 1);
+        assert_eq!(gunzip(&gz), original);
         s.compress_archive().unwrap();
+        let committed = std::fs::read(&gz).unwrap();
+        // more after it, which zcat would show: refused
+        let mut more = committed.clone();
+        more.extend(gzip(b"{\"not\":\"logged\"}\n"));
+        let mut junk = committed.clone();
+        junk.extend_from_slice(b"junk");
+        for bad in [more, junk] {
+            std::fs::write(&gz, bad).unwrap();
+            let e = s.events_from(0, |_, _| {}).unwrap_err();
+            assert!(e.contains(".gz"), "{e}");
+            assert!(!Store::open(&d, false).unwrap().verify().problems.is_empty());
+        }
+        std::fs::write(&gz, &committed).unwrap();
+        same_as_full(&s);
         // one event changed
         let text = String::from_utf8(original.clone()).unwrap();
         let first = text.lines().next().unwrap();
@@ -5999,7 +6083,7 @@ mod tests {
         let e = s.events_from(0, |_, _| {}).unwrap_err();
         assert!(e.contains("is not the file that was archived"), "{e}");
         // put right
-        std::fs::write(&gz, gzip(&original)).unwrap();
+        std::fs::write(&gz, &committed).unwrap();
         same_as_full(&s);
         let r = Store::open(&d, false).unwrap();
         assert!(r.verify().problems.is_empty(), "{:?}", r.verify().problems);

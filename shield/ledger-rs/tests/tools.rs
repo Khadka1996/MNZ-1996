@@ -1563,7 +1563,7 @@ fn archived_files_are_compressed() {
     assert!(!archive.join(&name).exists());
     let mut back = Vec::new();
     std::io::Read::read_to_end(
-        &mut flate2::read::GzDecoder::new(
+        &mut flate2::read::MultiGzDecoder::new(
             fs::File::open(archive.join(format!("{name}.gz"))).unwrap(),
         ),
         &mut back,

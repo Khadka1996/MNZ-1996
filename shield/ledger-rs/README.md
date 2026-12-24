@@ -221,27 +221,30 @@ socket).
 
 **Compressing archived files.** `mnz-ledger compress-archive --store DIR`
 replaces each archived file with a gzip copy (`events-FIRST-LAST.jsonl.gz`,
-which `zcat` reads). The copy is made beside the original and decompressed
+which `zcat` reads), compressed in blocks of 256 KiB of events, one gzip
+member each; the list of archived files says where each block starts. The copy is made beside the original and decompressed
 again to check it holds the same bytes; this slow part needs no lock, so
 `mnz-ingest` keeps taking events. The writer then checks the copy once
 more, switches the list of archived files to it (the commit point) and
 removes the original. It also works while `mnz-ingest` runs (admin
-socket). At 1 million events, after archiving all but 65,536: 3.7 s to make
-the copy, then 0.37 s in the writer; 356 MB became 8.2 MB. Those are the
+socket). At 1 million events, after archiving all but 65,536: 3.5 s to make
+the copy, then 0.4 s in the writer; 356 MB became 8.6 MB. Those are the
 benchmark's synthetic events, which repeat far more than real logs, so
 expect much less on real logs.
 
 - Proofs, `verify-store` and every read work as before. An event in a
   compressed file is checked against its leaf when read, like any other.
-- Reading one event decompresses its file up to that event: a proof of the
-  first archived event took 0.4 ms, of the last of 934,464 in one file
-  269 ms. Reading them in order is not slowed down.
+- Reading one event decompresses only its block and its line: a proof of
+  the first archived event took 0.5 ms, of the last of 934,464 in one file
+  0.7 ms. So a re-sent event, which is compared with the logged one before
+  its signature is checked, never makes the writer decompress a whole file.
 - A compressed file is never decompressed past the length its events had
   (and one byte), so a file that decompresses to more is refused without
-  filling memory or disk.
+  filling memory or disk; anything after the last block (more gzip data,
+  which `zcat` would show, or other bytes) is refused too.
 - A crash while compressing is safe: before the list changes the original
   is read; after, the writer removes the original when it opens, but only
-  while the compressed copy is there.
+  if the compressed copy holds the same bytes; otherwise both are kept.
 
 Not yet done: deleting old events (only archiving).
 

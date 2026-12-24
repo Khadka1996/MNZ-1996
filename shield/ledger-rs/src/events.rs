@@ -25,6 +25,10 @@
 //! original is removed. The writer, opening, removes an original whose
 //! compressed copy the list names. A compressed file is never read past
 //! the length its events had, so a swollen one cannot fill memory or disk.
+//! It is compressed in blocks ([`BLOCK`] bytes of events each, one gzip
+//! member each, which `zcat` reads as one file), and the list says where
+//! each block starts, so reading one event decompresses at most its block
+//! and its line, never the whole file. Nothing may follow the last block.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -43,6 +47,8 @@ pub(crate) const ARCHIVE: &str = "archive";
 pub(crate) const LIST: &str = "archived.json";
 /// The extension of a compressed archived file.
 const GZ: &str = ".gz";
+/// Bytes of events in each compressed block.
+const BLOCK: u64 = if cfg!(test) { 4096 } else { 256 << 10 };
 
 /// `archive/archived.json`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -77,6 +83,9 @@ struct Segment {
     from: u64,
     to: u64,
     file: String,
+    /// Compressed: where each block starts in the file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    blocks: Vec<u64>,
 }
 
 impl Segment {
@@ -117,9 +126,15 @@ impl Segment {
             }
             return Ok(Some((path, Box::new(file))));
         }
-        let mut r = flate2::read::GzDecoder::new(file).take(self.len() + 1);
+        // from the block `at` is in; List::load checked the table fits
+        let k = (at / BLOCK).min(self.blocks.len() as u64 - 1);
+        let start = k * BLOCK;
+        file.seek(SeekFrom::Start(self.blocks[k as usize]))
+            .map_err(err)?;
+        let mut r = flate2::read::MultiGzDecoder::new(std::io::BufReader::new(file))
+            .take(self.len() - start + 1);
         // a shorter file then reads as nothing, which callers refuse
-        std::io::copy(&mut r.by_ref().take(at), &mut std::io::sink()).map_err(err)?;
+        std::io::copy(&mut r.by_ref().take(at - start), &mut std::io::sink()).map_err(err)?;
         Ok(Some((path, Box::new(r))))
     }
 
@@ -170,6 +185,16 @@ impl List {
             let name = Segment::name(s.first, s.end);
             if s.file != name && s.file != format!("{name}{GZ}") {
                 return Err(bad(format!("{} is not the name of its events", s.file)));
+            }
+            let blocks_fit = if s.compressed() {
+                s.blocks.len() as u64 == s.len().div_ceil(BLOCK)
+                    && s.blocks.first() == Some(&0)
+                    && s.blocks.windows(2).all(|w| w[0] < w[1])
+            } else {
+                s.blocks.is_empty()
+            };
+            if !blocks_fit {
+                return Err(bad(format!("{}: the blocks do not fit its events", s.file)));
             }
             (first, from) = (s.end, s.to);
         }
@@ -229,7 +254,12 @@ impl EventFiles {
         for s in l.segments.iter().filter(|s| s.compressed()) {
             let gz = dir.join(ARCHIVE).join(&s.file);
             let original = gz.with_extension("");
-            if gz.exists() && original.exists() {
+            // only while the copy holds the same events: else keep both
+            let same = || {
+                let mut src = File::open(&original).ok()?;
+                blocks_of(&mut src, &original, &gz).ok().flatten()
+            };
+            if gz.exists() && original.exists() && same().is_some() {
                 std::fs::remove_file(&original)
                     .map_err(|e| format!("{}: {e}", original.display()))?;
                 sync_parent(&original);
@@ -418,6 +448,7 @@ impl EventFiles {
             from: base,
             to: cut,
             file: name,
+            blocks: Vec::new(),
         });
         l.moving = true;
         l.save(&self.dir)?;
@@ -451,18 +482,19 @@ impl EventFiles {
             }
             let mut src =
                 File::open(&original).map_err(|e| format!("{}: {e}", original.display()))?;
-            if !same_bytes(&mut src, &original, &gz)? {
+            let Some(blocks) = blocks_of(&mut src, &original, &gz)? else {
                 return Err(format!(
                     "{}: not the same as {}: run compress-archive again",
                     gz.display(),
                     original.display()
                 ));
-            }
+            };
             before += s.len();
             after += std::fs::metadata(&gz)
                 .map_err(|e| format!("{}: {e}", gz.display()))?
                 .len();
             l.segments[i].file.push_str(GZ);
+            l.segments[i].blocks = blocks;
             l.save(&self.dir)?;
             std::fs::remove_file(&original).map_err(|e| format!("{}: {e}", original.display()))?;
             sync_parent(&original);
@@ -501,7 +533,7 @@ pub(crate) fn prepare_compressed(dir: &Path) -> Result<usize, String> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(err(&original, e)),
         };
-        if gz.exists() && same_bytes(&mut src, &original, &gz)? {
+        if gz.exists() && blocks_of(&mut src, &original, &gz)?.is_some() {
             ready += 1;
             continue;
         }
@@ -514,14 +546,23 @@ pub(crate) fn prepare_compressed(dir: &Path) -> Result<usize, String> {
             .map_err(|e| err(&tmp, e))?;
         let perms = src.metadata().map_err(|e| err(&original, e))?.permissions();
         out.set_permissions(perms).map_err(|e| err(&tmp, e))?;
-        let mut z = flate2::write::GzEncoder::new(out, flate2::Compression::default());
-        std::io::copy(&mut src, &mut z).map_err(|e| err(&tmp, e))?;
-        let mut out = z.finish().map_err(|e| err(&tmp, e))?;
-        out.flush()
-            .and_then(|_| out.sync_all())
-            .map_err(|e| err(&tmp, e))?;
+        let mut out = std::io::BufWriter::new(out);
+        let mut buf = vec![0u8; BLOCK as usize];
+        loop {
+            let n = read_full(&mut src, &mut buf).map_err(|e| err(&original, e))?;
+            if n == 0 {
+                break;
+            }
+            // (an encoder writes a member even when dropped unused)
+            let mut z = flate2::write::GzEncoder::new(&mut out, flate2::Compression::default());
+            z.write_all(&buf[..n])
+                .and_then(|_| z.finish().map(drop))
+                .map_err(|e| err(&tmp, e))?;
+        }
+        let out = out.into_inner().map_err(|e| err(&tmp, e.into_error()))?;
+        out.sync_all().map_err(|e| err(&tmp, e))?;
         drop(out);
-        if !same_bytes(&mut src, &original, &tmp)? {
+        if blocks_of(&mut src, &original, &tmp)?.is_none() {
             return Err(format!(
                 "{}: the compressed copy did not decompress to the same bytes",
                 tmp.display()
@@ -534,27 +575,35 @@ pub(crate) fn prepare_compressed(dir: &Path) -> Result<usize, String> {
     Ok(ready)
 }
 
-/// Whether `gz` decompresses to exactly the bytes of `src` (read from its
-/// start), reading neither further than `src`'s length and one byte.
-fn same_bytes(src: &mut File, path: &Path, gz: &Path) -> Result<bool, String> {
+/// Where each block starts in `gz`, if it holds exactly the bytes of `src`
+/// (read from its start) as [`BLOCK`]-byte blocks, one gzip member each,
+/// and nothing after them. Never decompresses more than a block and one
+/// byte at a time.
+fn blocks_of(src: &mut File, path: &Path, gz: &Path) -> Result<Option<Vec<u64>>, String> {
+    use std::io::BufRead;
     let err = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
     src.seek(SeekFrom::Start(0)).map_err(|e| err(path, e))?;
-    let len = src.metadata().map_err(|e| err(path, e))?.len();
-    let file = File::open(gz).map_err(|e| err(gz, e))?;
-    let mut z = flate2::read::GzDecoder::new(file).take(len + 1);
-    let (mut a, mut b) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+    let mut z = std::io::BufReader::new(File::open(gz).map_err(|e| err(gz, e))?);
+    let (mut a, mut b) = (vec![0u8; BLOCK as usize], vec![0u8; BLOCK as usize + 1]);
+    let mut blocks = Vec::new();
     loop {
         let n = read_full(src, &mut a).map_err(|e| err(path, e))?;
-        let m = match read_full(&mut z, &mut b[..n.max(1)]) {
-            Ok(m) => m,
-            // not gzip, or damaged
-            Err(_) => return Ok(false),
-        };
-        if n != m || a[..n] != b[..n] {
-            return Ok(false);
-        }
         if n == 0 {
-            return Ok(true);
+            // nothing may follow the last block
+            let end = z.fill_buf().map_err(|e| err(gz, e))?.is_empty();
+            return Ok((end && !blocks.is_empty()).then_some(blocks));
+        }
+        blocks.push(z.stream_position().map_err(|e| err(gz, e))?);
+        // one member, decoded to its end (its checksum checked)
+        let m = match read_full(
+            &mut flate2::bufread::GzDecoder::new(&mut z),
+            &mut b[..n + 1],
+        ) {
+            Ok(m) => m,
+            Err(_) => return Ok(None), // not gzip, or damaged
+        };
+        if a[..n] != b[..m] {
+            return Ok(None);
         }
     }
 }
