@@ -140,6 +140,21 @@ pub struct Exported {
     pub unchecked: Vec<String>,
 }
 
+/// A name taken from a record, safe to print: anything but letters,
+/// digits, ASCII punctuation and spaces (control characters, terminal
+/// escapes, bidirectional overrides) is written as `\u{..}`.
+fn shown(k: &str) -> String {
+    k.chars()
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' || c.is_alphanumeric() {
+                c.to_string()
+            } else {
+                format!("\\u{{{:x}}}", u32::from(c))
+            }
+        })
+        .collect()
+}
+
 /// JSON read refusing an object with a key twice, at any depth: readers
 /// differ on which of the two counts, so what a person reads in the file
 /// could differ from what is checked.
@@ -192,7 +207,10 @@ impl<'de> serde::de::Visitor<'de> for StrictVisitor {
         while let Some(k) = a.next_key::<String>()? {
             let Strict(v) = a.next_value()?;
             if m.contains_key(&k) {
-                return Err(serde::de::Error::custom(format!("{k} is given twice")));
+                return Err(serde::de::Error::custom(format!(
+                    "{} is given twice",
+                    shown(&k)
+                )));
             }
             m.insert(k, v);
         }
@@ -217,7 +235,7 @@ pub fn parse_record(t: &str) -> Result<Exported, String> {
     let mut f: std::collections::BTreeMap<String, Value> = Default::default();
     let mut put = |k: &str, val: Value| -> Result<(), String> {
         if f.insert(k.replace('.', "_"), val).is_some() {
-            return Err(format!("{k} is given twice"));
+            return Err(format!("{} is given twice", shown(k)));
         }
         Ok(())
     };
@@ -302,8 +320,11 @@ pub fn parse_record(t: &str) -> Result<Exported, String> {
     for (names, want) in derived {
         for name in names {
             if let Some(v) = f.get(*name) {
-                if num(name, v).ok() != want {
-                    return Err(format!("{name} does not match the event"));
+                // it must read as a number, and be the one the event has
+                // (an event whose time has none in nanoseconds has none)
+                match (num(name, v), want) {
+                    (Ok(got), Some(w)) if got == w => {}
+                    _ => return Err(format!("{name} does not match the event")),
                 }
             }
         }
@@ -371,7 +392,7 @@ pub fn parse_record(t: &str) -> Result<Exported, String> {
     let mut unchecked = Vec::new();
     for k in f.keys().filter(|k| !ours.contains(k)) {
         if k.starts_with("mnz_") {
-            return Err(format!("{k}: not a field MNZ writes"));
+            return Err(format!("{}: not a field MNZ writes", shown(k)));
         }
         unchecked.push(k.clone());
     }
@@ -390,15 +411,15 @@ fn one_value(k: &str, v: Option<&Value>, int_ok: bool) -> Result<Value, String> 
     let o = v
         .and_then(Value::as_object)
         .filter(|o| o.len() == 1)
-        .ok_or_else(|| format!("{k}: not one value"))?;
+        .ok_or_else(|| format!("{}: not one value", shown(k)))?;
     match o.iter().next() {
         Some((t, Value::String(x))) if t == "stringValue" => Ok(Value::String(x.clone())),
         Some((t, Value::String(x))) if t == "intValue" && int_ok => {
             crate::c2sp::decimal(x.as_bytes())
                 .map(Value::from)
-                .ok_or_else(|| format!("{k}: not a whole number"))
+                .ok_or_else(|| format!("{}: not a whole number", shown(k)))
         }
-        _ => Err(format!("{k}: not text or a whole number")),
+        _ => Err(format!("{}: not text or a whole number", shown(k))),
     }
 }
 
@@ -455,7 +476,11 @@ pub fn check_record(b: &Bundle, r: &Exported) -> Result<Vec<String>, String> {
     if !r.unchecked.is_empty() {
         notes.push(format!(
             "not checked (the SIEM's own fields): {}",
-            r.unchecked.join(", ")
+            r.unchecked
+                .iter()
+                .map(|k| shown(k))
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
     Ok(notes)
@@ -1194,6 +1219,57 @@ mod tests {
         assert!(parse_record(&f.to_string())
             .unwrap_err()
             .contains("together"));
+    }
+
+    #[test]
+    fn a_time_the_event_cannot_have_is_refused_however_written() {
+        let mut e = ev();
+        e.agent_time = u64::MAX / 1_000_000_000 + 1;
+        for bad in [json!("garbage"), json!(null), json!(-1), json!("")] {
+            let mut x = log_record(0, &e, None);
+            x["timeUnixNano"] = bad.clone();
+            assert!(parse_record(&x.to_string()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn names_from_a_record_are_printed_escaped() {
+        let evil = "x\u{1b}[2J\u{202e}\r\n";
+        let mut f = flat(&ev(), 9);
+        f[evil] = json!("y");
+        let notes = check_record(
+            &crate::bundle::sample_bundle(false),
+            &Exported {
+                unchecked: parse_record(&f.to_string()).unwrap().unchecked,
+                ..{
+                    let b = crate::bundle::sample_bundle(false);
+                    let inc = b.inclusion.clone().unwrap();
+                    exp(inc.index as u64, inc.event.as_ref().unwrap().into())
+                }
+            },
+        )
+        .unwrap();
+        let clean = |t: &str| !t.chars().any(|c| c.is_control() || c == '\u{202e}');
+        assert!(notes.iter().all(|n| clean(n)), "{notes:?}");
+        // and in errors
+        for name in [format!("mnz_{evil}"), format!("a_{evil}")] {
+            let mut f = flat(&ev(), 9);
+            f[&name] = json!("y");
+            f[&name.replacen('_', ".", 1)] = json!("z"); // given twice
+            let err = parse_record(&f.to_string()).unwrap_err();
+            assert!(clean(&err), "{err:?}");
+        }
+        let mut r = log_record(9, &ev(), None);
+        r["attributes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"key": evil, "value": {"boolValue": true}}));
+        let err = parse_record(&r.to_string()).unwrap_err();
+        assert!(clean(&err), "{err:?}");
+        // a key twice in the JSON text itself
+        let k = serde_json::to_string(evil).unwrap();
+        let err = parse_record(&format!("{{{k}:1,{k}:2}}")).unwrap_err();
+        assert!(clean(&err), "{err:?}");
     }
 
     #[test]
