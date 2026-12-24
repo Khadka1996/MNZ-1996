@@ -409,3 +409,118 @@ fn a_bad_rules_file_is_refused_before_anything_is_looked_at() {
     assert_eq!(code, 2);
     let _ = fs::remove_dir_all(&s.dir);
 }
+
+/// Alerts written to a file for an agent to sign into the log: each once,
+/// kept until it could be written, and never matched again by the rule
+/// that raised it.
+#[test]
+fn alerts_are_logged_once_and_do_not_feed_their_own_rules() {
+    let s = Setup::new("log");
+    let rules = s.dir.join("rules.json");
+    fs::write(
+        &rules,
+        r#"{"version":1,"rules":[{"name":"guessing","match":{"contains":"Failed password"}}]}"#,
+    )
+    .unwrap();
+    // the agent that signs the alerts: a host like any other
+    let ops = s.dir.join("ops.json");
+    let key = ok(
+        AGENT,
+        &[
+            "init",
+            "--state",
+            p(&ops),
+            "--tenant",
+            "acme",
+            "--host",
+            "alerts",
+        ],
+        "",
+    );
+    ok(
+        LEDGER,
+        &[
+            "register-host",
+            "--store",
+            p(&s.store),
+            "--tenant",
+            "acme",
+            "--host",
+            "alerts",
+            "--key",
+            key.trim(),
+        ],
+        "",
+    );
+    // a file in a folder that is not there yet cannot be written
+    let file = s.dir.join("out").join("alerts.jsonl");
+    let mut args = QUIET.to_vec();
+    args.extend_from_slice(&["--rules", p(&rules), "--log", p(&file)]);
+    // the rules start from now
+    let (a, code, err) = s.alerts(&args);
+    assert_eq!((a.len(), code), (0, 0), "{err}");
+    assert!(!file.exists());
+
+    s.log("Failed password for root\n", true);
+    let (a, code, err) = s.alerts(&args);
+    assert_eq!(kinds(&a), ["seen rule"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("kept for the next try"), "{err}");
+    // nothing new, but the alert is still owed to the file
+    let (a, code, _) = s.alerts(&args);
+    assert_eq!((a.len(), code), (0, 1));
+    fs::create_dir(s.dir.join("out")).unwrap();
+    let (a, code, err) = s.alerts(&args);
+    assert_eq!((a.len(), code), (0, 0), "{err}");
+    let text = fs::read_to_string(&file).unwrap();
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(kinds(&lines), ["seen rule"]);
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    s.alerts(&args);
+    assert_eq!(fs::read_to_string(&file).unwrap(), text, "written once");
+
+    // signed into the log, the alert holds "Failed password" too
+    let out = ok(
+        AGENT,
+        &[
+            "run",
+            "--state",
+            p(&ops),
+            "--file",
+            p(&file),
+            "--type",
+            "alert",
+            "--severity",
+            "warn",
+        ],
+        "",
+    );
+    assert!(out.contains("Failed password"));
+    ok(
+        LEDGER,
+        &["append", "--store", p(&s.store), "--require-auth"],
+        &out,
+    );
+    let (a, code, err) = s.alerts(&args);
+    assert_eq!((a.len(), code), (0, 0), "{a:?} {err}");
+
+    // the file is there from the start, for the agent to follow
+    let early = s.dir.join("early.jsonl");
+    let mut args = QUIET.to_vec();
+    args.extend_from_slice(&["--log", p(&early)]);
+    let (a, code, err) = s.alerts(&args);
+    assert_eq!((a.len(), code), (0, 0), "{err}");
+    assert_eq!(fs::read_to_string(&early).unwrap(), "");
+    assert_eq!(
+        fs::metadata(&early).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let _ = fs::remove_dir_all(&s.dir);
+}

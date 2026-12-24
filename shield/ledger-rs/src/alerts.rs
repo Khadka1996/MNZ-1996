@@ -47,6 +47,9 @@ pub struct State {
     /// Alerts not yet taken by the delivery program, oldest first.
     #[serde(default)]
     pub outbox: Vec<Value>,
+    /// Alerts not yet written to the `--log` file, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub log_outbox: Vec<Value>,
     /// Events already searched by the detection rules.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub events_seen: Option<u64>,
@@ -97,6 +100,37 @@ pub struct Observed<'a> {
     pub anomalies: &'a [SeqAnomaly],
     /// Free bytes on the store's disk, where the system can say.
     pub free: Option<u64>,
+}
+
+/// Make the `--log` file if it is not there, readable by its owner only
+/// (alerts carry what they matched), and check it is a plain file.
+pub fn prepare_alerts_log(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
+    // not a link put in its place: alerts may run as root (whoever can
+    // swap files in that folder can replace the file anyway)
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{}: not a plain file", path.display()));
+    }
+    Ok(())
+}
+
+/// Write one alert to the `--log` file, as one line made durable at once,
+/// for an agent to sign into the log (`mnz-agent run --file FILE --type
+/// alert`).
+pub fn log_alert(path: &Path, alert: &Value) -> Result<(), String> {
+    prepare_alerts_log(path)?;
+    crate::fsutil::append_line(path, &alert.to_string())
 }
 
 /// A tenant and host as one part of a key, unambiguous whatever the names
@@ -296,6 +330,28 @@ pub fn unreadable(state: &mut State, now: u64, error: &str) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_alerts_file_is_a_plain_file_of_its_owner() {
+        let d = crate::fsutil::test_dir("alerts-log");
+        let f = d.join("alerts.jsonl");
+        log_alert(&f, &json!({"alert": "seen"})).unwrap();
+        log_alert(&f, &json!({"alert": "raised"})).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            "{\"alert\":\"seen\"}\n{\"alert\":\"raised\"}\n"
+        );
+        // a link put in its place is not followed: alerts may run as root
+        let other = d.join("other");
+        std::fs::write(&other, "").unwrap();
+        let link = d.join("link.jsonl");
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        assert!(log_alert(&link, &json!({}))
+            .unwrap_err()
+            .contains("not a plain file"));
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     const OFF: Limits = Limits {
         max_silence: 0,

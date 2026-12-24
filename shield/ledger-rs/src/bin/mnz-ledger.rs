@@ -13,9 +13,9 @@
 //!   mnz-ledger verify-store  --store DIR
 //!   mnz-ledger silence       --store DIR --max-silence SECS [--now UNIX]
 //!   mnz-ledger clock         --store DIR [--max-skew SECS] [--max-delay SECS]
-//!   mnz-ledger alerts        --store DIR [--state FILE] [--exec PROGRAM] [--every SECS]
-//!                            [--max-silence SECS] [--min-free-mb N] [--now UNIX]
-//!                            [--rules FILE [--rules-from now|start]]
+//!   mnz-ledger alerts        --store DIR [--state FILE] [--exec PROGRAM] [--log FILE]
+//!                            [--every SECS] [--max-silence SECS] [--min-free-mb N]
+//!                            [--now UNIX] [--rules FILE [--rules-from now|start]]
 //!   mnz-ledger decoy-new     --store DIR --kind KIND --label TEXT [--value TEXT]
 //!   mnz-ledger decoys        --store DIR
 //!   mnz-ledger decoy-touches --store DIR
@@ -85,9 +85,9 @@ USAGE:
   mnz-ledger verify-store  --store DIR
   mnz-ledger silence       --store DIR --max-silence SECS [--now UNIX]
   mnz-ledger clock         --store DIR [--max-skew SECS] [--max-delay SECS]
-  mnz-ledger alerts        --store DIR [--state FILE] [--exec PROGRAM] [--every SECS]
-                           [--max-silence SECS] [--min-free-mb N] [--now UNIX]
-                           [--rules FILE [--rules-from now|start]]
+  mnz-ledger alerts        --store DIR [--state FILE] [--exec PROGRAM] [--log FILE]
+                           [--every SECS] [--max-silence SECS] [--min-free-mb N]
+                           [--now UNIX] [--rules FILE [--rules-from now|start]]
   mnz-ledger decoy-new     --store DIR --kind KIND --label TEXT [--value TEXT]
                            (KIND: api-key, cloud-key, db-record, admin-user, config-file)
   mnz-ledger decoys        --store DIR
@@ -137,6 +137,7 @@ fn main() {
             "keep",
             "state",
             "exec",
+            "log",
             "every",
             "min-free-mb",
             "rules",
@@ -767,6 +768,10 @@ fn alerts_cmd(a: &Args, dir: &Path) {
     if exec == Some("") {
         die(2, "--exec: a program to run");
     }
+    let log = a.get("log").map(PathBuf::from);
+    if a.get("log") == Some("") {
+        die(2, "--log: a file to write the alerts to");
+    }
     let fixed_now = num("now");
     let rules = a
         .get("rules")
@@ -792,6 +797,13 @@ fn alerts_cmd(a: &Args, dir: &Path) {
             st.save(p).unwrap_or_else(|e| die(2, e));
         }
     };
+    if let Some(f) = &log {
+        // there from the start, for the agent that follows it; if it cannot
+        // be made yet, the alerts wait for it
+        if let Err(e) = alerts::prepare_alerts_log(f) {
+            eprintln!("mnz-ledger alerts: {e}");
+        }
+    }
     let mut store = None;
     loop {
         let now = fixed_now.unwrap_or_else(now_secs);
@@ -811,7 +823,25 @@ fn alerts_cmd(a: &Args, dir: &Path) {
         if exec.is_some() {
             st.outbox.extend(new.iter().cloned());
         }
+        if log.is_some() {
+            st.log_outbox.extend(new.iter().cloned());
+        }
         save(&st);
+        if let Some(f) = &log {
+            // in order; a crash between a write and its save writes that
+            // one again: owed alerts are never lost
+            while let Some(x) = st.log_outbox.first() {
+                if let Err(e) = alerts::log_alert(f, x) {
+                    eprintln!(
+                        "mnz-ledger alerts: {e}; {} kept for the next try",
+                        st.log_outbox.len()
+                    );
+                    break;
+                }
+                st.log_outbox.remove(0);
+                save(&st);
+            }
+        }
         if let Some(prog) = exec {
             // in order; each one taken is saved at once, so none goes twice
             while let Some(x) = st.outbox.first() {
@@ -829,7 +859,10 @@ fn alerts_cmd(a: &Args, dir: &Path) {
         let Some(secs) = every else {
             // news that something is over is not a reason to look
             let only_cleared = new.iter().all(|x| x["alert"] == "cleared");
-            let well = st.active.is_empty() && only_cleared && st.outbox.is_empty();
+            let well = st.active.is_empty()
+                && only_cleared
+                && st.outbox.is_empty()
+                && st.log_outbox.is_empty();
             if well {
                 eprintln!("mnz-ledger alerts: nothing to report");
             }

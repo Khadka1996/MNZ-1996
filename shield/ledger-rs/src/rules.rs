@@ -156,6 +156,11 @@ impl Rule {
         {
             return false;
         }
+        // an alert logged holds what it matched: only a rule naming its
+        // type looks at it, or the rule would fire on its own alert
+        if m.event_type.is_none() && is_alert(&e.event_type) {
+            return false;
+        }
         if let Some(s) = &m.severity_at_least {
             let at_least = match (severity_rank(&e.severity), severity_rank(s)) {
                 (Some(got), Some(want)) => got <= want,
@@ -204,6 +209,12 @@ fn shorten(s: &str, max: usize) -> String {
         cut -= 1;
     }
     format!("{}…", &s[..cut])
+}
+
+/// An event that is an alert logged (`mnz-ledger alerts --log`, signed by
+/// an agent run with `--type alert`): of type `alert` or `alert.*`.
+pub fn is_alert(event_type: &str) -> bool {
+    event_type == "alert" || event_type.starts_with("alert.")
 }
 
 impl Rules {
@@ -420,6 +431,35 @@ mod tests {
         assert!(at("a/b", "c", 2).is_empty()); // two of three for "a/b" + "c"
         assert!(at("a", "b/c", 3).is_empty());
         assert_eq!(at("a/b", "c", 4).len(), 1);
+    }
+
+    /// An alert logged (`mnz-ledger alerts --log`, signed by an agent)
+    /// holds what it matched: the rule would fire on it again, and again.
+    #[test]
+    fn alerts_in_the_log_are_matched_only_by_rules_for_them() {
+        let r = Rules::parse(
+            r#"{"version":1,"rules":[
+                {"name":"new-user","match":{"contains":"new user: name="}},
+                {"name":"any-alert","match":{"type":"alert"}}]}"#,
+        )
+        .unwrap();
+        let mut w = BTreeMap::new();
+        let names = |out: Vec<Value>| -> Vec<String> {
+            out.iter()
+                .map(|a| a["rule"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let line = r#"{"alert":"seen","rule":"new-user","payload":"new user: name=eve"}"#;
+        assert_eq!(
+            names(r.event(&mut w, 0, &ev("ops", "alert", "warn", line, 1), 1)),
+            ["any-alert"]
+        );
+        assert!(r
+            .event(&mut w, 1, &ev("ops", "alert.seen", "warn", line, 1), 1)
+            .is_empty());
+        // only alerts: other types that start the same are logs like any
+        let other = ev("web-1", "alerting.log", "info", "new user: name=eve", 1);
+        assert_eq!(names(r.event(&mut w, 2, &other, 1)), ["new-user"]);
     }
 
     #[test]

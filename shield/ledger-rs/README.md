@@ -403,9 +403,30 @@ watching; without it, one look, and the exit status is 1 while anything
 is wrong or still owed to the program, 0 otherwise (2 for a usage error).
 0 turns off `--max-silence` or `--min-free-mb`.
 
-Alerts are not written into the log themselves (the log's writer may be
-another process); the conditions they report are, and `verify-store`
-still lists every gap.
+#### Alerts into the log
+
+`--log FILE` also writes each alert to a file, one JSON line each, made
+durable before the next; an agent signs them into the log like any other
+lines, so the record of what was raised cannot later be taken out
+unnoticed:
+
+```sh
+mnz-agent init --state alerts-agent.json --tenant acme --host alerts   # register it like any host
+mnz-ledger alerts --store log/ --state alerts.json --log alerts.jsonl --every 60 &
+mnz-agent run --state alerts-agent.json --file alerts.jsonl --type alert --severity warn \
+  --follow --heartbeat 60 | mnz-send ...   # or | mnz-ledger append
+```
+
+`alerts` makes the file when it starts, so start it before the agent
+that follows it. The file is readable by its owner only (alerts carry what
+they matched), and a link put in its place is refused. An alert that cannot be
+written (a full disk is one) waits in the state file and is written later,
+in order; the exit status is 1 meanwhile. After a crash between a write
+and the state's save, that one alert may be written twice. `alerts` does
+not write into the store itself: its writer (`mnz-ingest`) is another
+process. The agent's `--type alert` matters: a rule's alert carries what it
+matched, so rules pass over events of type `alert` (or `alert.*`) unless
+their `match.type` names it, or a rule would fire on its own alerts.
 
 #### Detection rules
 
