@@ -141,3 +141,23 @@ Rejected: zstd, which compresses better but needs C (`zstd-sys`) or a young
 pure-Rust port, and xz, for the same reason. Writing our own deflate was not
 considered; it is exactly the kind of format code the policy says to take
 from a maintained library.
+
+## Decision record: client certificates issued by mnz-ingest (2026-12-25)
+
+Hosts join with a one-time token and `mnz-ingest` issues their short-lived
+client certificates from an intermediate CA, renewing them over the
+connection. Making and reading X.509 certificates is format code next to
+cryptography, so it is taken from maintained libraries, never written here:
+**rcgen** (0.14, rustls project) builds and signs the certificates with
+aws-lc-rs, the provider already used for TLS (Tier A, decision record of
+2026-12-06); **x509-cert** and **der** (RustCrypto, already used for
+timestamp anchors) read the intermediate's name and constraints; every
+certificate the server issues is checked by **rustls-webpki**, both by the
+server at start and by the hosts. The proof that a host holds its key is an
+ECDSA P-256 signature checked by rustls-webpki's aws-lc-rs verifier.
+
+No new crates: rcgen and `time` were already in the tree for the tests,
+x509-cert and der for anchors. They become optional dependencies of the
+`net` feature. rcgen's CSR parser was not taken, because it needs
+`x509-parser` and the crates under it, none of them in the tree; the host
+sends its raw public key with a signature instead.

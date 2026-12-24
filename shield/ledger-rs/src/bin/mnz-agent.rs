@@ -4,6 +4,8 @@
 //!                    [--tpm [--tpm-pcrs LIST] [--tpm-tcti TCTI]]
 //!   mnz-agent seal   --state FILE [--tpm-pcrs LIST] [--tpm-tcti TCTI]
 //!   mnz-agent pubkey --state FILE
+//!   mnz-agent join   --token TOKEN|- --connect HOST:PORT --server-name NAME --dir DIR
+//!                    [--state FILE] [--timeout SECS]
 //!   mnz-agent run    --state FILE SOURCE [--follow] [--heartbeat SECS]
 //!                    [--epoch-events N] [--type T]
 //!
@@ -35,6 +37,16 @@
 //! now: after a firmware or boot change the agent must be enrolled again.
 //! The TPM is used through the tpm2-tools programs; `--tpm-tcti` says how
 //! they reach it (TPM2TOOLS_TCTI; default: the kernel's /dev/tpmrm0).
+//!
+//! `join` enrols this host with a one-time token from `mnz-ledger
+//! join-token`: it makes the agent key (`--state`, default DIR/agent.json,
+//! unless that file exists already: then its key is enrolled) and a TLS key,
+//! both on this machine, and gets a client certificate for the TLS key from
+//! mnz-ingest's join address. The server must show the CA the token names.
+//! It writes DIR/ca.pem and DIR/client.pem (the TLS key and certificate,
+//! readable by this user only), which mnz-send then uses and renews.
+//! `--token -` reads the token from stdin, keeping it out of the process
+//! list.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -65,6 +77,8 @@ USAGE:
                    [--tpm [--tpm-pcrs LIST] [--tpm-tcti TCTI]]
   mnz-agent seal   --state FILE [--tpm-pcrs LIST] [--tpm-tcti TCTI]
   mnz-agent pubkey --state FILE
+  mnz-agent join   --token TOKEN|- --connect HOST:PORT --server-name NAME --dir DIR
+                   [--state FILE] [--timeout SECS]
   mnz-agent run    --state FILE SOURCE [--follow] [--heartbeat SECS]
                    [--epoch-events N] [--type T]
 
@@ -108,6 +122,11 @@ fn main() {
             "syslog-idle",
             "tpm-pcrs",
             "tpm-tcti",
+            "token",
+            "connect",
+            "server-name",
+            "dir",
+            "timeout",
         ],
         &["follow", "journal", "allow-remote", "tpm"],
     )
@@ -115,6 +134,9 @@ fn main() {
     if a.command.is_empty() || a.command == "help" {
         eprint!("{USAGE}");
         exit(2);
+    }
+    if a.command == "join" {
+        return join(&a);
     }
     let state = Path::new(a.req("state").unwrap_or_else(|e| die(2, e))).to_path_buf();
     match a.command.as_str() {
@@ -146,6 +168,90 @@ fn main() {
         "run" => run(&a, &state),
         other => die(2, format!("unknown command '{other}'\n\n{USAGE}")),
     }
+}
+
+#[cfg(not(feature = "net"))]
+fn join(_: &Args) {
+    die(2, "join needs mnz-agent built with the `net` feature")
+}
+
+/// `join`: enrol this host and get its client certificate.
+#[cfg(feature = "net")]
+fn join(a: &Args) {
+    use mnz1996_ledger::enroll::Token;
+    let req = |n: &str| {
+        a.req(n)
+            .unwrap_or_else(|e| die(2, format!("{e}\n\n{USAGE}")))
+    };
+    let token = match req("token") {
+        // from stdin: out of the process list
+        "-" => {
+            let mut line = String::new();
+            std::io::stdin()
+                .lock()
+                .take(4096)
+                .read_line(&mut line)
+                .unwrap_or_else(|e| die(2, format!("reading the token: {e}")));
+            line
+        }
+        t => t.to_string(),
+    };
+    let token = Token::parse(&token).unwrap_or_else(|e| die(2, e));
+    let (connect, server_name) = (req("connect"), req("server-name"));
+    let dir = Path::new(req("dir"));
+    let timeout = a
+        .u64_opt("timeout")
+        .unwrap_or_else(|e| die(2, e))
+        .unwrap_or(30)
+        .max(1);
+    let state = a
+        .get("state")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| dir.join("agent.json"));
+    let (ca_file, client_file) = (dir.join("ca.pem"), dir.join("client.pem"));
+    if client_file.exists() {
+        die(
+            2,
+            format!(
+                "{} exists already: this host has joined (give another --dir to join again)",
+                client_file.display()
+            ),
+        );
+    }
+    std::fs::create_dir_all(dir).unwrap_or_else(|e| die(2, format!("{}: {e}", dir.display())));
+    let pk = if state.exists() {
+        Agent::open(&state)
+            .unwrap_or_else(|e| die(2, e))
+            .public_key()
+    } else {
+        Agent::init(&state, &token.tenant, &token.host).unwrap_or_else(|e| die(2, e))
+    };
+    let joined = mnz1996_ledger::net::join(
+        &token,
+        connect,
+        server_name,
+        &pk,
+        Duration::from_secs(timeout),
+    )
+    .unwrap_or_else(|e| die(1, e));
+    mnz1996_ledger::enroll::write_atomic(&ca_file, joined.ca_pem.as_bytes(), false)
+        .unwrap_or_else(|e| die(2, e));
+    mnz1996_ledger::enroll::write_atomic(&client_file, joined.client_pem.as_bytes(), true)
+        .unwrap_or_else(|e| die(2, e));
+    note(format!(
+        "joined as {}/{}: agent key {}, client certificate in {}",
+        token.tenant,
+        token.host,
+        to_hex(&pk),
+        client_file.display()
+    ));
+    note(format!(
+        "now: mnz-agent run --state {} SOURCE --heartbeat 60 | mnz-send --connect INGEST-ADDR --server-name {server_name} --ca {} --cert {} --key {}",
+        state.display(),
+        ca_file.display(),
+        client_file.display(),
+        client_file.display()
+    ));
 }
 
 /// `--tpm-pcrs` and `--tpm-tcti`.

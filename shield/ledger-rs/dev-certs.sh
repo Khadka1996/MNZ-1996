@@ -6,6 +6,7 @@
 #   ./dev-certs.sh DIR ca                          # CA (10 years)
 #   ./dev-certs.sh DIR server NAME                 # server cert for DNS NAME (90 days)
 #   ./dev-certs.sh DIR client TENANT HOST          # client cert for HOST.TENANT.mnz (1 day)
+#   ./dev-certs.sh DIR intermediate                # issuing CA for mnz-ingest (1 year, .mnz only)
 #   ./dev-certs.sh DIR crl                         # (re)issue DIR/crl.pem (valid 7 days)
 #   ./dev-certs.sh DIR revoke HOST                 # revoke DIR/HOST.pem, reissue DIR/crl.pem
 #
@@ -14,6 +15,12 @@
 # sooner, revoke it: mnz-ingest --crl DIR/crl.pem picks up the new CRL within
 # seconds and drops the certificate's open connections. Reissue the CRL
 # before it expires (7 days): mnz-ingest refuses everyone on a stale CRL.
+#
+# Or let mnz-ingest issue and renew client certificates itself: make an
+# intermediate CA here, where the CA key is, and give DIR/issuer.pem and
+# DIR/issuer-key.pem to mnz-ingest (--issuer-cert, --issuer-key). It can
+# sign certificates only for names under .mnz, one level deep. Hosts then
+# join with `mnz-agent join` and a token from `mnz-ledger join-token`.
 set -euo pipefail
 umask 077
 D=$1; shift
@@ -52,6 +59,12 @@ case "${1:-}" in
     openssl x509 -req -in "$D/$host.csr" -CA "$D/ca.pem" -CAkey "$D/ca-key.pem" -CAcreateserial \
       -days 1 -sha256 -out "$D/$host.pem" -extfile <(printf 'subjectAltName=DNS:%s\nextendedKeyUsage=clientAuth\nbasicConstraints=CA:FALSE\n' "$n") 2>/dev/null
     rm -f "$D/$host.csr"; chmod 644 "$D/$host.pem" ;;
+  intermediate)
+    key "$D/issuer-key.pem"
+    openssl req -new -key "$D/issuer-key.pem" -subj "/CN=MNZ-1996 issuing CA" -out "$D/issuer.csr"
+    openssl x509 -req -in "$D/issuer.csr" -CA "$D/ca.pem" -CAkey "$D/ca-key.pem" -CAcreateserial \
+      -days 365 -sha256 -out "$D/issuer.pem" -extfile <(printf 'basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\nnameConstraints=critical,permitted;DNS:mnz\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n') 2>/dev/null
+    rm -f "$D/issuer.csr"; chmod 644 "$D/issuer.pem" ;;
   crl)
     gencrl ;;
   revoke)
@@ -61,5 +74,5 @@ case "${1:-}" in
       -revoke "$D/$host.pem" -crl_reason keyCompromise 2>/dev/null
     gencrl
     echo "revoked $(openssl x509 -in "$D/$host.pem" -noout -serial); $D/crl.pem reissued" ;;
-  *) sed -n '2,17p' "$0"; exit 2 ;;
+  *) sed -n '2,24p' "$0"; exit 2 ;;
 esac

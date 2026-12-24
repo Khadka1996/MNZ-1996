@@ -188,6 +188,10 @@ jobs:
         working-directory: shield/ledger-rs
         run: ./demo-network.sh
 
+      - name: Join demo (one-command join, renewal, used token and revoked host refused)
+        working-directory: shield/ledger-rs
+        run: ./demo-join.sh
+
       - name: Gossip demo (3 witnesses; split view convicted; 2-of-3 policy)
         working-directory: shield/ledger-rs
         run: ./demo-gossip.sh

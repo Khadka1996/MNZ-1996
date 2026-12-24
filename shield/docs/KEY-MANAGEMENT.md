@@ -21,8 +21,8 @@
 | Checkpoint signing, Ed25519 half | 0600 seed file, **or generated inside a PKCS#11 token** (`mnz-ledger init --pkcs11-*`), non-extractable |
 | Checkpoint signing, ML-DSA half | 0600 seed file (PKCS#11 v3.2 ML-DSA not yet testable in CI) |
 | Witness keys | 0600 seed file, **or inside a PKCS#11 token** (`mnz-witness init --pkcs11-*`) |
-| Agent forward-secure key | built as designed (ratchet, old seeds overwritten); not in a TPM yet |
-| Agent identity cert | issued by your CA; `dev-certs.sh` makes 1-day client certs; **CRL revocation** live in `mnz-ingest --crl` |
+| Agent forward-secure key | built as designed (ratchet, old seeds overwritten); the seed can be sealed by the TPM (`mnz-agent init --tpm`) |
+| Agent identity cert | issued by your CA (`dev-certs.sh` makes 1-day client certs), **or by `mnz-ingest`** from an intermediate CA name-constrained to `.mnz` (the root stays offline): the host makes its key, joins with a one-time token (`mnz-agent join`), and `mnz-send` renews the certificate before it expires; **CRL revocation** live in `mnz-ingest --crl` |
 | Agent enrolment | **revocable** in the ledger (`mnz-ledger revoke-host`); re-enrolment needs a new key |
 | Checkpoint key rotation | **built**: `mnz-ledger rotate-key` (see below); witnesses and `mnz-verify` follow it |
 | Root key, threshold signing, scheduled (90-day) rotation | not built yet |

@@ -35,6 +35,8 @@ pub mod cli;
 #[cfg(feature = "tools")]
 pub mod decoy;
 #[cfg(feature = "tools")]
+pub mod enroll;
+#[cfg(feature = "tools")]
 mod events;
 #[cfg(feature = "tools")]
 pub(crate) mod fsutil;
@@ -42,6 +44,8 @@ pub(crate) mod fsutil;
 pub mod gossipnet;
 #[cfg(any(feature = "tools", kani))]
 pub mod http1;
+#[cfg(feature = "net")]
+pub mod issuer;
 #[cfg(feature = "tools")]
 pub mod keys;
 #[cfg(feature = "tools")]

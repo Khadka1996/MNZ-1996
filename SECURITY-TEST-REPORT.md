@@ -205,6 +205,14 @@ tests and `demo-network.sh` (in CI).
 | Pass off a SIEM record as another event, or against a bundle of another log | **Refused**: the index must match the proved one, and only a bundle that verifies under the auditor's trust policy can vouch for a record |
 | Roll the log back, or swap it, under a running export | **Refused**: the export keeps the leaf of the last event sent and stops when the log is shorter or holds another event there (`a_log_that_lost_or_changed_exported_events_is_refused`) |
 | Impersonate the Collector over https | **Nothing sent**: its certificate must chain to the CA given with `--ca` (`over_https_the_collector_is_checked_against_the_given_ca`) |
+| Use a join token twice, or after it expired, or for another host | **Refused**: a token is used up before anything else happens, and is bound to one tenant and host (`a_host_joins_once_with_a_token_and_its_events_are_accepted`, `a_token_is_only_for_its_host_its_server_and_a_new_agent_key`, `enroll::tests`) |
+| Stand in for the join server (a stolen token sent to the wrong place) | **Nothing sent**: the host accepts only a server whose certificate chains to the CA its token names, for the name it asked for (`a_token_is_only_for_its_host_its_server_and_a_new_agent_key`) |
+| Get a certificate for a key one does not hold (join or renewal) | **Refused**: the request must be signed by that key, for that purpose (`renewal_requests_are_checked`, `issuer::tests`) |
+| A join server that answers with a certificate for another key | **Refused** by the host (`a_host_refuses_a_certificate_for_another_key`) |
+| Renew the certificate of a revoked host, or renew again and again on one connection | **Refused** (`a_revoked_host_is_refused_renewal`, `a_host_renews_with_a_new_key_and_loses_no_event`) |
+| Renew a certificate that names several hosts | **Refused** (`only_a_certificate_for_one_host_is_renewed`) |
+| Give mnz-ingest an intermediate that may issue outside `.mnz`, has the wrong key, comes from another root or issues too long-lived certificates | **Refused at start** (`an_unsuitable_intermediate_stops_the_server_at_start`, `issuer::tests`) |
+| Revoke the intermediate in the root's CRL | **Its hosts are cut off** without a restart, and a server will not start with it (`with_a_crl_the_intermediate_is_checked_and_its_hosts_still_join`) |
 | Stolen agent key after `revoke-host` | **Rejected**, signed or unsigned; the revocation is a checkpointed log event |
 | Re-enrol a revoked host with its old (stolen) key | **Refused**: an agent key can be enrolled only once |
 
@@ -341,7 +349,7 @@ today. It is adopted as the acceptance checklist for the ingest API
 | CI & CD: code review, no self-approval | Not yet | Single maintainer; needs branch protection + second reviewer |
 | Monitoring, IDS, alerting | Partly | Rejected events logged as evidence; silent-host and log-truncation detection; no alerting service yet |
 | Secrets management (rotation, HSM) | Partly | No secrets in repo (gitleaks); log/witness Ed25519 keys can live in a PKCS#11 HSM; PIN never on the command line; log-key rotation built (manual, no schedule) |
-| Zero trust (mTLS, request signing) | **Yes** (ingest) | mTLS with per-host certificates and CRL revocation; every event signed by the agent; checkpoints signed (hybrid PQ) |
+| Zero trust (mTLS, request signing) | **Yes** (ingest) | mTLS with per-host certificates (made by your CA, or issued and renewed by `mnz-ingest` from an intermediate limited to `.mnz`, for keys the hosts prove they hold) and CRL revocation; every event signed by the agent; checkpoints signed (hybrid PQ) |
 
 ## 5. What is NOT covered (honest limits)
 

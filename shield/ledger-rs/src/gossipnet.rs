@@ -198,7 +198,7 @@ pub fn serve(
     ));
     {
         let (tls, log, every) = (tls.clone(), log.clone(), cfg.reload_interval);
-        std::thread::spawn(move || reloader(files, tls, every, move |m| log(m)));
+        std::thread::spawn(move || reloader(files, tls, every, false, move |m| log(m)));
     }
     if let Some(r) = ready {
         let _ = r.send(addr);

@@ -59,6 +59,13 @@ der = { version = "0.7", features = ["alloc", "oid", "derive"], optional = true 
 spki = { version = "0.7", optional = true }
 cmpv2 = { version = "0.2", optional = true }
 pki-types = { package = "rustls-pki-types", version = "1", features = ["std"], optional = true }
+# Only for network ingest (feature `net`): the short-lived client
+# certificates mnz-ingest issues to joining hosts from an intermediate CA.
+# rcgen makes them (aws-lc-rs signs); x509-cert reads the intermediate's name
+# and constraints. All were already in the tree (rcgen and time for the
+# tests, x509-cert and der for anchors): no new crates (DEPENDENCY-POLICY.md).
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"], optional = true }
+time = { version = "0.3", default-features = false, optional = true }
 
 [dev-dependencies]
 # Test-only: parses the pinned Wycheproof vectors (tests/wycheproof.rs). Same
@@ -80,7 +87,7 @@ bundle = ["dep:serde", "dep:serde_json"]
 # mnz-ledger (persistent store), mnz-witness, mnz-agent.
 tools = ["bundle", "dep:getrandom", "dep:zeroize", "dep:rustix", "dep:flate2"]
 # mnz-ingest (mTLS server) and mnz-send (mTLS client).
-net = ["tools", "dep:rustls", "dep:webpki", "dep:rustix"]
+net = ["tools", "dep:rustls", "dep:webpki", "dep:rustix", "dep:rcgen", "dep:time", "dep:x509-cert", "dep:der", "webpki/aws-lc-rs"]
 # Log and witness Ed25519 keys inside a PKCS#11 token (HSM).
 hsm = ["tools", "dep:cryptoki"]
 # RFC 3161 timestamp anchors: requested and stored by mnz-anchor, checked

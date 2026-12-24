@@ -4,6 +4,7 @@
 //!   mnz-ledger pubkey        --store DIR
 //!   mnz-ledger register-host --store DIR --tenant T --host H --key HEX
 //!   mnz-ledger revoke-host   --store DIR --tenant T --host H --reason TEXT
+//!   mnz-ledger join-token    --store DIR --tenant T --host H --ca ROOT.pem [--minutes N]
 //!   mnz-ledger rotate-key    --store DIR [--pkcs11-module LIB --pkcs11-token LABEL --pkcs11-key NEW-LABEL]
 //!   mnz-ledger append        --store DIR [--require-auth] [--checkpoint-every N]   (stdin: JSON lines)
 //!   mnz-ledger checkpoint    --store DIR
@@ -86,6 +87,7 @@ use mnz1996_ledger::admin::{self, AdminPkcs11, AdminReply, AdminRequest};
 use mnz1996_ledger::alerts::{self, free_bytes, Limits, Observed, State, MAX_SEEN_PER_ROUND};
 use mnz1996_ledger::cli::Args;
 use mnz1996_ledger::decoy::Kind;
+use mnz1996_ledger::enroll;
 use mnz1996_ledger::metrics;
 use mnz1996_ledger::otlp;
 use mnz1996_ledger::rules::Rules;
@@ -98,6 +100,7 @@ USAGE:
   mnz-ledger pubkey        --store DIR
   mnz-ledger register-host --store DIR --tenant T --host H --key HEX
   mnz-ledger revoke-host   --store DIR --tenant T --host H --reason TEXT
+  mnz-ledger join-token    --store DIR --tenant T --host H --ca ROOT.pem [--minutes N]
   mnz-ledger rotate-key    --store DIR [--pkcs11-module LIB --pkcs11-token LABEL --pkcs11-key NEW-LABEL]
   mnz-ledger append        --store DIR [--require-auth] [--checkpoint-every N]  (JSON lines on stdin)
   mnz-ledger checkpoint    --store DIR
@@ -179,6 +182,7 @@ fn main() {
             "ca",
             "client-cert",
             "client-key",
+            "minutes",
         ],
         &["require-auth"],
     )
@@ -216,6 +220,7 @@ fn main() {
             );
         }
         "pubkey" => print_pubkey(&Store::open(dir, false).unwrap_or_else(|e| die(2, e))),
+        "join-token" => join_token(dir, &a),
         "revoke-host" => run_admin(
             dir,
             AdminRequest::RevokeHost {
@@ -524,17 +529,67 @@ fn print_pubkey(s: &Store) {
 /// A write command: through the running mnz-ingest's admin socket if there
 /// is one, else on the store directly.
 fn run_admin(dir: &Path, req: AdminRequest) {
+    finish(admin_reply(dir, req));
+}
+
+fn admin_reply(dir: &Path, req: AdminRequest) -> AdminReply {
     #[cfg(unix)]
     match admin::send(dir, &req, std::time::Duration::from_secs(600)) {
         Ok(Some(r)) => {
             eprintln!("(applied by the running mnz-ingest)");
-            return finish(r);
+            return r;
         }
         Ok(None) => {}
         Err(e) => die(2, e),
     }
     let mut s = open_to_write(dir);
-    finish(admin::apply(&mut s, &req));
+    admin::apply(&mut s, &req)
+}
+
+/// `join-token`: a one-time token for a host to join with, naming the CA
+/// (the first certificate of `--ca`) the host must find the server under.
+fn join_token(dir: &Path, a: &Args) {
+    let tenant = a.req("tenant").unwrap_or_else(|e| die(2, e));
+    let host = a.req("host").unwrap_or_else(|e| die(2, e));
+    let ca_file = a.req("ca").unwrap_or_else(|e| die(2, e));
+    // the CA first: a bad file must not cost a token
+    let pem =
+        std::fs::read_to_string(ca_file).unwrap_or_else(|e| die(2, format!("{ca_file}: {e}")));
+    let ca = enroll::ca_pin(&pem).unwrap_or_else(|e| die(2, format!("{ca_file}: {e}")));
+    let minutes = a
+        .u64_opt("minutes")
+        .unwrap_or_else(|e| die(2, e))
+        .unwrap_or(enroll::DEFAULT_TOKEN_MINUTES);
+    let r = admin_reply(
+        dir,
+        AdminRequest::JoinToken {
+            tenant: tenant.into(),
+            host: host.into(),
+            minutes,
+        },
+    );
+    if !r.ok {
+        die(1, r.message);
+    }
+    let secret = r
+        .output
+        .as_ref()
+        .and_then(|o| o.get("secret"))
+        .and_then(|v| v.as_str())
+        .and_then(|h| mnz1996_ledger::bundle::from_hex(h).ok())
+        .and_then(|v| <[u8; 32]>::try_from(v).ok())
+        .unwrap_or_else(|| die(2, "no token in the reply"));
+    let t = enroll::Token {
+        tenant: tenant.into(),
+        host: host.into(),
+        secret,
+        ca,
+    };
+    println!("{}", t.encode());
+    eprintln!("{}", r.message);
+    eprintln!(
+        "on the host: mnz-agent join --token TOKEN --connect JOIN-ADDR --server-name NAME --dir DIR"
+    );
 }
 
 fn finish(r: AdminReply) {

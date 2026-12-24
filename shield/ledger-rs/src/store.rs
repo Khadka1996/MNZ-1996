@@ -2494,6 +2494,13 @@ impl Store {
         self.append_ledger_event(EV_HOST_REVOKED, "warn", &p)
     }
 
+    /// Is `tenant`/`host` enrolled now (registered, and not revoked since)?
+    pub fn is_enrolled(&self, tenant: &str, host: &str) -> bool {
+        self.tracker
+            .hosts
+            .contains_key(&(tenant.to_string(), host.to_string()))
+    }
+
     /// Hosts whose enrolment is revoked.
     pub fn revoked_hosts(&self) -> Vec<(String, String)> {
         let mut v: Vec<_> = self.tracker.revoked.iter().cloned().collect();

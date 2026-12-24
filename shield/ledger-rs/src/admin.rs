@@ -58,6 +58,13 @@ pub enum AdminRequest {
     /// Put the compressed copies of archived files (made beforehand by
     /// [`Store::prepare_compressed`], outside the writer) in their place.
     CompressArchive {},
+    /// A one-time token for a host that is not enrolled to join with (see
+    /// [`crate::enroll`]). The reply's output holds its secret.
+    JoinToken {
+        tenant: String,
+        host: String,
+        minutes: u64,
+    },
 }
 
 /// Where to generate the new log key inside a PKCS#11 token.
@@ -113,6 +120,30 @@ pub fn pubkey_json(s: &Store) -> serde_json::Value {
 /// Apply one command to a store opened for writing.
 pub fn apply(s: &mut Store, req: &AdminRequest) -> AdminReply {
     match req {
+        AdminRequest::JoinToken {
+            tenant,
+            host,
+            minutes,
+        } => {
+            if s.is_enrolled(tenant, host) {
+                return AdminReply::fail(format!(
+                    "{tenant}/{host} is already enrolled; revoke it first (revoke-host) to join it again"
+                ));
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            match crate::enroll::new_token(s.dir(), tenant, host, *minutes, now) {
+                Ok((secret, expires)) => AdminReply::ok(
+                    format!(
+                        "join token for {tenant}/{host}: works once, until {expires} (Unix time)"
+                    ),
+                    Some(serde_json::json!({ "secret": to_hex(&secret), "expires": expires })),
+                ),
+                Err(e) => AdminReply::fail(e),
+            }
+        }
         AdminRequest::RegisterHost { tenant, host, key } => {
             match s.register_host(tenant, host, key) {
                 Ok(()) => AdminReply::ok(format!("registered {tenant}/{host}"), None),

@@ -53,7 +53,16 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, Server
 use rustls::{StreamOwned, ALL_VERSIONS};
 use serde::{Deserialize, Serialize};
 
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use crate::bundle::{from_hex, to_hex};
+use crate::enroll::Token;
 use crate::fsutil::read_secret;
+use crate::issuer::{
+    cert_pem, check_proof, new_host_key, prove, public_key_of, CertIssuer, JOIN_CONTEXT,
+    RENEW_CONTEXT,
+};
 use crate::store::{Outcome, Store, Submission, MAX_LINE};
 use crate::timed::Timed;
 
@@ -151,20 +160,36 @@ pub struct TlsState {
     generation: u64,
 }
 
-fn client_verifier(files: &TlsFiles, crls: bool) -> Result<Arc<dyn ClientCertVerifier>, String> {
+fn client_verifier(
+    files: &TlsFiles,
+    crls: bool,
+    issuing: bool,
+) -> Result<Arc<dyn ClientCertVerifier>, String> {
     let mut b =
         WebPkiClientVerifier::builder_with_provider(Arc::new(roots(&files.ca)?), provider());
     if let (Some(crl), true) = (&files.crl, crls) {
         // a stale CRL is an error, not "not revoked": fail closed
         b = b.with_crls(load_crls(crl)?).enforce_revocation_expiration();
+        if issuing {
+            // the certificates this server issues have no CRL: they last a
+            // day, and a revoked host is refused renewal. The intermediate
+            // itself is still checked against the root's CRL.
+            b = b.allow_unknown_revocation_status();
+        }
     }
     b.build().map_err(|e| format!("client verifier: {e}"))
 }
 
 /// Load the server's TLS material.
 pub fn load_server_tls(files: &TlsFiles) -> Result<TlsState, String> {
-    let verifier = client_verifier(files, true)?;
-    let lifetime = client_verifier(files, false)?;
+    load_server_tls_for(files, false)
+}
+
+/// [`load_server_tls`]; `issuing`: this server issues client certificates
+/// from an intermediate CA (see [`Issuing`]).
+pub(crate) fn load_server_tls_for(files: &TlsFiles, issuing: bool) -> Result<TlsState, String> {
+    let verifier = client_verifier(files, true, issuing)?;
+    let lifetime = client_verifier(files, false, issuing)?;
     let cfg = ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&tls13_only())
         .map_err(|e| e.to_string())?
@@ -279,14 +304,7 @@ pub fn https_request(
 
 // ------------------------------- identity -------------------------------
 
-fn dns_label_ok(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 63
-        && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !s.starts_with('-')
-        && !s.ends_with('-')
-}
+use crate::enroll::dns_label_ok;
 
 /// The DNS name a client certificate must carry to send events for
 /// `tenant`/`host`: `HOST.TENANT.mnz`. `None` if they are not DNS-safe
@@ -323,6 +341,10 @@ pub struct Reply {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap: Option<(u64, u64)>,
+    /// a new certificate (PEM, then its CA chain): the answer to a join
+    /// ("joined") or a renewal ("renewed")
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert: Option<String>,
 }
 
 impl Reply {
@@ -337,6 +359,7 @@ impl Reply {
             result: result.into(),
             reason,
             gap,
+            cert: None,
         }
     }
 }
@@ -367,6 +390,121 @@ pub(crate) fn read_line_bounded(
     String::from_utf8(buf)
         .map(Some)
         .map_err(|_| std::io::Error::other("line is not UTF-8"))
+}
+
+/// A connected host asks for a new certificate for a new key, made on the
+/// host: `tls_key` is its public key (uncompressed P-256, hex), `proof` a
+/// signature with it (hex) over [`RENEW_CONTEXT`] and `tls_key`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RenewRequest {
+    /// "renew"
+    pub op: String,
+    pub tls_key: String,
+    pub proof: String,
+}
+
+/// A host joins: the tenant, host and secret of its token, the agent key to
+/// enrol, and a new TLS key made on the host with a proof that the host
+/// holds it: a signature (hex) over [`JOIN_CONTEXT`], tenant, host,
+/// agent key and TLS key.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct JoinRequest {
+    /// "join"
+    pub op: String,
+    pub tenant: String,
+    pub host: String,
+    pub secret: String,
+    pub agent_key: String,
+    pub tls_key: String,
+    pub proof: String,
+}
+
+impl std::fmt::Debug for JoinRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinRequest")
+            .field("op", &self.op)
+            .field("tenant", &self.tenant)
+            .field("host", &self.host)
+            .field("secret", &"(hidden)")
+            .field("agent_key", &self.agent_key)
+            .field("tls_key", &self.tls_key)
+            .finish_non_exhaustive()
+    }
+}
+
+impl JoinRequest {
+    /// The request for `token`, enrolling `agent_key`, with the TLS key
+    /// `key` (`public` is its public key).
+    pub fn new(
+        token: &Token,
+        agent_key: &[u8; 32],
+        key: &rcgen::KeyPair,
+        public: &[u8; 65],
+    ) -> Result<JoinRequest, String> {
+        let (agent_key, tls_key) = (to_hex(agent_key), to_hex(public));
+        let proof = to_hex(&prove(
+            key,
+            JOIN_CONTEXT,
+            &[&token.tenant, &token.host, &agent_key, &tls_key],
+        )?);
+        Ok(JoinRequest {
+            op: "join".into(),
+            tenant: token.tenant.clone(),
+            host: token.host.clone(),
+            secret: to_hex(&token.secret),
+            agent_key,
+            tls_key,
+            proof,
+        })
+    }
+}
+
+/// Longest join request line.
+const MAX_JOIN_LINE: usize = 16 * 1024;
+
+fn hex_exact<const N: usize>(what: &str, h: &str) -> Result<[u8; N], String> {
+    from_hex(h)
+        .ok()
+        .and_then(|v| v.try_into().ok())
+        .ok_or_else(|| format!("{what}: {N} bytes in hex expected"))
+}
+
+fn hex_proof(h: &str) -> Result<Vec<u8>, String> {
+    match from_hex(h) {
+        Ok(v) if !v.is_empty() && v.len() <= 80 => Ok(v),
+        _ => Err("proof: a signature in hex expected".into()),
+    }
+}
+
+/// `HOST.TENANT.mnz` back to (tenant, host); `None` for anything that is
+/// not exactly that.
+fn identity_of(name: &str) -> Option<(String, String)> {
+    let (h, rest) = name.split_once('.')?;
+    let (t, _) = rest.split_once('.')?;
+    (identity_name(t, h)? == name).then(|| (t.to_string(), h.to_string()))
+}
+
+/// `s` with control characters escaped, for the log: what strangers send
+/// must not move the operator's terminal.
+fn printable(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_control() {
+                format!("\\u{{{:x}}}", c as u32)
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 // --------------------------------- server ---------------------------------
@@ -505,6 +643,24 @@ enum Work {
         crate::admin::AdminRequest,
         mpsc::Sender<crate::admin::AdminReply>,
     ),
+    /// something else to do with the store, between events (a join, the
+    /// check before a renewal)
+    Call(StoreCall),
+}
+
+type StoreCall = Box<dyn FnOnce(&mut Store) + Send>;
+
+/// Run `f` on the store in the writer, and wait for its answer.
+fn on_store<T: Send + 'static>(
+    jobs: &mpsc::Sender<Work>,
+    f: impl FnOnce(&mut Store) -> T + Send + 'static,
+) -> Result<T, String> {
+    let (tx, rx) = mpsc::channel();
+    jobs.send(Work::Call(Box::new(move |s: &mut Store| {
+        let _ = tx.send(f(s));
+    })))
+    .map_err(|_| "ledger writer stopped")?;
+    rx.recv().map_err(|_| "ledger writer stopped".to_string())
 }
 
 /// Whether the writer should sign a checkpoint now: `since` events arrived
@@ -566,6 +722,10 @@ fn writer(mut store: Store, jobs: mpsc::Receiver<Work>, cfg: IngestConfig, log: 
                         r.message.lines().next().unwrap_or("")
                     ));
                     let _ = reply.send(r);
+                }
+                Work::Call(f) => {
+                    since += commit(&mut store, &mut pending, &log);
+                    f(&mut store);
                 }
                 Work::Event(j) => {
                     if pending.is_empty() && store.begin_batch().is_err() {
@@ -918,6 +1078,7 @@ fn hang_up(w: &mut impl Write, why: String) -> Result<(), String> {
         result: "closed".into(),
         reason: Some(why.clone()),
         gap: None,
+        cert: None,
     };
     let _ = write_reply(w, &closed);
     Err(format!("closed: {why}"))
@@ -932,6 +1093,7 @@ pub(crate) fn current(tls: &SharedTls) -> Arc<TlsState> {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // one connection's whole context
 fn handle(
     tcp: TcpStream,
     waiting: WaitingSlot,
@@ -939,6 +1101,8 @@ fn handle(
     jobs: mpsc::Sender<Work>,
     hosts: &Arc<Hosts>,
     cfg: &IngestConfig,
+    issuer: Option<&CertIssuer>,
+    log: &dyn Fn(&str),
 ) -> Result<(), String> {
     let tcp = Timed::new(tcp, cfg.handshake_timeout);
     let at_start = current(&tls);
@@ -964,14 +1128,20 @@ fn handle(
             return hang_up(&mut s, e);
         }
     }
-    let slot = match hosts.enter(&cert_names(&peer)?, cfg) {
+    let names = cert_names(&peer)?;
+    let slot = match hosts.enter(&names, cfg) {
         Ok(slot) => slot,
         Err(e) => return hang_up(&mut s, e),
     };
+    log(&format!(
+        "connected: {names} (certificate serial {})",
+        crate::issuer::serial_of(&peer).unwrap_or_else(|_| "?".into())
+    ));
     drop(waiting);
     s.sock.idle(cfg.idle_timeout).map_err(|e| e.to_string())?;
     let mut r = BufReader::new(s);
     let mut rejects = 0u64;
+    let mut renewed = false;
     loop {
         let line = match read_line_bounded(&mut r, MAX_LINE) {
             Ok(Some(l)) => l,
@@ -998,6 +1168,35 @@ fn handle(
         // slow the sender down instead of dropping its events (no-op when
         // a token is available)
         std::thread::sleep(slot.take());
+        if let Ok(req) = serde_json::from_str::<RenewRequest>(&line) {
+            let reply = match renew(&req, &peer, issuer, &jobs, renewed) {
+                Ok((name, pem)) => {
+                    renewed = true;
+                    log(&format!("renewed the certificate of {name}"));
+                    Reply {
+                        result: "renewed".into(),
+                        reason: None,
+                        gap: None,
+                        cert: Some(pem),
+                    }
+                }
+                Err(e) => {
+                    log(&format!("renewal refused: {}", printable(&e)));
+                    rejects += 1;
+                    Reply {
+                        result: "rejected".into(),
+                        reason: Some(e),
+                        gap: None,
+                        cert: None,
+                    }
+                }
+            };
+            write_reply(r.get_mut(), &reply)?;
+            if rejects >= cfg.max_rejects {
+                return Err(format!("closed after {rejects} rejected lines"));
+            }
+            continue;
+        }
         let (tx, rx) = mpsc::channel();
         jobs.send(Work::Event(Job {
             line,
@@ -1017,6 +1216,206 @@ fn handle(
     }
 }
 
+/// A connected host's renewal: a certificate for the name its current one
+/// carries, if the host is still enrolled. Returns the name and the new
+/// certificate chain.
+fn renew(
+    req: &RenewRequest,
+    peer: &CertificateDer<'_>,
+    issuer: Option<&CertIssuer>,
+    jobs: &mpsc::Sender<Work>,
+    renewed: bool,
+) -> Result<(String, String), String> {
+    let issuer = issuer.ok_or("this server does not issue certificates")?;
+    if req.op != "renew" {
+        return Err(format!("unknown request '{}'", req.op));
+    }
+    if renewed {
+        return Err("one renewal per connection: connect again with the new certificate".into());
+    }
+    let name = cert_names(peer)?;
+    let (tenant, host) =
+        identity_of(&name).ok_or_else(|| format!("'{name}' is not one HOST.TENANT.mnz name"))?;
+    let key: [u8; 65] = hex_exact("tls_key", &req.tls_key)?;
+    check_proof(
+        &key,
+        RENEW_CONTEXT,
+        &[&req.tls_key],
+        &hex_proof(&req.proof)?,
+    )?;
+    let (t, h) = (tenant.clone(), host.clone());
+    if !on_store(jobs, move |s| s.is_enrolled(&t, &h))? {
+        return Err(format!(
+            "host {tenant}/{host} is not enrolled (revoked?): no new certificate"
+        ));
+    }
+    Ok((name.clone(), issuer.issue(&name, &key)?))
+}
+
+/// A join: check the request, issue the certificate, then (in the writer)
+/// check and use up the token and enrol the agent key. Returns the name and
+/// the certificate chain.
+fn join_request(
+    line: &str,
+    store_dir: &Path,
+    issuer: &CertIssuer,
+    jobs: &mpsc::Sender<Work>,
+) -> Result<(String, String), String> {
+    let req: JoinRequest =
+        serde_json::from_str(line).map_err(|e| format!("bad join request: {e}"))?;
+    if req.op != "join" {
+        return Err(format!("unknown request '{}'", req.op));
+    }
+    let name =
+        identity_name(&req.tenant, &req.host).ok_or("the tenant and host must be DNS-safe")?;
+    let secret: [u8; 32] = hex_exact("secret", &req.secret)?;
+    // a wrong token is refused here, by reading the token file (replaced
+    // atomically by the writer): before a signature is checked or made, and
+    // without the writer, which strangers must not keep busy
+    crate::enroll::check_token(store_dir, &secret, &req.tenant, &req.host, unix_now())?;
+    let key: [u8; 65] = hex_exact("tls_key", &req.tls_key)?;
+    check_proof(
+        &key,
+        JOIN_CONTEXT,
+        &[&req.tenant, &req.host, &req.agent_key, &req.tls_key],
+        &hex_proof(&req.proof)?,
+    )?;
+    // made before the token is used up, never sent unless the join succeeds
+    let pem = issuer.issue(&name, &key)?;
+    let (t, h, a) = (req.tenant, req.host, req.agent_key);
+    on_store(jobs, move |s| -> Result<(), String> {
+        let now = unix_now();
+        crate::enroll::check_token(s.dir(), &secret, &t, &h, now)?;
+        // used up first: a token never works twice, even if what follows fails
+        crate::enroll::use_token(s.dir(), &secret, now)?;
+        s.register_host(&t, &h, &a)
+    })??;
+    Ok((name, pem))
+}
+
+/// The join listener's TLS: a server certificate only (hosts that join
+/// have none yet), and the CA certificates after it, so the host can find
+/// the one its token names. Read for each join, so it follows the files.
+fn join_tls(files: &TlsFiles) -> Result<Arc<ServerConfig>, String> {
+    let mut chain = load_certs(&files.cert)?;
+    for c in load_certs(&files.ca)? {
+        if !chain.contains(&c) {
+            chain.push(c);
+        }
+    }
+    let cfg = ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&tls13_only())
+        .map_err(|e| e.to_string())?
+        .with_no_client_auth()
+        .with_single_cert(chain, load_key(&files.key)?)
+        .map_err(|e| format!("server certificate: {e}"))?;
+    Ok(Arc::new(cfg))
+}
+
+fn handle_join(
+    tcp: TcpStream,
+    files: &TlsFiles,
+    store_dir: &Path,
+    issuer: &CertIssuer,
+    jobs: &mpsc::Sender<Work>,
+    cfg: &IngestConfig,
+) -> Result<String, String> {
+    // one deadline for the whole exchange
+    let tcp = Timed::new(tcp, cfg.handshake_timeout);
+    let conn = ServerConnection::new(join_tls(files)?).map_err(|e| e.to_string())?;
+    let mut s = StreamOwned::new(conn, tcp);
+    while s.conn.is_handshaking() {
+        s.conn
+            .complete_io(&mut s.sock)
+            .map_err(|e| format!("handshake: {e}"))?;
+    }
+    let mut r = BufReader::new(s);
+    let line = read_line_bounded(&mut r, MAX_JOIN_LINE)
+        .map_err(|e| e.to_string())?
+        .ok_or("closed without a request")?;
+    let res = join_request(&line, store_dir, issuer, jobs);
+    let reply = match &res {
+        Ok((_, pem)) => Reply {
+            result: "joined".into(),
+            reason: None,
+            gap: None,
+            cert: Some(pem.clone()),
+        },
+        Err(e) => Reply {
+            result: "rejected".into(),
+            reason: Some(e.clone()),
+            gap: None,
+            cert: None,
+        },
+    };
+    let w = r.get_mut();
+    write_reply(w, &reply)?;
+    w.conn.send_close_notify();
+    let _ = w.flush();
+    res.map(|(name, _)| name)
+}
+
+fn join_loop(
+    listener: TcpListener,
+    files: TlsFiles,
+    store_dir: PathBuf,
+    issuer: Arc<CertIssuer>,
+    jobs: mpsc::Sender<Work>,
+    cfg: IngestConfig,
+    log: Arc<dyn Fn(&str) + Send + Sync>,
+) {
+    let waiting = Arc::new(Waiting::default());
+    for stream in listener.incoming() {
+        let Ok(tcp) = stream else { continue };
+        let Ok(peer_addr) = tcp.peer_addr() else {
+            continue;
+        };
+        let slot = match waiting.enter(peer_addr.ip(), cfg.max_conns) {
+            Ok(slot) => slot,
+            Err(e) => {
+                log(&format!("{peer_addr}: join: {e}"));
+                continue;
+            }
+        };
+        let (files, store_dir, issuer, jobs, cfg, log) = (
+            files.clone(),
+            store_dir.clone(),
+            issuer.clone(),
+            jobs.clone(),
+            cfg.clone(),
+            log.clone(),
+        );
+        std::thread::spawn(move || {
+            let _slot = slot;
+            match handle_join(tcp, &files, &store_dir, &issuer, &jobs, &cfg) {
+                Ok(name) => log(&format!("{peer_addr}: joined: {name}")),
+                Err(e) => log(&format!("{peer_addr}: join refused: {}", printable(&e))),
+            }
+        });
+    }
+}
+
+/// Client certificates the server issues itself, from an intermediate CA
+/// that the root in [`TlsFiles::ca`] signed, name-constrained to `.mnz`.
+#[derive(Clone, Debug)]
+pub struct Issuing {
+    /// the intermediate's certificate and key
+    pub cert: PathBuf,
+    pub key: PathBuf,
+    /// how long issued certificates last (shorter than
+    /// [`IngestConfig::max_cert_validity`])
+    pub lifetime: Duration,
+    /// where hosts join with a token (None: connected hosts renew only)
+    pub join_listen: Option<String>,
+}
+
+/// Where a server listens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bound {
+    pub ingest: SocketAddr,
+    pub join: Option<SocketAddr>,
+}
+
 /// Run the ingest server until the listener fails. Sends the bound address
 /// on `ready` once listening (useful with port 0). The TLS files are loaded
 /// now (an error here is fatal) and reloaded whenever they change.
@@ -1028,10 +1427,52 @@ pub fn serve(
     ready: Option<mpsc::Sender<SocketAddr>>,
     log: impl Fn(&str) + Send + Sync + 'static,
 ) -> Result<(), String> {
-    let tls: SharedTls = Arc::new(RwLock::new(Arc::new(load_server_tls(&files)?)));
+    let ready = ready.map(|tx| {
+        Box::new(move |b: Bound| {
+            let _ = tx.send(b.ingest);
+        }) as Box<dyn FnOnce(Bound) + Send>
+    });
+    serve_with(store, listen, files, None, cfg, ready, log)
+}
+
+/// [`serve`], issuing client certificates too if `issuing` says how:
+/// renewals for connected hosts, and joins on their own address.
+pub fn serve_with(
+    store: Store,
+    listen: &str,
+    files: TlsFiles,
+    issuing: Option<Issuing>,
+    cfg: IngestConfig,
+    ready: Option<Box<dyn FnOnce(Bound) + Send>>,
+    log: impl Fn(&str) + Send + Sync + 'static,
+) -> Result<(), String> {
+    let tls: SharedTls = Arc::new(RwLock::new(Arc::new(load_server_tls_for(
+        &files,
+        issuing.is_some(),
+    )?)));
+    let issuer = match &issuing {
+        None => None,
+        Some(i) => {
+            let st = current(&tls);
+            let max = cfg.max_cert_validity;
+            let check = |chain: &[CertificateDer<'static>]| {
+                if let Some(max) = max {
+                    lifetime_ok(&*st.lifetime, chain, UnixTime::now(), max)?;
+                }
+                still_valid(&*st.verifier, chain)
+            };
+            Some(Arc::new(CertIssuer::load(
+                &i.cert, &i.key, i.lifetime, check,
+            )?))
+        }
+    };
     let listener = TcpListener::bind(listen).map_err(|e| format!("{listen}: {e}"))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    let log = Arc::new(log);
+    let join_listener = match issuing.as_ref().and_then(|i| i.join_listen.as_deref()) {
+        Some(j) => Some(TcpListener::bind(j).map_err(|e| format!("{j}: {e}"))?),
+        None => None,
+    };
+    let log: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(log);
     log(&format!(
         "listening on {addr} (TLS 1.3, client certificates required{})",
         if files.crl.is_some() {
@@ -1042,9 +1483,28 @@ pub fn serve(
     ));
     {
         let (tls, log, every) = (tls.clone(), log.clone(), cfg.reload_interval);
-        std::thread::spawn(move || reloader(files, tls, every, move |m| log(m)));
+        let (files, issuing) = (files.clone(), issuing.is_some());
+        std::thread::spawn(move || reloader(files, tls, every, issuing, move |m| log(m)));
     }
     let (jtx, jrx) = mpsc::channel::<Work>();
+    let mut join = None;
+    if let (Some(jl), Some(issuer)) = (join_listener, &issuer) {
+        let jaddr = jl.local_addr().map_err(|e| e.to_string())?;
+        log(&format!(
+            "hosts join on {jaddr} (TLS 1.3, one-time token; their certificates last {}h and are renewed over the connection)",
+            issuer.lifetime().as_secs() / 3600
+        ));
+        let (files, store_dir, issuer, jobs, cfg, log) = (
+            files.clone(),
+            store.dir().to_path_buf(),
+            issuer.clone(),
+            jtx.clone(),
+            cfg.clone(),
+            log.clone(),
+        );
+        std::thread::spawn(move || join_loop(jl, files, store_dir, issuer, jobs, cfg, log));
+        join = Some(jaddr);
+    }
     #[cfg(unix)]
     {
         let admin = crate::admin::listen(store.dir())?;
@@ -1062,7 +1522,7 @@ pub fn serve(
     }
     // last: whoever waits for this may use the admin socket too
     if let Some(r) = ready {
-        let _ = r.send(addr);
+        r(Bound { ingest: addr, join });
     }
     let waiting = Arc::new(Waiting::default());
     let hosts = Arc::new(Hosts::default());
@@ -1078,16 +1538,18 @@ pub fn serve(
                 continue; // dropping the socket closes it
             }
         };
-        let (tls, jobs, hosts, cfg, log) = (
+        let (tls, jobs, hosts, cfg, log, issuer) = (
             tls.clone(),
             jtx.clone(),
             hosts.clone(),
             cfg.clone(),
             log.clone(),
+            issuer.clone(),
         );
         std::thread::spawn(move || {
-            if let Err(e) = handle(tcp, slot, tls, jobs, &hosts, &cfg) {
-                log(&format!("{peer_addr}: {e}"));
+            let said = |m: &str| log(&format!("{peer_addr}: {m}"));
+            if let Err(e) = handle(tcp, slot, tls, jobs, &hosts, &cfg, issuer.as_deref(), &said) {
+                said(&e);
             }
         });
     }
@@ -1144,7 +1606,13 @@ type ClientStream = BufReader<StreamOwned<ClientConnection, TcpStream>>;
 
 /// Watch the TLS files; on a change, load them and swap them in. A load that
 /// fails keeps the previous material (and says so loudly).
-pub(crate) fn reloader(files: TlsFiles, tls: SharedTls, every: Duration, log: impl Fn(&str)) {
+pub(crate) fn reloader(
+    files: TlsFiles,
+    tls: SharedTls,
+    every: Duration,
+    issuing: bool,
+    log: impl Fn(&str),
+) {
     let mut seen = files.fingerprint();
     loop {
         std::thread::sleep(every.max(Duration::from_millis(50)));
@@ -1153,7 +1621,7 @@ pub(crate) fn reloader(files: TlsFiles, tls: SharedTls, every: Duration, log: im
             continue;
         }
         seen = now;
-        match load_server_tls(&files) {
+        match load_server_tls_for(&files, issuing) {
             Ok(mut st) => {
                 let mut g = match tls.write() {
                     Ok(g) => g,
@@ -1231,6 +1699,21 @@ impl Client {
     /// dropped and the caller should send the line again: it may or may not
     /// be in the ledger, which treats an exact re-send as a no-op.
     pub fn send(&mut self, line: &str) -> Result<Reply, String> {
+        let res = self.exchange(line).and_then(|r| match r.result.as_str() {
+            "accepted" | "already_logged" | "rejected" => Ok(r),
+            other => Err(format!(
+                "server: {other}: {}",
+                r.reason.as_deref().unwrap_or("no reason given")
+            )),
+        });
+        if res.is_err() {
+            self.conn = None;
+        }
+        res
+    }
+
+    /// One line out, one reply back, whatever it says.
+    fn exchange(&mut self, line: &str) -> Result<Reply, String> {
         let res = (|| {
             let c = self.connect()?;
             let w = c.get_mut();
@@ -1241,20 +1724,206 @@ impl Client {
             let text = read_line_bounded(c, MAX_LINE)
                 .map_err(|e| format!("receive: {e}"))?
                 .ok_or("server closed the connection")?;
-            let r: Reply = serde_json::from_str(&text).map_err(|e| format!("bad reply: {e}"))?;
-            match r.result.as_str() {
-                "accepted" | "already_logged" | "rejected" => Ok(r),
-                other => Err(format!(
-                    "server: {other}: {}",
-                    r.reason.as_deref().unwrap_or("no reason given")
-                )),
-            }
+            serde_json::from_str::<Reply>(&text).map_err(|e| format!("bad reply: {e}"))
         })();
         if res.is_err() {
             self.conn = None;
         }
         res
     }
+
+    /// Ask the server for a new certificate, for a new key made here.
+    /// Returns the new key, then the certificate and its CA chain (PEM),
+    /// for one file. The connection keeps its certificate until
+    /// [`Client::set_tls`].
+    pub fn renew(&mut self) -> Result<Zeroizing<String>, String> {
+        let (key, public) = new_host_key()?;
+        let tls_key = to_hex(&public);
+        let proof = to_hex(&prove(&key, RENEW_CONTEXT, &[&tls_key])?);
+        let line = serde_json::to_string(&RenewRequest {
+            op: "renew".into(),
+            tls_key,
+            proof,
+        })
+        .map_err(|e| e.to_string())?;
+        let r = self.exchange(&line)?;
+        match (r.result.as_str(), &r.cert) {
+            ("renewed", Some(pem)) => {
+                if public_key_of(pem)? != public {
+                    return Err("the server sent a certificate for another key".into());
+                }
+                Ok(Zeroizing::new(format!("{}{pem}", key.serialize_pem())))
+            }
+            (other, _) => {
+                if other != "rejected" {
+                    self.conn = None;
+                }
+                Err(format!(
+                    "renewal {other}: {}",
+                    r.reason.as_deref().unwrap_or("no certificate")
+                ))
+            }
+        }
+    }
+
+    /// Use other TLS settings (a renewed certificate) from the next
+    /// connection on; the current one is closed.
+    pub fn set_tls(&mut self, tls: Arc<ClientConfig>) {
+        if let Some(mut c) = self.conn.take() {
+            let s = c.get_mut();
+            s.conn.send_close_notify();
+            let _ = s.flush();
+        }
+        self.tls = tls;
+    }
+}
+
+// ---------------------------------- join -----------------------------------
+
+/// Accepts the server's certificate only if it chains to the CA the join
+/// token names (by SHA-256), which the server shows after its own
+/// certificate. Everything else is rustls-webpki's ordinary server check
+/// against that one CA.
+#[derive(Debug)]
+struct PinnedCa {
+    pin: [u8; 32],
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    found: Mutex<Option<CertificateDer<'static>>>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinnedCa {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp: &[u8],
+        now: UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let general = |m: String| rustls::Error::General(m);
+        let ca = intermediates
+            .iter()
+            .find(|c| Sha256::digest(c.as_ref()).as_slice() == self.pin)
+            .ok_or_else(|| general("the server did not show the CA its join token names".into()))?;
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(ca.clone().into_owned())
+            .map_err(|e| general(e.to_string()))?;
+        let v = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            self.provider.clone(),
+        )
+        .build()
+        .map_err(|e| general(e.to_string()))?;
+        let ok = v.verify_server_cert(end_entity, intermediates, server_name, ocsp, now)?;
+        *self.found.lock().unwrap_or_else(PoisonError::into_inner) = Some(ca.clone().into_owned());
+        Ok(ok)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Send a join request to `connect`, whose certificate must be for
+/// `server_name` and chain to the CA with SHA-256 `ca_pin`. Returns the
+/// server's reply and that CA certificate.
+pub fn send_join(
+    ca_pin: &[u8; 32],
+    connect: &str,
+    server_name: &str,
+    req: &JoinRequest,
+    timeout: Duration,
+) -> Result<(Reply, CertificateDer<'static>), String> {
+    let provider = provider();
+    let pinned = Arc::new(PinnedCa {
+        pin: *ca_pin,
+        provider: provider.clone(),
+        found: Mutex::new(None),
+    });
+    let cfg = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&tls13_only())
+        .map_err(|e| e.to_string())?
+        .dangerous() // not to accept anything: to pin the CA (PinnedCa)
+        .with_custom_certificate_verifier(pinned.clone())
+        .with_no_client_auth();
+    let mut c = Client::new(connect, server_name, Arc::new(cfg), timeout)?;
+    let line = serde_json::to_string(req).map_err(|e| e.to_string())?;
+    let reply = c.exchange(&line)?;
+    let ca = pinned
+        .found
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+        .ok_or("the server's CA was not checked")?;
+    Ok((reply, ca))
+}
+
+/// What a host gets for joining: the CA to check the server against (PEM),
+/// and its new private key, certificate and CA chain, for one file.
+pub struct Joined {
+    pub ca_pem: String,
+    pub client_pem: Zeroizing<String>,
+}
+
+/// Join with `token`: make a TLS key here, enrol `agent_key`, and get a
+/// certificate for the key. The key never leaves this machine.
+pub fn join(
+    token: &Token,
+    connect: &str,
+    server_name: &str,
+    agent_key: &[u8; 32],
+    timeout: Duration,
+) -> Result<Joined, String> {
+    let (key, public) = new_host_key()?;
+    let req = JoinRequest::new(token, agent_key, &key, &public)?;
+    let (reply, ca) = send_join(&token.ca, connect, server_name, &req, timeout)?;
+    let pem = match (reply.result.as_str(), reply.cert) {
+        ("joined", Some(pem)) => pem,
+        (other, _) => {
+            return Err(format!(
+                "join {other}: {}",
+                reply.reason.as_deref().unwrap_or("no certificate")
+            ))
+        }
+    };
+    if public_key_of(&pem)? != public {
+        return Err("the server sent a certificate for another key".into());
+    }
+    Ok(Joined {
+        ca_pem: cert_pem(&ca),
+        client_pem: Zeroizing::new(format!("{}{pem}", key.serialize_pem())),
+    })
 }
 
 #[cfg(test)]
