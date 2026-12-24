@@ -164,9 +164,9 @@ pub fn for_each_line_in(
     path: &Path,
     from: u64,
     max_line: usize,
-    mut f: impl FnMut(u64, &str) -> Result<(), String>,
+    f: impl FnMut(u64, &str) -> Result<(), String>,
 ) -> Result<(u64, usize), String> {
-    use std::io::{BufRead, Seek, SeekFrom};
+    use std::io::{Seek, SeekFrom};
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
     if from > 0 {
         if file.metadata().map_err(err)?.len() < from {
@@ -174,7 +174,20 @@ pub fn for_each_line_in(
         }
         file.seek(SeekFrom::Start(from)).map_err(err)?;
     }
-    let mut r = std::io::BufReader::with_capacity(1 << 16, file);
+    for_each_line_of(file, path, from, max_line, f)
+}
+
+/// [`for_each_line_in`] on a reader already at position `from` (one that
+/// cannot seek: a decompressed file).
+pub fn for_each_line_of(
+    r: impl Read,
+    path: &Path,
+    from: u64,
+    max_line: usize,
+    mut f: impl FnMut(u64, &str) -> Result<(), String>,
+) -> Result<(u64, usize), String> {
+    use std::io::BufRead;
+    let mut r = std::io::BufReader::with_capacity(1 << 16, r);
     let mut buf = Vec::new();
     let (mut offset, mut n) = (from, 0usize);
     loop {
@@ -229,12 +242,24 @@ pub fn for_each_line_in(
 
 /// The complete line starting at byte `offset` (without its newline).
 pub fn read_line_at(path: &Path, offset: u64, max_line: usize) -> Result<String, String> {
-    use std::io::{BufRead, Seek, SeekFrom};
+    use std::io::{Seek, SeekFrom};
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
     let mut f = File::open(path).map_err(err)?;
     f.seek(SeekFrom::Start(offset)).map_err(err)?;
+    read_line_of(f, path, offset, max_line)
+}
+
+/// [`read_line_at`] on a reader already at `offset`.
+pub fn read_line_of(
+    r: impl Read,
+    path: &Path,
+    offset: u64,
+    max_line: usize,
+) -> Result<String, String> {
+    use std::io::BufRead;
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
     let mut buf = Vec::new();
-    std::io::BufReader::new(f)
+    std::io::BufReader::new(r)
         .take(max_line as u64 + 1)
         .read_until(b'\n', &mut buf)
         .map_err(err)?;

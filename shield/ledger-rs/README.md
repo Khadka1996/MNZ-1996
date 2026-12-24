@@ -219,8 +219,31 @@ socket).
 - A crash while archiving is finished or undone the next time the writer
   opens (the list of archived files is the commit point).
 
-Not yet done: deleting old events (only archiving), and compressing the
-archived files.
+**Compressing archived files.** `mnz-ledger compress-archive --store DIR`
+replaces each archived file with a gzip copy (`events-FIRST-LAST.jsonl.gz`,
+which `zcat` reads). The copy is made beside the original and decompressed
+again to check it holds the same bytes; this slow part needs no lock, so
+`mnz-ingest` keeps taking events. The writer then checks the copy once
+more, switches the list of archived files to it (the commit point) and
+removes the original. It also works while `mnz-ingest` runs (admin
+socket). At 1 million events, after archiving all but 65,536: 3.7 s to make
+the copy, then 0.37 s in the writer; 356 MB became 8.2 MB. Those are the
+benchmark's synthetic events, which repeat far more than real logs, so
+expect much less on real logs.
+
+- Proofs, `verify-store` and every read work as before. An event in a
+  compressed file is checked against its leaf when read, like any other.
+- Reading one event decompresses its file up to that event: a proof of the
+  first archived event took 0.4 ms, of the last of 934,464 in one file
+  269 ms. Reading them in order is not slowed down.
+- A compressed file is never decompressed past the length its events had
+  (and one byte), so a file that decompresses to more is refused without
+  filling memory or disk.
+- A crash while compressing is safe: before the list changes the original
+  is read; after, the writer removes the original when it opens, but only
+  while the compressed copy is there.
+
+Not yet done: deleting old events (only archiving).
 
 ## Dependency policy
 
@@ -334,6 +357,7 @@ mnz-ledger alerts  --store log/ --state alerts.json --exec ./notify.sh --every 6
 mnz-ledger revoke-host --store log/ --tenant acme --host web-1 --reason "stolen"
 mnz-ledger rotate-key  --store log/                  # hand the log over to a new key
 mnz-ledger archive     --store log/ --keep 65536     # move older events to log/archive/
+mnz-ledger compress-archive --store log/             # gzip the archived files
 ```
 
 ### `mnz-ledger` — persistent store
@@ -1036,8 +1060,9 @@ networks. That is an operational step; the protocol is ready for it.
   (local, trusted input) does not.
 - The saved index takes about 88 bytes per event on disk, and
   `verify-store` reads the whole log (about 20 s per million events).
-  Old events can be archived (`mnz-ledger archive`) and moved off the
-  machine, but nothing is deleted, the saved index stays, and
+  Old events can be archived (`mnz-ledger archive`), compressed
+  (`mnz-ledger compress-archive`) and moved off the machine, but nothing is
+  deleted, the saved index stays, and
   `verify-store` needs the archived files back.
 
 ## Status

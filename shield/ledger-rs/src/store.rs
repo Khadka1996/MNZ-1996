@@ -214,6 +214,15 @@ struct HostRegisteredPayload {
     ed25519: String,
 }
 
+/// What [`Store::compress_archive`] did: files compressed, their bytes
+/// before and after.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Compressed {
+    pub files: usize,
+    pub before: u64,
+    pub after: u64,
+}
+
 /// What a registered host has sent ([`Store::host_activity`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostActivity {
@@ -2380,6 +2389,28 @@ impl Store {
             file,
             bytes,
         }))
+    }
+
+    /// Make a gzip copy of each archived file not yet compressed, beside
+    /// it, and check it holds the same bytes. Changes nothing the store
+    /// uses, and needs no lock. How many were made.
+    pub fn prepare_compressed(dir: &Path) -> Result<usize, String> {
+        crate::events::prepare_compressed(dir)
+    }
+
+    /// Put the copies [`Store::prepare_compressed`] made in the place of
+    /// their originals, and remove those. Only the writer.
+    pub fn compress_archive(&mut self) -> Result<Compressed, String> {
+        if self._lock.is_none() {
+            return Err("open the store for writing to compress archived events".into());
+        }
+        self.usable()?;
+        let (files, before, after) = self.events.commit_compressed()?;
+        Ok(Compressed {
+            files,
+            before,
+            after,
+        })
     }
 
     /// Enrol a host and its epoch-0 public key (from `mnz-agent init`).
@@ -5758,6 +5789,222 @@ mod tests {
         assert!(r.verify().problems.is_empty(), "{:?}", r.verify().problems);
     }
 
+    fn gunzip(p: &Path) -> Vec<u8> {
+        let mut out = Vec::new();
+        std::io::Read::read_to_end(
+            &mut flate2::read::GzDecoder::new(std::fs::File::open(p).unwrap()),
+            &mut out,
+        )
+        .unwrap();
+        out
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut e, data).unwrap();
+        e.finish().unwrap()
+    }
+
+    /// Archived files compressed (gzip, as `zcat` reads it): every event is
+    /// read and proven as before, by a reader that was already open too.
+    #[test]
+    fn archived_files_are_compressed_and_still_read() {
+        let mut s = indexed_store("compress");
+        let d = s.dir.clone();
+        let n = s.ledger.size();
+        let a = s.archive(100).unwrap().unwrap();
+        let original = std::fs::read(&a.file).unwrap();
+        let mut reader = Store::open(&d, false).unwrap();
+        let json = |s: &Store, i| serde_json::to_string(&s.read_record(i).unwrap()).unwrap();
+        let old = json(&s, 3);
+        // made beside the original first, with nothing changed yet
+        assert_eq!(Store::prepare_compressed(&d).unwrap(), 1);
+        let gz = a.file.with_file_name(format!(
+            "{}.gz",
+            a.file.file_name().unwrap().to_str().unwrap()
+        ));
+        assert_eq!(gunzip(&gz), original);
+        assert!(a.file.exists());
+        same_as_full(&s);
+        // then put in its place, by the writer only
+        assert!(Store::open(&d, false).unwrap().compress_archive().is_err());
+        assert!(a.file.exists());
+        let c = s.compress_archive().unwrap();
+        assert_eq!((c.files, c.before), (1, original.len() as u64));
+        assert_eq!(c.after, std::fs::metadata(&gz).unwrap().len());
+        assert!(c.after * 3 < c.before, "{c:?}");
+        assert!(!a.file.exists());
+        assert_eq!(json(&s, 3), old);
+        assert_eq!(json(&reader, 3), old);
+        assert_eq!(json(&reader, n - 1), json(&s, n - 1));
+        reader.refresh().unwrap();
+        same_as_full(&reader);
+        same_as_full(&s);
+        assert!(s
+            .prove(None, Some(5), Some(10))
+            .unwrap()
+            .inclusion
+            .unwrap()
+            .event
+            .is_some());
+        // nothing more to do; and a later archive is compressed on its own
+        assert_eq!(Store::prepare_compressed(&d).unwrap(), 0);
+        assert_eq!(s.compress_archive().unwrap().files, 0);
+        for k in 400..450u64 {
+            s.submit(&of_host(1, k), false).unwrap();
+        }
+        s.archive(10).unwrap().unwrap();
+        assert_eq!(Store::prepare_compressed(&d).unwrap(), 1);
+        assert_eq!(s.compress_archive().unwrap().files, 1);
+        drop(s);
+        for write in [false, true] {
+            let r = Store::open(&d, write).unwrap();
+            same_as_full(&r);
+            assert!(r.verify().problems.is_empty(), "{:?}", r.verify().problems);
+        }
+        let r = open_full(&d, false).unwrap();
+        same_as_full(&r);
+        assert!(r.verify().problems.is_empty(), "{:?}", r.verify().problems);
+    }
+
+    /// A crash while compressing: a prepared file not yet in the list is
+    /// not used (and is used by the next run); after the list changed, the
+    /// original left behind is removed by the writer.
+    #[test]
+    fn a_compression_cut_short_by_a_crash_is_safe() {
+        let mut s = indexed_store("compress-crash");
+        let d = s.dir.clone();
+        let a = s.archive(100).unwrap().unwrap();
+        let original = std::fs::read(&a.file).unwrap();
+        let gz = d.join(crate::events::ARCHIVE).join(format!(
+            "{}.gz",
+            a.file.file_name().unwrap().to_str().unwrap()
+        ));
+        let tmp = gz.with_extension("gz.tmp");
+        // a temporary file of a run cut short is cleared away
+        std::fs::write(&tmp, b"half").unwrap();
+        Store::prepare_compressed(&d).unwrap();
+        assert!(!tmp.exists());
+        drop(s);
+        // prepared, not in the list: the original is read
+        let r = Store::open(&d, false).unwrap();
+        same_as_full(&r);
+        assert!(r.verify().problems.is_empty());
+        drop(r);
+        // in the list, the original still there: the writer removes it
+        let mut w = Store::open(&d, true).unwrap();
+        assert_eq!(w.compress_archive().unwrap().files, 1);
+        drop(w);
+        std::fs::write(&a.file, &original).unwrap();
+        let r = Store::open(&d, false).unwrap();
+        same_as_full(&r);
+        drop(r);
+        drop(Store::open(&d, true).unwrap());
+        assert!(!a.file.exists());
+        assert!(gz.exists());
+        let r = Store::open(&d, false).unwrap();
+        same_as_full(&r);
+        assert!(r.verify().problems.is_empty());
+        drop(r);
+        // the compressed file gone and the original put back: kept
+        let moved = gz.with_extension("away");
+        std::fs::rename(&gz, &moved).unwrap();
+        std::fs::write(&a.file, &original).unwrap();
+        drop(Store::open(&d, true).unwrap());
+        assert!(a.file.exists());
+        let e = Store::open(&d, false)
+            .unwrap()
+            .events_from(0, |_, _| {})
+            .unwrap_err();
+        assert!(e.contains("which is not there"), "{e}");
+        std::fs::rename(&moved, &gz).unwrap();
+        drop(Store::open(&d, true).unwrap());
+        assert!(!a.file.exists());
+        same_as_full(&Store::open(&d, false).unwrap());
+    }
+
+    /// A reader part-way through the archived files while they are
+    /// compressed reads on from the compressed ones.
+    #[test]
+    fn a_reader_goes_on_while_the_archive_is_compressed() {
+        let mut w = indexed_store("compress-reading");
+        let d = w.dir.clone();
+        w.archive(300).unwrap().unwrap();
+        w.archive(100).unwrap().unwrap();
+        assert_eq!(Store::prepare_compressed(&d).unwrap(), 2);
+        let r = Store::open(&d, false).unwrap();
+        let mut seen = Vec::new();
+        r.events_from(0, |i, e| {
+            if i == 0 {
+                assert_eq!(w.compress_archive().unwrap().files, 2);
+            }
+            seen.push(format!("{e:?}"));
+        })
+        .unwrap();
+        let mut all = Vec::new();
+        r.events_from(0, |_, e| all.push(format!("{e:?}"))).unwrap();
+        assert_eq!(seen, all);
+        assert_eq!(seen.len(), r.ledger.size());
+    }
+
+    /// A compressed file that is not what was archived is never read as
+    /// its events: changed, it fails the leaf check; swollen, it is read no
+    /// further than the events' length; a bad prepared file is made again.
+    #[test]
+    fn a_compressed_file_that_is_not_the_archive_is_never_believed() {
+        let mut s = indexed_store("compress-bad");
+        let d = s.dir.clone();
+        let a = s.archive(100).unwrap().unwrap();
+        let original = std::fs::read(&a.file).unwrap();
+        let gz = d.join(crate::events::ARCHIVE).join(format!(
+            "{}.gz",
+            a.file.file_name().unwrap().to_str().unwrap()
+        ));
+        // one that is not the original is never put in its place
+        std::fs::write(&gz, gzip(b"not the events\n")).unwrap();
+        assert!(s.compress_archive().is_err());
+        assert!(a.file.exists());
+        // a prepared file that is not the original is made again
+        let mut longer = original.clone();
+        longer.push(b'\n');
+        for bad in [
+            gzip(b"not the events\n"),
+            gzip(&longer),
+            b"not gzip".to_vec(),
+        ] {
+            std::fs::write(&gz, bad).unwrap();
+            assert_eq!(Store::prepare_compressed(&d).unwrap(), 1);
+            assert_eq!(gunzip(&gz), original);
+        }
+        s.compress_archive().unwrap();
+        // one event changed
+        let text = String::from_utf8(original.clone()).unwrap();
+        let first = text.lines().next().unwrap();
+        let rec: Record = serde_json::from_str(first).unwrap();
+        let changed = text.replacen(&format!("\"{}\"", rec.event.payload), "\"changed\"", 1);
+        assert_ne!(changed, text);
+        std::fs::write(&gz, gzip(changed.as_bytes())).unwrap();
+        assert!(s
+            .events_from(0, |_, _| {})
+            .unwrap_err()
+            .contains("verify-store"));
+        let r = Store::open(&d, false).unwrap();
+        assert!(r.read_record(0).is_err());
+        assert!(!r.verify().problems.is_empty());
+        drop(r);
+        // much more than was archived: stopped at its length
+        let mut swollen = original.clone();
+        swollen.extend(b"x\n".repeat(4 << 20));
+        std::fs::write(&gz, gzip(&swollen)).unwrap();
+        let e = s.events_from(0, |_, _| {}).unwrap_err();
+        assert!(e.contains("is not the file that was archived"), "{e}");
+        // put right
+        std::fs::write(&gz, gzip(&original)).unwrap();
+        same_as_full(&s);
+        let r = Store::open(&d, false).unwrap();
+        assert!(r.verify().problems.is_empty(), "{:?}", r.verify().problems);
+    }
+
     /// A crash in the middle of archiving: before the list of archived
     /// files changed, it is undone; after, it is finished.
     #[test]
@@ -5816,6 +6063,8 @@ mod tests {
             good.replace(&name, "../keys.json"),
             good.replace(&name, &name.replace("000000", "000001")),
             good.replace("\"from\":0", "\"from\":1"),
+            good.replace(&name, &format!("../{name}.gz")),
+            good.replace(&name, &format!("{name}.zst")),
         ] {
             assert_ne!(bad, good);
             std::fs::write(&list, &bad).unwrap();

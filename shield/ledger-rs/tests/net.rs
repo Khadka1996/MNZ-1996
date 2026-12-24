@@ -841,6 +841,18 @@ fn agent_to_ingest_over_the_network_with_the_real_binaries() {
     assert_eq!(keys["rotations"], 1, "{keys}");
     assert_ne!(keys["key_id"], keys["first_key_id"]);
     admin(&["checkpoint", "--store", &s]);
+    // old events archived, then compressed, while the server runs
+    admin(&["archive", "--store", &s, "--keep", "1"]);
+    admin(&["compress-archive", "--store", &s]);
+    let names: Vec<String> = fs::read_dir(store.join("archive"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with("events-"))
+        .collect();
+    assert!(
+        names.len() == 1 && names[0].ends_with(".jsonl.gz"),
+        "{names:?}"
+    );
     // a request the store refuses is refused through the socket too (exit 1)
     let o = Command::new(ledger)
         .args([

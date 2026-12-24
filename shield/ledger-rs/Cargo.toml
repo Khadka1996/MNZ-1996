@@ -39,6 +39,9 @@ webpki = { package = "rustls-webpki", version = "0.103", default-features = fals
 # cannot tell: for `mnz-ledger alerts` and network ingest. A safe API, so this crate stays free of
 # `unsafe`. Tier C.
 rustix = { version = "1", default-features = false, features = ["std", "fs", "process"], optional = true }
+# gzip for archived event files (`mnz-ledger compress-archive`): the pure-Rust
+# miniz_oxide backend only, no C zlib (DEPENDENCY-POLICY.md, decision record).
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"], optional = true }
 # Only for hardware keys (feature `hsm`): the standard PKCS#11 interface to
 # HSMs, smart cards and cloud HSMs. Signing happens INSIDE the token; this
 # crate only marshals calls. The token's library is loaded at run time from
@@ -75,7 +78,7 @@ default = ["bundle", "tools", "net", "hsm", "anchor"]
 # without it (build with --no-default-features for a serde-free core).
 bundle = ["dep:serde", "dep:serde_json"]
 # mnz-ledger (persistent store), mnz-witness, mnz-agent.
-tools = ["bundle", "dep:getrandom", "dep:zeroize", "dep:rustix"]
+tools = ["bundle", "dep:getrandom", "dep:zeroize", "dep:rustix", "dep:flate2"]
 # mnz-ingest (mTLS server) and mnz-send (mTLS client).
 net = ["tools", "dep:rustls", "dep:webpki", "dep:rustix"]
 # Log and witness Ed25519 keys inside a PKCS#11 token (HSM).

@@ -121,3 +121,23 @@ in CI (SoftHSM 2.6) does not have it. Signing code we cannot test is not
 shipped. The ML-DSA seed stays in the 0600 key file until a token with ML-DSA
 can run in CI. Because a checkpoint needs **both** signatures, stealing the
 key file alone no longer lets anyone forge checkpoints.
+
+## Decision record: gzip for archived event files (2026-12-24)
+
+`mnz-ledger compress-archive` stores archived event files as gzip, the format
+`zcat` and every log tool read. gzip is not cryptography, so the question is
+only Tier C: few, maintained, controlled. The tools use **flate2** (1.1,
+MIT/Apache-2.0, the standard Rust gzip crate) with only its **pure-Rust
+backend, miniz_oxide**: `default-features = false, features = ["rust_backend"]`,
+so no C zlib is linked. It adds five crates: `flate2`, `miniz_oxide`,
+`adler2`, `crc32fast` and `simd-adler32`, the last pulled in because flate2
+always turns on miniz_oxide's SIMD checksum. `crc32fast` and `simd-adler32`
+use `unsafe` SIMD code for their checksums. Nothing relies on those
+checksums for integrity: every event read from a compressed file is checked
+against its tree leaf, as any other, and a file is never decompressed past
+the length its events had.
+
+Rejected: zstd, which compresses better but needs C (`zstd-sys`) or a young
+pure-Rust port, and xz, for the same reason. Writing our own deflate was not
+considered; it is exactly the kind of format code the policy says to take
+from a maintained library.

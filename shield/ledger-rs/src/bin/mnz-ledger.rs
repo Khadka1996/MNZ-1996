@@ -8,6 +8,7 @@
 //!   mnz-ledger append        --store DIR [--require-auth] [--checkpoint-every N]   (stdin: JSON lines)
 //!   mnz-ledger checkpoint    --store DIR
 //!   mnz-ledger archive       --store DIR --keep N
+//!   mnz-ledger compress-archive --store DIR
 //!   mnz-ledger prove         --store DIR [--counter C] [--index I] [--from-size M]
 //!   mnz-ledger add-cosig     --store DIR [FILE|-]
 //!   mnz-ledger verify-store  --store DIR
@@ -52,7 +53,13 @@
 //! needed again only to read its events, for verify-store, and to open the
 //! store if its saved index (STORE/index/) is lost.
 //!
-//! register-host, revoke-host, rotate-key, checkpoint and archive also work while
+//! compress-archive replaces each archived file with a gzip copy (NAME.gz,
+//! which zcat reads), after decompressing the copy to check it holds the
+//! same bytes. The store reads it as before; reading one event in it
+//! decompresses the file up to that event.
+//!
+//! register-host, revoke-host, rotate-key, checkpoint, archive and
+//! compress-archive also work while
 //! `mnz-ingest` runs on the store: they are sent over its local admin socket
 //! (STORE/admin/admin.sock) and applied by the server between events.
 //!
@@ -82,6 +89,7 @@ USAGE:
   mnz-ledger append        --store DIR [--require-auth] [--checkpoint-every N]  (JSON lines on stdin)
   mnz-ledger checkpoint    --store DIR
   mnz-ledger archive       --store DIR --keep N
+  mnz-ledger compress-archive --store DIR
   mnz-ledger prove         --store DIR [--counter C] [--index I] [--from-size M]
   mnz-ledger add-cosig     --store DIR [FILE|-]
   mnz-ledger verify-store  --store DIR
@@ -232,6 +240,11 @@ fn main() {
                 .and_then(|v| v.ok_or_else(|| "--keep is required".into()))
                 .unwrap_or_else(|e| die(2, e));
             run_admin(dir, AdminRequest::Archive { keep })
+        }
+        "compress-archive" => {
+            // the slow part, outside the writer; it only switches files
+            Store::prepare_compressed(dir).unwrap_or_else(|e| die(2, e));
+            run_admin(dir, AdminRequest::CompressArchive {})
         }
         "prove" => {
             let s = Store::open(dir, false).unwrap_or_else(|e| die(2, e));

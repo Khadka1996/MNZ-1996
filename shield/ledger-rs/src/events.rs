@@ -17,6 +17,14 @@
 //! The writer, opening, finishes what the list says and removes an
 //! `events.jsonl.next` it does not. A reader that sees `moving` reads
 //! `events.jsonl.next` while it is there.
+//!
+//! An archived file may be compressed (gzip, `NAME.gz`): a copy is made
+//! beside it and decompressed again to check it holds the same bytes
+//! ([`prepare_compressed`], which needs no lock); the writer checks it
+//! again, then the list names `NAME.gz` (the commit point), then the
+//! original is removed. The writer, opening, removes an original whose
+//! compressed copy the list names. A compressed file is never read past
+//! the length its events had, so a swollen one cannot fill memory or disk.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -25,12 +33,16 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-use crate::fsutil::{atomic_write, for_each_line_in, read_line_at, sync_parent};
+use crate::fsutil::{
+    atomic_write, for_each_line_in, for_each_line_of, read_line_at, read_line_of, sync_parent, Lock,
+};
 
 pub(crate) const LIVE: &str = "events.jsonl";
 pub(crate) const NEXT: &str = "events.jsonl.next";
 pub(crate) const ARCHIVE: &str = "archive";
 pub(crate) const LIST: &str = "archived.json";
+/// The extension of a compressed archived file.
+const GZ: &str = ".gz";
 
 /// `archive/archived.json`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -53,6 +65,9 @@ impl Default for List {
     }
 }
 
+/// An archived file open to read: its path and its events' bytes.
+type Opened = (PathBuf, Box<dyn Read>);
+
 /// One archived file: events `first..end`, at positions `from..to`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +82,45 @@ struct Segment {
 impl Segment {
     fn name(first: u64, end: u64) -> String {
         format!("events-{first:012}-{:012}.jsonl", end - 1)
+    }
+
+    fn compressed(&self) -> bool {
+        self.file.ends_with(GZ)
+    }
+
+    fn len(&self) -> u64 {
+        self.to - self.from
+    }
+
+    fn not_archived(&self) -> String {
+        format!(
+            "{ARCHIVE}/{} is not the file that was archived (it was {} bytes)",
+            self.file,
+            self.len()
+        )
+    }
+
+    /// The file, ready to read at byte `at` of its events: decompressed if
+    /// it is compressed, and then never past the events' length (and one
+    /// byte, to tell a longer file). `Ok(None)` if it is not there.
+    fn open_at(&self, dir: &Path, at: u64) -> Result<Option<Opened>, String> {
+        let path = dir.join(ARCHIVE).join(&self.file);
+        let err = |e: std::io::Error| format!("{}: {e}", path.display());
+        let mut file = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(err(e)),
+        };
+        if !self.compressed() {
+            if at > 0 {
+                file.seek(SeekFrom::Start(at)).map_err(err)?;
+            }
+            return Ok(Some((path, Box::new(file))));
+        }
+        let mut r = flate2::read::GzDecoder::new(file).take(self.len() + 1);
+        // a shorter file then reads as nothing, which callers refuse
+        std::io::copy(&mut r.by_ref().take(at), &mut std::io::sink()).map_err(err)?;
+        Ok(Some((path, Box::new(r))))
     }
 
     fn missing(&self) -> String {
@@ -113,7 +167,8 @@ impl List {
                     s.file
                 )));
             }
-            if s.file != Segment::name(s.first, s.end) {
+            let name = Segment::name(s.first, s.end);
+            if s.file != name && s.file != format!("{name}{GZ}") {
                 return Err(bad(format!("{} is not the name of its events", s.file)));
             }
             (first, from) = (s.end, s.to);
@@ -169,6 +224,16 @@ impl EventFiles {
             l.save(dir)?;
         } else if next.exists() {
             std::fs::remove_file(&next).map_err(|e| format!("{}: {e}", next.display()))?;
+        }
+        // compressed, the original not yet removed
+        for s in l.segments.iter().filter(|s| s.compressed()) {
+            let gz = dir.join(ARCHIVE).join(&s.file);
+            let original = gz.with_extension("");
+            if gz.exists() && original.exists() {
+                std::fs::remove_file(&original)
+                    .map_err(|e| format!("{}: {e}", original.display()))?;
+                sync_parent(&original);
+            }
         }
         Ok(())
     }
@@ -255,11 +320,10 @@ impl EventFiles {
             return got;
         }
         let s = &l.segments[l.segments.partition_point(|s| s.to <= pos)];
-        let path = self.dir.join(ARCHIVE).join(&s.file);
-        if !path.exists() {
-            return Err(s.missing());
+        match s.open_at(&self.dir, pos - s.from)? {
+            Some((path, r)) => read_line_of(r, &path, pos - s.from, max_line),
+            None => Err(s.missing()),
         }
-        read_line_at(&path, pos - s.from, max_line)
     }
 
     /// `f(position, line)` for each complete line from position `from` on,
@@ -273,26 +337,21 @@ impl EventFiles {
         mut f: impl FnMut(u64, &str) -> Result<(), String>,
     ) -> Result<(u64, usize), String> {
         let mut pos = from;
-        loop {
+        'list: loop {
             let (l, st) = self.current()?;
             let start = pos;
             for s in l.segments.iter().filter(|s| s.to > start) {
-                let path = self.dir.join(ARCHIVE).join(&s.file);
-                let file = match File::open(&path) {
-                    Ok(file) => file,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(s.missing()),
-                    Err(e) => return Err(format!("{}: {e}", path.display())),
+                let Some((path, r)) = s.open_at(&self.dir, pos - s.from)? else {
+                    if self.changed(&st) {
+                        continue 'list; // compressed meanwhile
+                    }
+                    return Err(s.missing());
                 };
-                let (end, torn) =
-                    for_each_line_in(file, &path, pos - s.from, max_line, |o, line| {
-                        f(o + s.from, line)
-                    })?;
+                let (end, torn) = for_each_line_of(r, &path, pos - s.from, max_line, |o, line| {
+                    f(o + s.from, line)
+                })?;
                 if torn != 0 || s.from + end != s.to {
-                    return Err(format!(
-                        "{ARCHIVE}/{} is not the file that was archived (it was {} bytes)",
-                        s.file,
-                        s.to - s.from
-                    ));
+                    return Err(s.not_archived());
                 }
                 pos = s.to;
             }
@@ -304,7 +363,7 @@ impl EventFiles {
                 Err(e) => return Err(format!("{}: {e}", path.display())),
             };
             if self.changed(&st) {
-                continue; // archived meanwhile: what was opened may not be what the list says
+                continue 'list; // archived meanwhile: what was opened may not be what the list says
             }
             let Some(file) = file else {
                 if pos > base {
@@ -369,6 +428,147 @@ impl EventFiles {
         self.current()?;
         Ok((file, at))
     }
+}
+
+impl EventFiles {
+    /// Put the compressed copies [`prepare_compressed`] made in the place of
+    /// their originals, each checked again first (see the module's notes on
+    /// crashes). Returns how many, and their bytes before and after. Only
+    /// the writer.
+    pub(crate) fn commit_compressed(&self) -> Result<(usize, u64, u64), String> {
+        let (mut l, _) = self.current()?;
+        if l.moving {
+            return Err("internal error: an archive is not finished".into());
+        }
+        let dir = self.dir.join(ARCHIVE);
+        let (mut files, mut before, mut after) = (0, 0, 0);
+        for i in 0..l.segments.len() {
+            let s = &l.segments[i];
+            let original = dir.join(&s.file);
+            let gz = dir.join(format!("{}{GZ}", s.file));
+            if s.compressed() || !gz.exists() || !original.exists() {
+                continue;
+            }
+            let mut src =
+                File::open(&original).map_err(|e| format!("{}: {e}", original.display()))?;
+            if !same_bytes(&mut src, &original, &gz)? {
+                return Err(format!(
+                    "{}: not the same as {}: run compress-archive again",
+                    gz.display(),
+                    original.display()
+                ));
+            }
+            before += s.len();
+            after += std::fs::metadata(&gz)
+                .map_err(|e| format!("{}: {e}", gz.display()))?
+                .len();
+            l.segments[i].file.push_str(GZ);
+            l.save(&self.dir)?;
+            std::fs::remove_file(&original).map_err(|e| format!("{}: {e}", original.display()))?;
+            sync_parent(&original);
+            files += 1;
+        }
+        self.current()?;
+        Ok((files, before, after))
+    }
+}
+
+/// Make a compressed copy of each archived file not yet compressed, beside
+/// it, and check it decompresses to the same bytes: `NAME.gz`, through
+/// `NAME.gz.tmp` (one left by a run cut short is removed). A copy already
+/// there is checked and made again if it is not the same. Changes nothing a
+/// reader or the writer uses; two runs at once are refused. Returns how many
+/// are ready for [`EventFiles::commit_compressed`].
+pub(crate) fn prepare_compressed(dir: &Path) -> Result<usize, String> {
+    let l = List::load(dir)?;
+    if l.segments.iter().all(Segment::compressed) {
+        return Ok(0);
+    }
+    let _lock = Lock::acquire_named(dir, "compress.lock")?;
+    let adir = dir.join(ARCHIVE);
+    let mut ready = 0;
+    for s in l.segments.iter().filter(|s| !s.compressed()) {
+        let original = adir.join(&s.file);
+        let gz = adir.join(format!("{}{GZ}", s.file));
+        let tmp = adir.join(format!("{}{GZ}.tmp", s.file));
+        let err = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+        if tmp.exists() {
+            std::fs::remove_file(&tmp).map_err(|e| err(&tmp, e))?;
+        }
+        let mut src = match File::open(&original) {
+            Ok(f) => f,
+            // moved elsewhere, or compressed meanwhile
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(err(&original, e)),
+        };
+        if gz.exists() && same_bytes(&mut src, &original, &gz)? {
+            ready += 1;
+            continue;
+        }
+        src.seek(SeekFrom::Start(0))
+            .map_err(|e| err(&original, e))?;
+        let out = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| err(&tmp, e))?;
+        let perms = src.metadata().map_err(|e| err(&original, e))?.permissions();
+        out.set_permissions(perms).map_err(|e| err(&tmp, e))?;
+        let mut z = flate2::write::GzEncoder::new(out, flate2::Compression::default());
+        std::io::copy(&mut src, &mut z).map_err(|e| err(&tmp, e))?;
+        let mut out = z.finish().map_err(|e| err(&tmp, e))?;
+        out.flush()
+            .and_then(|_| out.sync_all())
+            .map_err(|e| err(&tmp, e))?;
+        drop(out);
+        if !same_bytes(&mut src, &original, &tmp)? {
+            return Err(format!(
+                "{}: the compressed copy did not decompress to the same bytes",
+                tmp.display()
+            ));
+        }
+        std::fs::rename(&tmp, &gz).map_err(|e| err(&gz, e))?;
+        sync_parent(&gz);
+        ready += 1;
+    }
+    Ok(ready)
+}
+
+/// Whether `gz` decompresses to exactly the bytes of `src` (read from its
+/// start), reading neither further than `src`'s length and one byte.
+fn same_bytes(src: &mut File, path: &Path, gz: &Path) -> Result<bool, String> {
+    let err = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    src.seek(SeekFrom::Start(0)).map_err(|e| err(path, e))?;
+    let len = src.metadata().map_err(|e| err(path, e))?.len();
+    let file = File::open(gz).map_err(|e| err(gz, e))?;
+    let mut z = flate2::read::GzDecoder::new(file).take(len + 1);
+    let (mut a, mut b) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+    loop {
+        let n = read_full(src, &mut a).map_err(|e| err(path, e))?;
+        let m = match read_full(&mut z, &mut b[..n.max(1)]) {
+            Ok(m) => m,
+            // not gzip, or damaged
+            Err(_) => return Ok(false),
+        };
+        if n != m || a[..n] != b[..n] {
+            return Ok(false);
+        }
+        if n == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+/// Read until `buf` is full or the end.
+fn read_full(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match r.read(&mut buf[n..])? {
+            0 => break,
+            k => n += k,
+        }
+    }
+    Ok(n)
 }
 
 /// `len` bytes of `src` from `start`, into a new file `to`, synced.

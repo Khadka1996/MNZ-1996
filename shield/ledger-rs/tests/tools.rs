@@ -1523,3 +1523,60 @@ fn old_events_are_archived_and_the_log_goes_on() {
     assert_eq!(code(&o), 2);
     let _ = fs::remove_dir_all(&d);
 }
+
+/// `compress-archive` puts a gzip copy (what `zcat` reads) in the place of
+/// each archived file, and the log works as before.
+#[test]
+fn archived_files_are_compressed() {
+    let d = tmp("compress");
+    let store = d.join("log");
+    ok(LEDGER, &["init", "--store", p(&store)], None);
+    let input: String = (0..600)
+        .map(|seq| {
+            format!(
+                "{{\"version\":1,\"tenant_id\":\"acme\",\"host_id\":\"web-1\",\"seq_no\":{seq},\
+                 \"agent_time\":1,\"type\":\"log.line\",\"severity\":\"info\",\"payload\":\"p{seq}\"}}\n"
+            )
+        })
+        .collect();
+    ok(LEDGER, &["append", "--store", p(&store)], Some(&input));
+    ok(LEDGER, &["checkpoint", "--store", p(&store)], None);
+    let o = run(LEDGER, &["compress-archive", "--store", p(&store)], None);
+    assert!(o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("nothing to compress"));
+    ok(
+        LEDGER,
+        &["archive", "--store", p(&store), "--keep", "100"],
+        None,
+    );
+    let archive = store.join("archive");
+    let name = fs::read_dir(&archive)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .find(|n| n.starts_with("events-"))
+        .unwrap();
+    let original = fs::read(archive.join(&name)).unwrap();
+    let o = run(LEDGER, &["compress-archive", "--store", p(&store)], None);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{err}");
+    assert!(err.contains("compressed 1 archived file"), "{err}");
+    assert!(!archive.join(&name).exists());
+    let mut back = Vec::new();
+    std::io::Read::read_to_end(
+        &mut flate2::read::GzDecoder::new(
+            fs::File::open(archive.join(format!("{name}.gz"))).unwrap(),
+        ),
+        &mut back,
+    )
+    .unwrap();
+    assert_eq!(back, original);
+    ok(
+        LEDGER,
+        &["prove", "--store", p(&store), "--index", "3"],
+        None,
+    );
+    ok(LEDGER, &["verify-store", "--store", p(&store)], None);
+    let o = run(LEDGER, &["compress-archive", "--store", p(&store)], None);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("nothing to compress"));
+    let _ = fs::remove_dir_all(&d);
+}

@@ -8,7 +8,8 @@
 //! to sign a checkpoint, to build an inclusion and a consistency proof for
 //! it, and the process's resident memory. At the end it reopens the store
 //! (from its saved index) and runs the full self-audit (`verify-store`),
-//! then archives all but the newest 65,536 events and reopens again.
+//! then archives all but the newest 65,536 events and reopens again, and
+//! compresses the archived file.
 //!
 //! Events are unauthenticated (no agent signature), so the numbers are the
 //! store's own cost. With SIGNED=1 in the environment, eight enrolled agents
@@ -168,5 +169,27 @@ fn main() {
     let p = Instant::now();
     s.prove(None, Some(3), None).unwrap();
     println!("proof of an archived event: {:.1} ms", ms(p));
+    drop(s);
+    let c = Instant::now();
+    Store::prepare_compressed(&dir).unwrap();
+    let c_ms = ms(c);
+    let mut w = Store::open(&dir, true).unwrap();
+    let c = Instant::now();
+    let z = w.compress_archive().unwrap();
+    println!(
+        "compress the archived file: {c_ms:.0} ms outside the writer, then {:.0} ms in it \
+         ({:.1} MB to {:.1} MB)",
+        ms(c),
+        z.before as f64 / 1e6,
+        z.after as f64 / 1e6
+    );
+    drop(w);
+    let s = Store::open(&dir, false).unwrap();
+    let last = n.saturating_sub(65_536 + 1);
+    for i in [3, last] {
+        let p = Instant::now();
+        s.prove(None, Some(i), None).unwrap();
+        println!("proof of compressed archived event {i}: {:.1} ms", ms(p));
+    }
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }

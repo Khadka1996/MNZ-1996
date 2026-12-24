@@ -55,6 +55,9 @@ pub enum AdminRequest {
     Archive {
         keep: u64,
     },
+    /// Put the compressed copies of archived files (made beforehand by
+    /// [`Store::prepare_compressed`], outside the writer) in their place.
+    CompressArchive {},
 }
 
 /// Where to generate the new log key inside a PKCS#11 token.
@@ -188,6 +191,20 @@ pub fn apply(s: &mut Store, req: &AdminRequest) -> AdminReply {
                 Err(e) => AdminReply::fail(e),
             }
         }
+        AdminRequest::CompressArchive {} => match s.compress_archive() {
+            Ok(c) if c.files == 0 => AdminReply::ok("nothing to compress".into(), None),
+            Ok(c) => AdminReply::ok(
+                format!(
+                    "compressed {} archived file{} ({} bytes, now {})",
+                    c.files,
+                    if c.files == 1 { "" } else { "s" },
+                    c.before,
+                    c.after
+                ),
+                None,
+            ),
+            Err(e) => AdminReply::fail(e),
+        },
     }
 }
 
@@ -364,6 +381,10 @@ mod tests {
         assert_eq!(
             read_request(&br#"{"op":"archive","keep":100}"#[..]).unwrap(),
             AdminRequest::Archive { keep: 100 }
+        );
+        assert_eq!(
+            read_request(&br#"{"op":"compress-archive"}"#[..]).unwrap(),
+            AdminRequest::CompressArchive {}
         );
         for bad in [
             &br#"{"op":"delete-everything"}"#[..],
