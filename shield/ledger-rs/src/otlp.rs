@@ -30,6 +30,7 @@ pub const LOG_KEY: &str = "mnz.log_key";
 
 /// What a record's proof fields point to: the newest signed checkpoint,
 /// when it covers the record.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Covering {
     pub counter: u64,
     pub size: u64,
@@ -131,6 +132,12 @@ pub fn request_body(service: &str, log_key: &Hash, records: Vec<Value>) -> Vec<u
 pub struct Exported {
     pub index: u64,
     pub event: Event,
+    /// the checkpoint it named, if any
+    pub checkpoint: Option<Covering>,
+    /// the log key it was sent under, if shown
+    pub log_key: Option<Hash>,
+    /// fields that are not MNZ's (the SIEM's own), by name: not checked
+    pub unchecked: Vec<String>,
 }
 
 /// JSON read refusing an object with a key twice, at any depth: readers
@@ -206,39 +213,34 @@ pub fn parse_record(t: &str) -> Result<Exported, String> {
         .map_err(|e| format!("not a JSON record: {e}"))?
         .0;
     let o = v.as_object().ok_or("a record is a JSON object")?;
-    // (attribute, value) by the name without `.`
-    let mut f: std::collections::BTreeMap<String, &Value> = Default::default();
-    let mut put = |k: &str, val| -> Result<(), String> {
+    // every field by its name with `_` for `.`
+    let mut f: std::collections::BTreeMap<String, Value> = Default::default();
+    let mut put = |k: &str, val: Value| -> Result<(), String> {
         if f.insert(k.replace('.', "_"), val).is_some() {
             return Err(format!("{k} is given twice"));
         }
         Ok(())
     };
-    let otlp = o.contains_key("attributes");
-    if otlp {
-        let attrs = o["attributes"].as_array().ok_or("attributes: not a list")?;
-        for a in attrs {
+    if let Some(attrs) = o.get("attributes") {
+        // an OTLP log record
+        for a in attrs.as_array().ok_or("attributes: not a list")? {
             let k = a["key"].as_str().ok_or("an attribute without a key")?;
-            let val = a.get("value").ok_or_else(|| format!("{k}: no value"))?;
-            let val = val
-                .get("stringValue")
-                .or_else(|| val.get("intValue"))
-                .ok_or_else(|| format!("{k}: not text or an integer"))?;
-            put(k, val)?;
+            put(k, one_value(k, a.get("value"), true)?)?;
         }
-        let body = o
-            .get("body")
-            .and_then(|b| b.get("stringValue"))
-            .ok_or("body: no text")?;
-        put("body", body)?;
+        put("body", one_value("body", o.get("body"), false)?)?;
+        for (k, val) in o {
+            if k != "attributes" && k != "body" {
+                put(k, val.clone())?;
+            }
+        }
     } else {
         for (k, val) in o {
-            put(k, val)?;
+            put(k, val.clone())?;
         }
     }
+    let norm = |name: &str| name.replace('.', "_");
     let get = |name: &str| -> Result<&Value, String> {
-        f.get(&name.replace('.', "_"))
-            .copied()
+        f.get(&norm(name))
             .ok_or_else(|| format!("{name} is missing"))
     };
     let s = |name: &str| -> Result<String, String> {
@@ -247,8 +249,7 @@ pub fn parse_record(t: &str) -> Result<Exported, String> {
             .map(str::to_string)
             .ok_or_else(|| format!("{name}: not text"))
     };
-    let n = |name: &str| -> Result<u64, String> {
-        let v = get(name)?;
+    let num = |name: &str, v: &Value| -> Result<u64, String> {
         let parsed = match v {
             Value::String(t) => crate::c2sp::decimal(t.as_bytes()),
             Value::Number(x) => x.as_u64(),
@@ -256,6 +257,7 @@ pub fn parse_record(t: &str) -> Result<Exported, String> {
         };
         parsed.ok_or_else(|| format!("{name}: not a whole number"))
     };
+    let n = |name: &str| -> Result<u64, String> { num(name, get(name)?) };
     let event = Event {
         version: n(VERSION)?,
         tenant_id: s(TENANT)?,
@@ -268,7 +270,8 @@ pub fn parse_record(t: &str) -> Result<Exported, String> {
         payload: s("body")?,
     };
     let index = n(LOG_INDEX)?;
-    if f.contains_key(&LEAF_HASH.replace('.', "_")) {
+    let has = |name: &str| f.contains_key(&norm(name));
+    if has(LEAF_HASH) {
         let claimed = hash32(&s(LEAF_HASH)?).map_err(|e| format!("{LEAF_HASH}: {e}"))?;
         if claimed != event.leaf_hash() {
             return Err(format!(
@@ -276,13 +279,133 @@ pub fn parse_record(t: &str) -> Result<Exported, String> {
             ));
         }
     }
-    Ok(Exported { index, event })
+    // what a SIEM shows and sorts by, derived from the event: when there,
+    // it must be what the event says (under OTLP's names or Loki's)
+    let derived: [(&[&str], Option<u64>); 3] = [
+        (
+            &["timeUnixNano", "time_unix_nano"],
+            event.agent_time.checked_mul(1_000_000_000),
+        ),
+        (
+            &[
+                "observedTimeUnixNano",
+                "observed_time_unix_nano",
+                "observed_timestamp",
+            ],
+            event.ingest_time.checked_mul(1_000_000_000),
+        ),
+        (
+            &["severityNumber", "severity_number"],
+            Some(u64::from(severity_number(&event.severity))),
+        ),
+    ];
+    for (names, want) in derived {
+        for name in names {
+            if let Some(v) = f.get(*name) {
+                if num(name, v).ok() != want {
+                    return Err(format!("{name} does not match the event"));
+                }
+            }
+        }
+    }
+    for name in ["severityText", "severity_text"] {
+        if let Some(v) = f.get(name) {
+            if v.as_str() != Some(event.severity.as_str()) {
+                return Err(format!("{name} does not match the event"));
+            }
+        }
+    }
+    let checkpoint = match (
+        has(CHECKPOINT_COUNTER),
+        has(CHECKPOINT_SIZE),
+        has(CHECKPOINT_ROOT),
+    ) {
+        (true, true, true) => Some(Covering {
+            counter: n(CHECKPOINT_COUNTER)?,
+            size: n(CHECKPOINT_SIZE)?,
+            root: hash32(&s(CHECKPOINT_ROOT)?).map_err(|e| format!("{CHECKPOINT_ROOT}: {e}"))?,
+        }),
+        (false, false, false) => None,
+        _ => {
+            return Err(format!(
+                "{CHECKPOINT_COUNTER}, {CHECKPOINT_SIZE} and {CHECKPOINT_ROOT} go together"
+            ))
+        }
+    };
+    let log_key = if has(LOG_KEY) {
+        Some(hash32(&s(LOG_KEY)?).map_err(|e| format!("{LOG_KEY}: {e}"))?)
+    } else {
+        None
+    };
+    // the rest is the SIEM's own; a field in MNZ's name that MNZ does not
+    // write is refused, so none can pass for checked
+    let ours: Vec<String> = [
+        VERSION,
+        TENANT,
+        HOST,
+        SEQ_NO,
+        AGENT_TIME,
+        INGEST_TIME,
+        EVENT_TYPE,
+        SEVERITY,
+        LOG_INDEX,
+        LEAF_HASH,
+        CHECKPOINT_COUNTER,
+        CHECKPOINT_SIZE,
+        CHECKPOINT_ROOT,
+        LOG_KEY,
+        "body",
+        "timeUnixNano",
+        "time_unix_nano",
+        "observedTimeUnixNano",
+        "observed_time_unix_nano",
+        "observed_timestamp",
+        "severityNumber",
+        "severity_number",
+        "severityText",
+        "severity_text",
+    ]
+    .iter()
+    .map(|k| norm(k))
+    .collect();
+    let mut unchecked = Vec::new();
+    for k in f.keys().filter(|k| !ours.contains(k)) {
+        if k.starts_with("mnz_") {
+            return Err(format!("{k}: not a field MNZ writes"));
+        }
+        unchecked.push(k.clone());
+    }
+    Ok(Exported {
+        index,
+        event,
+        checkpoint,
+        log_key,
+        unchecked,
+    })
+}
+
+/// An OTLP value: exactly one of `stringValue` and (for an attribute)
+/// `intValue`, which must be a whole number; returned as text or number.
+fn one_value(k: &str, v: Option<&Value>, int_ok: bool) -> Result<Value, String> {
+    let o = v
+        .and_then(Value::as_object)
+        .filter(|o| o.len() == 1)
+        .ok_or_else(|| format!("{k}: not one value"))?;
+    match o.iter().next() {
+        Some((t, Value::String(x))) if t == "stringValue" => Ok(Value::String(x.clone())),
+        Some((t, Value::String(x))) if t == "intValue" && int_ok => {
+            crate::c2sp::decimal(x.as_bytes())
+                .map(Value::from)
+                .ok_or_else(|| format!("{k}: not a whole number"))
+        }
+        _ => Err(format!("{k}: not text or a whole number")),
+    }
 }
 
 /// The record is the event the bundle proves, at the same index. Whether
 /// the bundle itself verifies is [`crate::bundle::verify_bundle`]'s
 /// question.
-pub fn check_record(b: &Bundle, r: &Exported) -> Result<(), String> {
+pub fn check_record(b: &Bundle, r: &Exported) -> Result<Vec<String>, String> {
     let inc = b.inclusion.as_ref().ok_or("the bundle proves no event")?;
     if inc.index as u64 != r.index {
         return Err(format!(
@@ -301,7 +424,41 @@ pub fn check_record(b: &Bundle, r: &Exported) -> Result<(), String> {
             r.index
         ));
     }
-    Ok(())
+    let cp = &b.checkpoint;
+    let mut notes = Vec::new();
+    if let Some(c) = &r.checkpoint {
+        if c.counter == cp.counter {
+            if c.size != cp.size || to_hex(&c.root) != cp.root.to_ascii_lowercase() {
+                return Err(format!(
+                    "the record's checkpoint fields are not those of checkpoint {}",
+                    cp.counter
+                ));
+            }
+        } else {
+            notes.push(format!(
+                "the record names checkpoint {} and this bundle is of checkpoint {}: its \
+                 checkpoint fields are not checked (prove with --counter {} to check them)",
+                c.counter, cp.counter, c.counter
+            ));
+        }
+    }
+    if let Some(k) = &r.log_key {
+        if to_hex(k) != cp.key_id.to_ascii_lowercase() {
+            notes.push(format!(
+                "the record was sent under log key {}, this checkpoint is signed with key {} \
+                 (a key rotation in between?)",
+                to_hex(k),
+                cp.key_id
+            ));
+        }
+    }
+    if !r.unchecked.is_empty() {
+        notes.push(format!(
+            "not checked (the SIEM's own fields): {}",
+            r.unchecked.join(", ")
+        ));
+    }
+    Ok(notes)
 }
 
 // ================================ export ================================
@@ -516,6 +673,16 @@ mod tests {
         }
     }
 
+    fn exp(index: u64, event: Event) -> Exported {
+        Exported {
+            index,
+            event,
+            checkpoint: None,
+            log_key: None,
+            unchecked: Vec::new(),
+        }
+    }
+
     fn attrs(r: &Value) -> std::collections::BTreeMap<String, Value> {
         r["attributes"]
             .as_array()
@@ -634,13 +801,8 @@ mod tests {
     #[test]
     fn a_record_reads_back_as_the_event() {
         let r = log_record(9, &ev(), None);
-        assert_eq!(
-            parse_record(&r.to_string()).unwrap(),
-            Exported {
-                index: 9,
-                event: ev()
-            }
-        );
+        let back = parse_record(&r.to_string()).unwrap();
+        assert_eq!((back.index, back.event), (9, ev()));
     }
 
     /// As Loki shows a record: its attributes as text, `.` made `_`, the
@@ -666,13 +828,7 @@ mod tests {
     #[test]
     fn a_record_as_a_siem_shows_it_reads_back_too() {
         let back = parse_record(&flat(&ev(), 9).to_string()).unwrap();
-        assert_eq!(
-            back,
-            Exported {
-                index: 9,
-                event: ev()
-            }
-        );
+        assert_eq!((back.index, back.event), (9, ev()));
         // and with the attributes' own names
         let mut v = flat(&ev(), 9);
         let m = v.as_object_mut().unwrap();
@@ -877,10 +1033,12 @@ mod tests {
             .err()
             .unwrap()
             .contains("https"));
-        assert!(Target::new("https://x/v1/logs", None, None)
-            .err()
-            .unwrap()
-            .contains("--ca"));
+        // https needs a CA, or (without TLS built in) is refused outright
+        let https = Target::new("https://x/v1/logs", None, None).err().unwrap();
+        #[cfg(feature = "net")]
+        assert!(https.contains("--ca"), "{https}");
+        #[cfg(not(feature = "net"))]
+        assert!(https.contains("`net`"), "{https}");
         assert!(Target::new("ftp://x/v1/logs", None, None)
             .err()
             .unwrap()
@@ -893,46 +1051,192 @@ mod tests {
     }
 
     #[test]
+    fn fields_a_siem_shows_must_match_the_event() {
+        let r = log_record(9, &ev(), None);
+        for (k, bad) in [
+            ("timeUnixNano", json!("1")),
+            ("observedTimeUnixNano", json!("1")),
+            ("severityText", json!("info")),
+            ("severityNumber", json!(9)),
+            ("timeUnixNano", json!(null)),
+        ] {
+            let mut x = r.clone();
+            x[k] = bad.clone();
+            let err = parse_record(&x.to_string()).unwrap_err();
+            assert!(err.contains(k), "{k}={bad}: {err}");
+        }
+        // as numbers too, and absent is fine
+        let mut x = r.clone();
+        x["timeUnixNano"] = json!(1_700_000_000_000_000_000u64);
+        x["severityNumber"] = json!("13");
+        x.as_object_mut().unwrap().remove("observedTimeUnixNano");
+        parse_record(&x.to_string()).unwrap();
+        // as Loki names them
+        let mut f = flat(&ev(), 9);
+        f["severity_text"] = json!("warning");
+        f["severity_number"] = json!("13");
+        f["observed_timestamp"] = json!("1700000005000000000");
+        parse_record(&f.to_string()).unwrap();
+        for (k, bad) in [
+            ("severity_text", json!("error")),
+            ("severity_number", json!("17")),
+            ("observed_timestamp", json!("1700000004000000000")),
+            ("time_unix_nano", json!("5")),
+        ] {
+            let mut x = f.clone();
+            x[k] = bad.clone();
+            let err = parse_record(&x.to_string()).unwrap_err();
+            assert!(err.contains(k), "{k}={bad}: {err}");
+        }
+        // a time the event cannot have
+        let mut e = ev();
+        e.agent_time = u64::MAX / 1_000_000_000 + 1;
+        let mut x = log_record(0, &e, None);
+        x["timeUnixNano"] = json!("0");
+        assert!(parse_record(&x.to_string()).is_err());
+    }
+
+    #[test]
+    fn an_otlp_value_holds_one_text_or_integer() {
+        let r = log_record(9, &ev(), None);
+        let set = |k: &str, v: Value| {
+            let mut x = r.clone();
+            for a in x["attributes"].as_array_mut().unwrap() {
+                if a["key"] == k {
+                    a["value"] = v.clone();
+                }
+            }
+            parse_record(&x.to_string())
+        };
+        assert!(set(
+            "mnz.host_id",
+            json!({"stringValue": "web-1", "intValue": "7"})
+        )
+        .is_err());
+        assert!(
+            set("mnz.host_id", json!({"intValue": "7"})).is_err(),
+            "text as a number"
+        );
+        assert!(set("mnz.seq_no", json!({"boolValue": true})).is_err());
+        assert!(set("mnz.seq_no", json!({"intValue": "x"})).is_err());
+        assert!(set("mnz.seq_no", json!({})).is_err());
+        assert_eq!(
+            set("mnz.seq_no", json!({"stringValue": "42"}))
+                .unwrap()
+                .event,
+            ev()
+        );
+        // two readings of one number: 42 or 43?
+        assert!(set("mnz.seq_no", json!({"intValue": "42", "stringValue": "43"})).is_err());
+        // a text field sent as a number, even with its leaf hash right
+        let mut e = ev();
+        e.host_id = "7".into();
+        let mut y = log_record(9, &e, None);
+        for a in y["attributes"].as_array_mut().unwrap() {
+            if a["key"] == "mnz.host_id" {
+                a["value"] = json!({"intValue": "7"});
+            }
+        }
+        assert!(parse_record(&y.to_string())
+            .unwrap_err()
+            .contains("not text"));
+        let mut x = r.clone();
+        x["body"] = json!({"stringValue": ev().payload, "intValue": "7"});
+        assert!(parse_record(&x.to_string()).is_err());
+        x["body"] = json!({"intValue": "7"});
+        assert!(parse_record(&x.to_string()).is_err());
+    }
+
+    #[test]
+    fn unknown_mnz_fields_are_refused_and_the_siems_own_listed() {
+        let mut f = flat(&ev(), 9);
+        f["mnz_note"] = json!("trust me");
+        assert!(parse_record(&f.to_string())
+            .unwrap_err()
+            .contains("mnz_note"));
+        let back = parse_record(&flat(&ev(), 9).to_string()).unwrap();
+        assert_eq!(back.unchecked, vec!["detected_level", "service_name"]);
+        let mut r = log_record(9, &ev(), None);
+        r["flags"] = json!(1);
+        assert_eq!(
+            parse_record(&r.to_string()).unwrap().unchecked,
+            vec!["flags"]
+        );
+    }
+
+    #[test]
+    fn checkpoint_fields_are_checked_against_the_bundles_checkpoint() {
+        let b = crate::bundle::sample_bundle(false);
+        let inc = b.inclusion.clone().unwrap();
+        let e: Event = inc.event.as_ref().unwrap().into();
+        let cp = &b.checkpoint;
+        let root = hash32(&cp.root).unwrap();
+        let rec = |counter, size, root| {
+            let c = Covering {
+                counter,
+                size,
+                root,
+            };
+            parse_record(&log_record(inc.index as u64, &e, Some(&c)).to_string()).unwrap()
+        };
+        // the same checkpoint: checked
+        let notes = check_record(&b, &rec(cp.counter, cp.size, root)).unwrap();
+        assert!(notes.iter().all(|n| !n.contains("checkpoint")), "{notes:?}");
+        let err = check_record(&b, &rec(cp.counter, cp.size, [1; 32])).unwrap_err();
+        assert!(err.contains("checkpoint"), "{err}");
+        assert!(check_record(&b, &rec(cp.counter, cp.size + 1, root)).is_err());
+        // another checkpoint: said not to be checked
+        let notes = check_record(&b, &rec(cp.counter + 1, cp.size + 5, [1; 32])).unwrap();
+        assert!(notes.iter().any(|n| n.contains("not checked")), "{notes:?}");
+        // all three or none
+        let mut f = flat(&e, inc.index as u64);
+        f["mnz_checkpoint_size"] = json!("5");
+        assert!(parse_record(&f.to_string())
+            .unwrap_err()
+            .contains("together"));
+    }
+
+    #[test]
+    fn a_log_key_other_than_the_checkpoints_is_noted() {
+        let b = crate::bundle::sample_bundle(false);
+        let inc = b.inclusion.clone().unwrap();
+        let e: Event = inc.event.as_ref().unwrap().into();
+        let mut r = exp(inc.index as u64, e);
+        r.log_key = Some(hash32(&b.checkpoint.key_id).unwrap());
+        assert!(check_record(&b, &r).unwrap().is_empty());
+        r.log_key = Some([3; 32]);
+        let notes = check_record(&b, &r).unwrap();
+        assert!(notes.iter().any(|n| n.contains("log key")), "{notes:?}");
+        // and the SIEM's own fields are named
+        r.unchecked = vec!["service_name".into()];
+        let notes = check_record(&b, &r).unwrap();
+        assert!(
+            notes.iter().any(|n| n.contains("service_name")),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
     fn a_record_matches_only_the_event_its_bundle_proves() {
         let mut b = crate::bundle::sample_bundle(false);
         let inc = b.inclusion.clone().unwrap();
         let e: Event = inc.event.as_ref().unwrap().into();
-        let rec = Exported {
-            index: inc.index as u64,
-            event: e.clone(),
-        };
+        let rec = exp(inc.index as u64, e.clone());
         check_record(&b, &rec).unwrap();
         // another index
-        let other = Exported {
-            index: rec.index + 1,
-            event: e.clone(),
-        };
+        let other = exp(rec.index + 1, e.clone());
         assert!(check_record(&b, &other).unwrap_err().contains("index"));
         // another event
         let mut changed = e.clone();
         changed.payload.push('!');
-        let err = check_record(
-            &b,
-            &Exported {
-                index: rec.index,
-                event: changed.clone(),
-            },
-        )
-        .unwrap_err();
+        let err = check_record(&b, &exp(rec.index, changed.clone())).unwrap_err();
         assert!(err.contains("not the event"), "{err}");
         // a bundle that proves a leaf only
         let leaf_only = b.inclusion.as_mut().unwrap();
         leaf_only.event = None;
         leaf_only.leaf = Some(to_hex(&e.leaf_hash()));
         check_record(&b, &rec).unwrap();
-        assert!(check_record(
-            &b,
-            &Exported {
-                index: rec.index,
-                event: changed
-            }
-        )
-        .is_err());
+        assert!(check_record(&b, &exp(rec.index, changed)).is_err());
         // a bundle that proves no event
         b.inclusion = None;
         assert!(check_record(&b, &rec)

@@ -1133,6 +1133,17 @@ service:
             "",
         );
         assert_eq!(o.status.code(), Some(0), "record {i}: {}", err(&o));
+        // Loki's own fields are named as not checked; the record's
+        // checkpoint is not the one proved against (a later one), so said
+        assert!(
+            err(&o).contains("not checked (the SIEM's own fields)"),
+            "{}",
+            err(&o)
+        );
+        assert!(err(&o).contains("service_name"), "{}", err(&o));
+        if r.get("mnz_checkpoint_counter").is_some() {
+            assert!(err(&o).contains("prove with --counter"), "{}", err(&o));
+        }
         // and the same record, changed in the SIEM, is not
         let mut changed = r.clone();
         changed["body"] = json!("nothing happened");

@@ -590,8 +590,18 @@ mnz-verify verify bundle.json --trust policy.json --record record.json
 ```
 
 The record must be the event the verified bundle proves, at the same
-index (`RECORD_MATCHES yes`). A record whose fields no longer hash to its
-own `mnz.leaf_hash`, or that has a field twice, is refused before that.
+index (`RECORD_MATCHES yes`). Refused before that: a record whose fields
+no longer hash to its own `mnz.leaf_hash`; a field or JSON key given
+twice; an OTLP value with more than one reading, or a number where the
+event has text; a field in MNZ's name that MNZ does not write; and a
+time or severity a SIEM shows (`timeUnixNano`, `observedTimeUnixNano`,
+`severityText`, `severityNumber`, or Loki's `observed_timestamp`,
+`severity_text`, `severity_number`) that is not what the event says.
+The checkpoint fields are checked when they name the bundle's checkpoint
+(prove with `--counter` to get that one); otherwise, and for a log key
+other than the checkpoint's, `mnz-verify` says they were not checked. It
+also lists the SIEM's own fields (such as Loki's `service_name`), which
+are not MNZ's and are not checked.
 
 **TLS.** An `https://` endpoint needs `--ca`, the CA that issued the
 Collector's certificate (system roots are not used); `--client-cert` and

@@ -104,10 +104,15 @@ fn main() {
                     if matched.is_ok() { "yes" } else { "no" }
                 );
                 match matched {
-                    Ok(()) => eprintln!(
-                        "  the record is the event the log holds at index {}",
-                        r.index
-                    ),
+                    Ok(notes) => {
+                        eprintln!(
+                            "  the record is the event the log holds at index {}",
+                            r.index
+                        );
+                        for n in notes {
+                            eprintln!("      note: {n}");
+                        }
+                    }
                     Err(e) => {
                         eprintln!("  => RECORD NOT VERIFIED: {e}");
                         ok = false;
