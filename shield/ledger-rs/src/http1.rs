@@ -319,6 +319,19 @@ impl Endpoint {
         let rest = url
             .strip_prefix("http://")
             .ok_or_else(|| format!("not an http:// URL: {url:?}"))?;
+        Self::parse_rest(url, rest, 80)
+    }
+
+    /// An `https://host[:port][/prefix]` URL (port 443 by default), for a
+    /// caller that brings its own TLS (see `net::https_request`).
+    pub fn parse_https(url: &str) -> Result<Endpoint, String> {
+        let rest = url
+            .strip_prefix("https://")
+            .ok_or_else(|| format!("not an https:// URL: {url:?}"))?;
+        Self::parse_rest(url, rest, 443)
+    }
+
+    fn parse_rest(url: &str, rest: &str, default_port: u16) -> Result<Endpoint, String> {
         if rest
             .bytes()
             .any(|c| c <= 0x20 || c == 0x7f || b"@?#\\".contains(&c))
@@ -338,7 +351,7 @@ impl Endpoint {
             }
         };
         let port = match port {
-            "" => 80,
+            "" => default_port,
             p => p
                 .strip_prefix(':')
                 .and_then(|p| p.parse::<u16>().ok())
@@ -356,6 +369,33 @@ impl Endpoint {
         })
     }
 
+    /// The host name or address (an IPv6 address without brackets).
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// The path prefix, without a trailing slash ("" for the root).
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    /// A fresh connection, with all of `timeout` for everything sent and
+    /// read on it.
+    pub(crate) fn connect(&self, timeout: Duration) -> Result<Timed, String> {
+        let addrs: Vec<_> = (self.host.as_str(), self.port)
+            .to_socket_addrs()
+            .map_err(|e| format!("{}: {e}", self.host))?
+            .collect();
+        let mut last = format!("{}: no address", self.host);
+        for a in addrs {
+            match TcpStream::connect_timeout(&a, timeout) {
+                Ok(s) => return Ok(Timed::new(s, timeout)),
+                Err(e) => last = format!("{a}: {e}"),
+            }
+        }
+        Err(last)
+    }
+
     /// One request on a fresh connection; `path` is appended to the prefix.
     /// Sending it and reading the whole response may take `timeout`.
     pub fn request(
@@ -365,36 +405,49 @@ impl Endpoint {
         body: Option<&[u8]>,
         timeout: Duration,
     ) -> Result<Response, String> {
-        let addrs: Vec<_> = (self.host.as_str(), self.port)
-            .to_socket_addrs()
-            .map_err(|e| format!("{}: {e}", self.host))?
-            .collect();
-        let mut last = format!("{}: no address", self.host);
-        let mut stream = None;
-        for a in addrs {
-            match TcpStream::connect_timeout(&a, timeout) {
-                Ok(s) => {
-                    stream = Some(s);
-                    break;
-                }
-                Err(e) => last = format!("{a}: {e}"),
-            }
-        }
-        let mut s = Timed::new(stream.ok_or(last)?, timeout);
+        self.request_typed(method, path, body.map(|b| (b, "text/plain")), timeout)
+    }
+
+    /// [`Endpoint::request`] with a body of the given content type.
+    pub fn request_typed(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<(&[u8], &str)>,
+        timeout: Duration,
+    ) -> Result<Response, String> {
+        let s = self.connect(timeout)?;
+        self.exchange(s, method, path, body)
+    }
+
+    /// Send one request on `s` (a connection to this endpoint, maybe
+    /// through TLS) and read the response.
+    pub fn exchange<S: Read + Write>(
+        &self,
+        mut s: S,
+        method: &str,
+        path: &str,
+        body: Option<(&[u8], &str)>,
+    ) -> Result<Response, String> {
         let mut head = format!(
             "{method} {}{path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: mnz1996\r\nConnection: close\r\n",
             self.prefix, self.host_header
         );
-        if let Some(b) = body {
+        if let Some((b, ty)) = body {
+            if ty.bytes().any(|c| c < 0x20 || c == 0x7f) {
+                return Err(format!("bad content type {ty:?}"));
+            }
             head.push_str(&format!(
-                "Content-Type: text/plain\r\nContent-Length: {}\r\n",
+                "Content-Type: {ty}\r\nContent-Length: {}\r\n",
                 b.len()
             ));
         }
         head.push_str("\r\n");
         let mut out = head.into_bytes();
-        out.extend_from_slice(body.unwrap_or_default());
-        s.write_all(&out).map_err(|e| format!("sending: {e}"))?;
+        out.extend_from_slice(body.map(|b| b.0).unwrap_or_default());
+        s.write_all(&out)
+            .and_then(|_| s.flush())
+            .map_err(|e| format!("sending: {e}"))?;
         read_response(&mut BufReader::new(s))
     }
 }

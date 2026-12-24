@@ -201,6 +201,10 @@ tests and `demo-network.sh` (in CI).
 | CRL past its `nextUpdate` | **Every client refused** (fail closed) |
 | Copy a TPM-sealed agent state file to another machine (or point it at another TPM) | **Useless**: no other TPM unseals the seed, so it signs nothing (`agent_seeds_are_sealed_by_the_tpm`) |
 | Change the boot chain of a machine whose agent seed is bound to PCRs | **Refused**: the seed does not unseal after a PCR changes, and never opens with the empty password (`agent_seeds_are_sealed_by_the_tpm`) |
+| Change an event in the SIEM (its payload, keeping or dropping its `mnz.leaf_hash`) | **Caught**: the record no longer hashes to its own leaf hash, or `mnz-verify verify --record` finds it is not the event the log holds (`events_reach_the_collector_with_the_link_to_their_proof`, and through real Loki in CI) |
+| Pass off a SIEM record as another event, or against a bundle of another log | **Refused**: the index must match the proved one, and only a bundle that verifies under the auditor's trust policy can vouch for a record |
+| Roll the log back, or swap it, under a running export | **Refused**: the export keeps the leaf of the last event sent and stops when the log is shorter or holds another event there (`a_log_that_lost_or_changed_exported_events_is_refused`) |
+| Impersonate the Collector over https | **Nothing sent**: its certificate must chain to the CA given with `--ca` (`over_https_the_collector_is_checked_against_the_given_ca`) |
 | Stolen agent key after `revoke-host` | **Rejected**, signed or unsigned; the revocation is a checkpointed log event |
 | Re-enrol a revoked host with its old (stolen) key | **Refused**: an agent key can be enrolled only once |
 

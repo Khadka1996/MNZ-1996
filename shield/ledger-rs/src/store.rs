@@ -1266,16 +1266,31 @@ impl Store {
     /// Events `from..` up to the size this store was opened or refreshed
     /// at, in order, each checked against the log's leaf: an event changed
     /// on disk is an error, never handed on.
-    pub fn events_from(&self, from: usize, mut f: impl FnMut(usize, &Event)) -> Result<(), String> {
-        let size = self.ledger.size();
+    pub fn events_from(&self, from: usize, f: impl FnMut(usize, &Event)) -> Result<(), String> {
+        self.events_between(from, self.ledger.size(), f)
+    }
+
+    /// [`Store::events_from`], stopping before event `end` (or at the size
+    /// the store was opened or refreshed at, if that is sooner).
+    pub fn events_between(
+        &self,
+        from: usize,
+        end: usize,
+        mut f: impl FnMut(usize, &Event),
+    ) -> Result<(), String> {
+        let size = self.ledger.size().min(end);
         if from >= size {
             return Ok(());
         }
         let mut i = from;
         let start = u64::from_be_bytes(self.offsets.get(from)?);
-        self.events.for_each_from(start, MAX_LINE, |_, l| {
+        // reading stops at `size`: the callback's error ends it, and this
+        // flag says that error was the stop
+        let mut stopped = false;
+        let read = self.events.for_each_from(start, MAX_LINE, |_, l| {
             if i == size {
-                return Ok(()); // written since this store was opened
+                stopped = true; // later events, or written since this store was opened
+                return Err(String::new());
             }
             let rec: Record =
                 serde_json::from_str(l).map_err(|e| format!("{} event {i}: {e}", Self::EVENTS))?;
@@ -1290,7 +1305,10 @@ impl Store {
             f(i, &e);
             i += 1;
             Ok(())
-        })?;
+        });
+        if !stopped {
+            read?;
+        }
         if i < size {
             return Err(format!("{} ends before event {i}", Self::EVENTS));
         }

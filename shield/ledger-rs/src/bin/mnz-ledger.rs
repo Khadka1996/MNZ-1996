@@ -18,6 +18,9 @@
 //!                            [--every SECS] [--max-silence SECS] [--min-free-mb N]
 //!                            [--now UNIX] [--rules FILE [--rules-from now|start]]
 //!   mnz-ledger metrics       --store DIR [--out FILE] [--every SECS] [--alerts-state FILE]
+//!   mnz-ledger export-otlp   --store DIR --endpoint URL --state FILE [--from start|now]
+//!                            [--every SECS] [--batch N] [--service-name NAME] [--timeout SECS]
+//!                            [--ca FILE [--client-cert FILE --client-key FILE]]
 //!   mnz-ledger decoy-new     --store DIR --kind KIND --label TEXT [--value TEXT]
 //!   mnz-ledger decoys        --store DIR
 //!   mnz-ledger decoy-touches --store DIR
@@ -58,6 +61,15 @@
 //! same bytes. The store reads it as before; reading one event in it
 //! decompresses the file up to that event.
 //!
+//! export-otlp sends the log's events to an OpenTelemetry Collector
+//! (OTLP/HTTP, JSON), in order, each with its index in the log, its leaf
+//! hash and the newest checkpoint covering it. The position is kept in
+//! --state, saved once the Collector has taken each batch: after a crash or
+//! a busy Collector the same events go again (the index lets a SIEM drop
+//! duplicates), and none is skipped. A log that lost or changed an event
+//! already sent is refused. https:// needs --ca, the CA that issued the
+//! Collector's certificate.
+//!
 //! register-host, revoke-host, rotate-key, checkpoint, archive and
 //! compress-archive also work while
 //! `mnz-ingest` runs on the store: they are sent over its local admin socket
@@ -75,6 +87,7 @@ use mnz1996_ledger::alerts::{self, free_bytes, Limits, Observed, State, MAX_SEEN
 use mnz1996_ledger::cli::Args;
 use mnz1996_ledger::decoy::Kind;
 use mnz1996_ledger::metrics;
+use mnz1996_ledger::otlp;
 use mnz1996_ledger::rules::Rules;
 use mnz1996_ledger::store::{ClockFault, Outcome, Store, StoredCosig, MAX_LINE};
 
@@ -99,6 +112,9 @@ USAGE:
                            [--every SECS] [--max-silence SECS] [--min-free-mb N]
                            [--now UNIX] [--rules FILE [--rules-from now|start]]
   mnz-ledger metrics       --store DIR [--out FILE] [--every SECS] [--alerts-state FILE]
+  mnz-ledger export-otlp   --store DIR --endpoint URL --state FILE [--from start|now]
+                           [--every SECS] [--batch N] [--service-name NAME] [--timeout SECS]
+                           [--ca FILE [--client-cert FILE --client-key FILE]]
   mnz-ledger decoy-new     --store DIR --kind KIND --label TEXT [--value TEXT]
                            (KIND: api-key, cloud-key, db-record, admin-user, config-file)
   mnz-ledger decoys        --store DIR
@@ -156,6 +172,13 @@ fn main() {
             "rules",
             "rules-from",
             "alerts-state",
+            "endpoint",
+            "from",
+            "batch",
+            "service-name",
+            "ca",
+            "client-cert",
+            "client-key",
         ],
         &["require-auth"],
     )
@@ -313,6 +336,7 @@ fn main() {
         }
         "alerts" => alerts_cmd(&a, dir),
         "metrics" => metrics_cmd(&a, dir),
+        "export-otlp" => export_otlp_cmd(&a, dir),
         "clock" => {
             let (skew, delay) = (
                 num("max-skew").unwrap_or(300),
@@ -824,6 +848,222 @@ fn metrics_cmd(a: &Args, dir: &Path) {
             exit(if up { 0 } else { 1 });
         };
         std::thread::sleep(Duration::from_secs(secs));
+    }
+}
+
+/// Why an export round ended early.
+enum Stop {
+    /// The store could not be read: maybe later (exit 2 when not following).
+    Store(String),
+    /// The Collector is busy or unreachable: the same events go again.
+    Again(String),
+    /// Nothing will get better by trying again.
+    Fatal(i32, String),
+}
+
+/// The most bytes in one export request.
+const OTLP_MAX_BODY: usize = 4 << 20;
+
+fn export_otlp_cmd(a: &Args, dir: &Path) {
+    let num = |n: &str| a.u64_opt(n).unwrap_or_else(|e| die(2, e));
+    let url = a
+        .get("endpoint")
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| {
+            die(
+            2,
+            "--endpoint: the Collector's OTLP/HTTP logs URL, e.g. http://127.0.0.1:4318/v1/logs",
+        )
+        });
+    let state = a
+        .get("state")
+        .filter(|f| !f.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| die(2, "--state: a file to keep the export's position in"));
+    let from_start = match a.get("from") {
+        None | Some("start") => true,
+        Some("now") => false,
+        Some(other) => die(2, format!("--from: start or now, not {other}")),
+    };
+    let batch = num("batch").unwrap_or(512);
+    if !(1..=10_000).contains(&batch) {
+        die(2, "--batch: 1 to 10000 records a request");
+    }
+    let every = num("every");
+    if every == Some(0) {
+        die(2, "--every: at least 1 second");
+    }
+    let timeout = num("timeout").unwrap_or(30);
+    if timeout == 0 {
+        die(2, "--timeout: at least 1 second");
+    }
+    let service = a.get("service-name").unwrap_or("mnz-ledger");
+    if service.is_empty() {
+        die(2, "--service-name: the name the records are sent under");
+    }
+    let client = match (a.get("client-cert"), a.get("client-key")) {
+        (Some(c), Some(k)) => Some((Path::new(c), Path::new(k))),
+        (None, None) => None,
+        _ => die(2, "--client-cert and --client-key go together"),
+    };
+    let target =
+        otlp::Target::new(url, a.get("ca").map(Path::new), client).unwrap_or_else(|e| die(2, e));
+    let job = Export {
+        state: &state,
+        from_start,
+        batch: batch as usize,
+        service,
+        target: &target,
+        timeout: Duration::from_secs(timeout),
+    };
+    let mut store = None;
+    loop {
+        match job.round(&mut store, dir) {
+            Ok(()) => {
+                if every.is_none() {
+                    exit(0);
+                }
+            }
+            Err(Stop::Fatal(code, e)) => die(code, e),
+            Err(Stop::Store(e)) => {
+                store = None;
+                if every.is_none() {
+                    die(2, e);
+                }
+                eprintln!("mnz-ledger export-otlp: {e}");
+            }
+            Err(Stop::Again(e)) => {
+                if every.is_none() {
+                    die(1, format!("{e}; the same events go at the next try"));
+                }
+                eprintln!("mnz-ledger export-otlp: {e}; trying again");
+            }
+        }
+        std::thread::sleep(Duration::from_secs(every.unwrap_or(1)));
+    }
+}
+
+struct Export<'a> {
+    state: &'a Path,
+    from_start: bool,
+    batch: usize,
+    service: &'a str,
+    target: &'a otlp::Target,
+    timeout: Duration,
+}
+
+impl Export<'_> {
+    /// Send every event not sent yet, a batch at a time, saving the
+    /// position after each batch the Collector took.
+    fn round(&self, store: &mut Option<Store>, dir: &Path) -> Result<(), Stop> {
+        match store {
+            Some(s) => s.refresh().map_err(Stop::Store)?,
+            None => *store = Some(Store::open(dir, false).map_err(Stop::Store)?),
+        }
+        let s = store.as_ref().expect("opened above");
+        let size = s.size();
+        let leaf = |i: u64| {
+            usize::try_from(i)
+                .map_err(|_| "index overflow".to_string())
+                .and_then(|i| s.ledger.try_leaf(i))
+                .map_err(Stop::Store)
+        };
+        let fatal = |code| move |e: String| Stop::Fatal(code, e);
+        let mut st = match otlp::State::load(self.state).map_err(fatal(2))? {
+            Some(st) => st,
+            None => {
+                // a new export: from the first event, or from the next one
+                let st = if self.from_start || size == 0 {
+                    otlp::State::new(0, None)
+                } else {
+                    otlp::State::new(size, Some(&leaf(size - 1)?))
+                };
+                st.save(self.state).map_err(fatal(2))?;
+                st
+            }
+        };
+        if st.next > size {
+            return Err(Stop::Fatal(
+                1,
+                format!(
+                    "the log is shorter ({size} events) than what was already exported ({}): \
+                     rolled back, or another log than {} was made for?",
+                    st.next,
+                    self.state.display()
+                ),
+            ));
+        }
+        if let Some(last) = st.last() {
+            if leaf(st.next - 1)? != last {
+                return Err(Stop::Fatal(
+                    1,
+                    format!(
+                        "the log no longer holds the event last exported (index {}): \
+                         changed, or another log than {} was made for?",
+                        st.next - 1,
+                        self.state.display()
+                    ),
+                ));
+            }
+        }
+        let key = s.key_id();
+        let cover = match s.checkpoints().last() {
+            Some(c) => Some(otlp::Covering {
+                counter: c.checkpoint.counter,
+                size: c.checkpoint.size,
+                root: mnz1996_ledger::bundle::hash32(&c.checkpoint.root).map_err(Stop::Store)?,
+            }),
+            None => None,
+        };
+        while st.next < size {
+            let from =
+                usize::try_from(st.next).map_err(|_| Stop::Store("index overflow".into()))?;
+            let end = from
+                .saturating_add(self.batch)
+                .min(usize::try_from(size).unwrap_or(usize::MAX));
+            let (mut recs, mut bytes, mut full) = (Vec::new(), 0, false);
+            s.events_between(from, end, |i, e| {
+                if full {
+                    return;
+                }
+                let r = otlp::log_record(i as u64, e, cover.as_ref());
+                let n = r.to_string().len() + 1;
+                if !recs.is_empty() && bytes + n > OTLP_MAX_BODY {
+                    full = true;
+                    return;
+                }
+                bytes += n;
+                recs.push(r);
+            })
+            .map_err(fatal(1))?;
+            let sent = recs.len() as u64;
+            if sent == 0 {
+                return Err(Stop::Store(format!("event {from} could not be read")));
+            }
+            let body = otlp::request_body(self.service, &key, recs);
+            let upto = st.next + sent;
+            match self.target.post(&body, self.timeout) {
+                otlp::Outcome::Taken { dropped, message } => {
+                    if dropped > 0 {
+                        eprintln!(
+                            "mnz-ledger export-otlp: the Collector dropped {dropped} of events \
+                             {from}..{upto} (it will not take them again): {message}"
+                        );
+                    }
+                    st = otlp::State::new(upto, Some(&leaf(upto - 1)?));
+                    st.save(self.state).map_err(fatal(2))?;
+                    eprintln!("mnz-ledger export-otlp: sent events {from}..{upto}");
+                }
+                otlp::Outcome::Again(e) => return Err(Stop::Again(e)),
+                otlp::Outcome::Refused(e) => {
+                    return Err(Stop::Fatal(
+                        1,
+                        format!("{e}; events from {from} on are kept for the next try"),
+                    ))
+                }
+            }
+        }
+        Ok(())
     }
 }
 

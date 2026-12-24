@@ -539,6 +539,70 @@ so no name can end a label or a line and make up a metric of its own
 error (exit status 2), not "no alerts". Labels per host: a store with very
 many hosts makes as many series.
 
+### `mnz-ledger export-otlp` — OpenTelemetry and SIEMs
+
+`mnz-ledger export-otlp` sends the log's events to an
+[OpenTelemetry Collector](https://opentelemetry.io/docs/collector/) as
+OTLP log records (OTLP/HTTP, JSON). The Collector passes them on to the
+tools already in use (Splunk, Elastic, OpenSearch, Loki, Sentinel and
+others) with its own exporters. Each record says where the log holds the
+event, so anything seen in the SIEM can be proved, or shown changed,
+against the log.
+
+```sh
+mnz-ledger export-otlp --store log/ --endpoint http://127.0.0.1:4318/v1/logs \
+  --state export.json --every 10
+```
+
+A URL without a path gets `/v1/logs`. `--from now` starts a new export at
+the end of the log instead of its first event. `--batch N` (default 512)
+caps the records per request, and a request never exceeds 4 MiB.
+
+| Field | Holds |
+|---|---|
+| body | the event's payload, exactly |
+| `timeUnixNano`, `observedTimeUnixNano` | the agent's and the ledger's time |
+| `severityText`, `severityNumber` | the event's severity; the number from syslog's names (`info` 9, `warning` 13, `error` 17, ...; 0 if unknown) |
+| `mnz.tenant_id`, `mnz.host_id`, `mnz.seq_no`, `mnz.version`, `mnz.agent_time`, `mnz.ingest_time`, `mnz.event_type`, `mnz.severity` | the rest of the event, field for field |
+| `mnz.log_index`, `mnz.leaf_hash` | where the log holds the event, and its leaf |
+| `mnz.checkpoint_counter`, `mnz.checkpoint_size`, `mnz.checkpoint_root` | the newest signed checkpoint covering it when it was sent (absent if none did yet) |
+| resource `service.name`, `mnz.log_key` | `mnz-ledger` (or `--service-name`), and the log's key ID |
+
+**Delivery.** The position is kept in `--state` and saved once the
+Collector has taken each batch. After a crash, or while the Collector is
+busy (429, 502, 503, 504) or unreachable, the same events are sent again:
+none is skipped, and `mnz.log_index` lets the SIEM drop the duplicates.
+Any other refusal stops the export (exit status 1) with the Collector's
+reason. Records the Collector says it dropped (OTLP partial success) are
+reported and not sent again, as OTLP requires. The state also holds the
+leaf of the last event sent: a log that has lost it (shorter) or changed
+it is refused instead of being sent from the wrong place. `--every SECS`
+follows the log and waits out a busy Collector; without it, one run
+sends what is new and exits.
+
+**Checking a record.** Copy the record out of the SIEM as an OTLP log
+record, or as an object of its fields: the attribute names as above or
+with `_` for `.` (as Loki shows them), the body as `body`. Then:
+
+```sh
+mnz-ledger prove --store log/ --index 1234 > bundle.json
+mnz-verify verify bundle.json --trust policy.json --record record.json
+```
+
+The record must be the event the verified bundle proves, at the same
+index (`RECORD_MATCHES yes`). A record whose fields no longer hash to its
+own `mnz.leaf_hash`, or that has a field twice, is refused before that.
+
+**TLS.** An `https://` endpoint needs `--ca`, the CA that issued the
+Collector's certificate (system roots are not used); `--client-cert` and
+`--client-key` show a client certificate to a Collector that asks for one.
+TLS 1.3 only.
+
+Tested in CI against the real OpenTelemetry Collector (0.167.0) and
+Grafana Loki (3.7.11): the events go through the Collector into Loki,
+every record Loki gives back is checked against the log with
+`mnz-verify --record`, and a changed one fails.
+
 ### `mnz-agent` — host agent MVP
 
 Reads one source and emits one signed event per entry on stdout,
@@ -1100,6 +1164,11 @@ networks. That is an operational step; the protocol is ready for it.
   again after a crash. Syslog has no position to resume from: messages sent while the
   agent is down, or received but not yet signed when it crashes, are lost
   without a gap; UDP may also drop them under load.
+- `export-otlp` speaks OTLP/HTTP with JSON only (no gRPC, protobuf or
+  compression). What a SIEM holds is a copy: it is evidence only once
+  checked with `mnz-verify --record`. A record sent before a checkpoint
+  covered its event carries no checkpoint fields; prove it against a later
+  checkpoint.
 - A flood of junk input grows the log (each rejection is logged).
   `mnz-ingest` rate-limits and closes noisy connections; `mnz-ledger append`
   (local, trusted input) does not.

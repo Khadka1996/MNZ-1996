@@ -19,6 +19,8 @@
 //!   --trusted-tsa-roots FILE        {"roots": [DER HEX...]}
 //!   --trusted-previous SIZE:ROOT    the tree head this auditor recorded
 //!   --require-inclusion             the bundle must prove an event
+//!   --record FILE                   ...and it must be this record, as a SIEM
+//!                                   gave it back (from `mnz-ledger export-otlp`)
 //! Flags override the same setting in --trust. The bundle is evidence only:
 //! nothing in it decides what is trusted.
 //!
@@ -60,7 +62,18 @@ fn main() {
         }
         Some("sample-trust") => println!("{}", sample_trust_policy().to_json()),
         Some("verify") => {
-            let (src, policy) = verify_args(&args[2..]);
+            let (src, policy, record) = verify_args(&args[2..]);
+            // the record first: one that cannot be read is a usage error
+            let record = record.map(|f| {
+                let t = read_input(OsStr::new(&f)).unwrap_or_else(|e| {
+                    eprintln!("error reading {f}: {e}");
+                    exit(2);
+                });
+                mnz1996_ledger::otlp::parse_record(&t).unwrap_or_else(|e| {
+                    eprintln!("error: {f}: {e}");
+                    exit(2);
+                })
+            });
             let json = match read_input(&src) {
                 Ok(s) => s,
                 Err(e) => {
@@ -77,7 +90,31 @@ fn main() {
             };
             let report = verify_bundle(&bundle, &policy);
             print_report(&report);
-            exit(if report.overall_ok { 0 } else { 1 });
+            let mut ok = report.overall_ok;
+            if let Some(r) = record {
+                // only a verified bundle can vouch for a record
+                let matched = if ok {
+                    mnz1996_ledger::otlp::check_record(&bundle, &r)
+                } else {
+                    Err("the bundle did not verify".into())
+                };
+                eprintln!(
+                    "    {:<28} {}",
+                    "RECORD_MATCHES",
+                    if matched.is_ok() { "yes" } else { "no" }
+                );
+                match matched {
+                    Ok(()) => eprintln!(
+                        "  the record is the event the log holds at index {}",
+                        r.index
+                    ),
+                    Err(e) => {
+                        eprintln!("  => RECORD NOT VERIFIED: {e}");
+                        ok = false;
+                    }
+                }
+            }
+            exit(if ok { 0 } else { 1 });
         }
         Some("c2sp") => c2sp(&args[2..]),
         _ => {
@@ -118,7 +155,7 @@ fn verify_usage(msg: &str) -> ! {
     eprintln!(
         "  trust options: --trust POLICY.json, --trusted-ed25519 HEX, --trusted-mldsa HEX|@FILE,\n  \
          --trusted-witnesses FILE, --trusted-tsa-roots FILE, --trusted-previous SIZE:ROOT,\n  \
-         --require-inclusion (see `mnz-verify sample-trust`)"
+         --require-inclusion, --record FILE (see `mnz-verify sample-trust`)"
     );
     exit(2)
 }
@@ -128,9 +165,11 @@ fn read_small(path: &str) -> String {
         .unwrap_or_else(|e| verify_usage(&format!("cannot read {path}: {e}")))
 }
 
-/// `verify [FILE|-] [TRUST...]`: the input and the auditor's trust policy.
-fn verify_args(args: &[OsString]) -> (OsString, TrustPolicy) {
+/// `verify [FILE|-] [TRUST...] [--record FILE]`: the input, the auditor's
+/// trust policy, and the record to check.
+fn verify_args(args: &[OsString]) -> (OsString, TrustPolicy, Option<String>) {
     let (mut src, mut base, mut over) = (None, None, Vec::new());
+    let mut record = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let flag = a.to_str().unwrap_or("");
@@ -154,6 +193,10 @@ fn verify_args(args: &[OsString]) -> (OsString, TrustPolicy) {
             | "--trusted-tsa-roots"
             | "--trusted-previous" => over.push((flag, value())),
             "--require-inclusion" => over.push((flag, String::new())),
+            "--record" => {
+                record = Some(value());
+                over.push(("--require-inclusion", String::new()));
+            }
             _ if flag.starts_with("--") => verify_usage(&format!("unknown option {flag}")),
             _ if src.is_none() => src = Some(a.clone()),
             _ => verify_usage("more than one input given"),
@@ -208,7 +251,7 @@ fn verify_args(args: &[OsString]) -> (OsString, TrustPolicy) {
              or --trust POLICY.json; a bundle cannot vouch for its own signer",
         );
     }
-    (src.unwrap_or_else(|| OsString::from("-")), p)
+    (src.unwrap_or_else(|| OsString::from("-")), p, record)
 }
 
 fn mark(x: Option<bool>) -> &'static str {

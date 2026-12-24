@@ -1,0 +1,942 @@
+//! OpenTelemetry (OTLP) output: the log's events as OTLP log records, for
+//! an OpenTelemetry Collector and through it any SIEM (`mnz-ledger
+//! export-otlp`), and the check that a record copied out of a SIEM is the
+//! event the log holds (`mnz-verify verify --record`).
+
+use serde_json::{json, Map, Value};
+
+use crate::bundle::{hash32, to_hex, Bundle};
+use crate::{Event, Hash};
+
+/// The record's attributes. A SIEM may show them with `_` for `.` (Loki
+/// does); [`parse_record`] reads either.
+pub const VERSION: &str = "mnz.version";
+pub const TENANT: &str = "mnz.tenant_id";
+pub const HOST: &str = "mnz.host_id";
+pub const SEQ_NO: &str = "mnz.seq_no";
+pub const AGENT_TIME: &str = "mnz.agent_time";
+pub const INGEST_TIME: &str = "mnz.ingest_time";
+pub const EVENT_TYPE: &str = "mnz.event_type";
+pub const SEVERITY: &str = "mnz.severity";
+/// The proof link: where the log holds the event, its leaf, and the
+/// newest checkpoint covering it when it was sent.
+pub const LOG_INDEX: &str = "mnz.log_index";
+pub const LEAF_HASH: &str = "mnz.leaf_hash";
+pub const CHECKPOINT_COUNTER: &str = "mnz.checkpoint_counter";
+pub const CHECKPOINT_SIZE: &str = "mnz.checkpoint_size";
+pub const CHECKPOINT_ROOT: &str = "mnz.checkpoint_root";
+/// A resource attribute: the log's key ID.
+pub const LOG_KEY: &str = "mnz.log_key";
+
+/// What a record's proof fields point to: the newest signed checkpoint,
+/// when it covers the record.
+pub struct Covering {
+    pub counter: u64,
+    pub size: u64,
+    pub root: Hash,
+}
+
+/// The OpenTelemetry severity number for a severity text (0: unspecified).
+/// Syslog's names, as in the OpenTelemetry log data model's mapping.
+pub fn severity_number(s: &str) -> u8 {
+    match s.to_ascii_lowercase().as_str() {
+        "trace" => 1,
+        "debug" => 5,
+        "info" | "informational" => 9,
+        "notice" => 10,
+        "warn" | "warning" => 13,
+        "err" | "error" => 17,
+        "crit" | "critical" => 21,
+        "alert" => 23,
+        "emerg" | "emergency" => 24,
+        _ => 0,
+    }
+}
+
+fn text(v: &str) -> Value {
+    json!({ "stringValue": v })
+}
+
+/// OTLP's JSON writes a 64-bit integer as a decimal string; one beyond
+/// int64 goes as text, which reads back the same.
+fn int(v: u64) -> Value {
+    if i64::try_from(v).is_ok() {
+        json!({ "intValue": v.to_string() })
+    } else {
+        text(&v.to_string())
+    }
+}
+
+fn nanos(secs: u64) -> Option<String> {
+    secs.checked_mul(1_000_000_000).map(|n| n.to_string())
+}
+
+/// One OTLP log record: the event, field for field (the body is the
+/// payload), and where the log holds it.
+pub fn log_record(index: u64, e: &Event, cover: Option<&Covering>) -> Value {
+    let mut a = vec![
+        (LOG_INDEX, int(index)),
+        (LEAF_HASH, text(&to_hex(&e.leaf_hash()))),
+        (VERSION, int(e.version)),
+        (TENANT, text(&e.tenant_id)),
+        (HOST, text(&e.host_id)),
+        (SEQ_NO, int(e.seq_no)),
+        (AGENT_TIME, int(e.agent_time)),
+        (INGEST_TIME, int(e.ingest_time)),
+        (EVENT_TYPE, text(&e.event_type)),
+        (SEVERITY, text(&e.severity)),
+    ];
+    if let Some(c) = cover.filter(|c| index < c.size) {
+        a.push((CHECKPOINT_COUNTER, int(c.counter)));
+        a.push((CHECKPOINT_SIZE, int(c.size)));
+        a.push((CHECKPOINT_ROOT, text(&to_hex(&c.root))));
+    }
+    let mut r = Map::new();
+    if let Some(t) = nanos(e.agent_time) {
+        r.insert("timeUnixNano".into(), t.into());
+    }
+    if let Some(t) = nanos(e.ingest_time) {
+        r.insert("observedTimeUnixNano".into(), t.into());
+    }
+    r.insert("severityNumber".into(), severity_number(&e.severity).into());
+    r.insert("severityText".into(), e.severity.clone().into());
+    r.insert("body".into(), text(&e.payload));
+    r.insert(
+        "attributes".into(),
+        a.into_iter()
+            .map(|(k, v)| json!({ "key": k, "value": v }))
+            .collect(),
+    );
+    Value::Object(r)
+}
+
+/// An OTLP/HTTP JSON export request (`POST /v1/logs`) for `records`.
+pub fn request_body(service: &str, log_key: &Hash, records: Vec<Value>) -> Vec<u8> {
+    json!({ "resourceLogs": [{
+        "resource": { "attributes": [
+            { "key": "service.name", "value": text(service) },
+            { "key": LOG_KEY, "value": text(&to_hex(log_key)) },
+        ]},
+        "scopeLogs": [{
+            "scope": { "name": "mnz1996-ledger", "version": env!("CARGO_PKG_VERSION") },
+            "logRecords": records,
+        }],
+    }]})
+    .to_string()
+    .into_bytes()
+}
+
+/// A record read back: the event and where the log holds it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Exported {
+    pub index: u64,
+    pub event: Event,
+}
+
+/// JSON read refusing an object with a key twice, at any depth: readers
+/// differ on which of the two counts, so what a person reads in the file
+/// could differ from what is checked.
+struct Strict(Value);
+
+impl<'de> serde::Deserialize<'de> for Strict {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(StrictVisitor).map(Strict)
+    }
+}
+
+struct StrictVisitor;
+
+impl<'de> serde::de::Visitor<'de> for StrictVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("JSON")
+    }
+    fn visit_bool<E>(self, b: bool) -> Result<Value, E> {
+        Ok(Value::Bool(b))
+    }
+    fn visit_i64<E>(self, n: i64) -> Result<Value, E> {
+        Ok(n.into())
+    }
+    fn visit_u64<E>(self, n: u64) -> Result<Value, E> {
+        Ok(n.into())
+    }
+    fn visit_f64<E>(self, n: f64) -> Result<Value, E> {
+        Ok(serde_json::Number::from_f64(n).map_or(Value::Null, Value::Number))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_string()))
+    }
+    fn visit_string<E>(self, v: String) -> Result<Value, E> {
+        Ok(Value::String(v))
+    }
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+        let mut v = Vec::new();
+        while let Some(Strict(x)) = a.next_element()? {
+            v.push(x);
+        }
+        Ok(Value::Array(v))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+        let mut m = Map::new();
+        while let Some(k) = a.next_key::<String>()? {
+            let Strict(v) = a.next_value()?;
+            if m.contains_key(&k) {
+                return Err(serde::de::Error::custom(format!("{k} is given twice")));
+            }
+            m.insert(k, v);
+        }
+        Ok(Value::Object(m))
+    }
+}
+
+/// A record as a SIEM gives it back, in either form:
+/// - an OTLP log record (`attributes`, `body`), as the Collector writes it;
+/// - an object of its fields, each attribute by its name or with `_` for
+///   `.` (as Loki shows them), the body as `body`; other fields are
+///   ignored.
+///
+/// A field given twice is refused, and so is a record whose fields do not
+/// hash to its `mnz.leaf_hash` (when it has one).
+pub fn parse_record(t: &str) -> Result<Exported, String> {
+    let v = serde_json::from_str::<Strict>(t)
+        .map_err(|e| format!("not a JSON record: {e}"))?
+        .0;
+    let o = v.as_object().ok_or("a record is a JSON object")?;
+    // (attribute, value) by the name without `.`
+    let mut f: std::collections::BTreeMap<String, &Value> = Default::default();
+    let mut put = |k: &str, val| -> Result<(), String> {
+        if f.insert(k.replace('.', "_"), val).is_some() {
+            return Err(format!("{k} is given twice"));
+        }
+        Ok(())
+    };
+    let otlp = o.contains_key("attributes");
+    if otlp {
+        let attrs = o["attributes"].as_array().ok_or("attributes: not a list")?;
+        for a in attrs {
+            let k = a["key"].as_str().ok_or("an attribute without a key")?;
+            let val = a.get("value").ok_or_else(|| format!("{k}: no value"))?;
+            let val = val
+                .get("stringValue")
+                .or_else(|| val.get("intValue"))
+                .ok_or_else(|| format!("{k}: not text or an integer"))?;
+            put(k, val)?;
+        }
+        let body = o
+            .get("body")
+            .and_then(|b| b.get("stringValue"))
+            .ok_or("body: no text")?;
+        put("body", body)?;
+    } else {
+        for (k, val) in o {
+            put(k, val)?;
+        }
+    }
+    let get = |name: &str| -> Result<&Value, String> {
+        f.get(&name.replace('.', "_"))
+            .copied()
+            .ok_or_else(|| format!("{name} is missing"))
+    };
+    let s = |name: &str| -> Result<String, String> {
+        get(name)?
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| format!("{name}: not text"))
+    };
+    let n = |name: &str| -> Result<u64, String> {
+        let v = get(name)?;
+        let parsed = match v {
+            Value::String(t) => crate::c2sp::decimal(t.as_bytes()),
+            Value::Number(x) => x.as_u64(),
+            _ => None,
+        };
+        parsed.ok_or_else(|| format!("{name}: not a whole number"))
+    };
+    let event = Event {
+        version: n(VERSION)?,
+        tenant_id: s(TENANT)?,
+        host_id: s(HOST)?,
+        seq_no: n(SEQ_NO)?,
+        agent_time: n(AGENT_TIME)?,
+        ingest_time: n(INGEST_TIME)?,
+        event_type: s(EVENT_TYPE)?,
+        severity: s(SEVERITY)?,
+        payload: s("body")?,
+    };
+    let index = n(LOG_INDEX)?;
+    if f.contains_key(&LEAF_HASH.replace('.', "_")) {
+        let claimed = hash32(&s(LEAF_HASH)?).map_err(|e| format!("{LEAF_HASH}: {e}"))?;
+        if claimed != event.leaf_hash() {
+            return Err(format!(
+                "the record's fields do not hash to its {LEAF_HASH}: it was changed after it was exported"
+            ));
+        }
+    }
+    Ok(Exported { index, event })
+}
+
+/// The record is the event the bundle proves, at the same index. Whether
+/// the bundle itself verifies is [`crate::bundle::verify_bundle`]'s
+/// question.
+pub fn check_record(b: &Bundle, r: &Exported) -> Result<(), String> {
+    let inc = b.inclusion.as_ref().ok_or("the bundle proves no event")?;
+    if inc.index as u64 != r.index {
+        return Err(format!(
+            "the record is at index {}, the bundle proves index {}",
+            r.index, inc.index
+        ));
+    }
+    let leaf = match (&inc.event, &inc.leaf) {
+        (Some(we), _) => Event::from(we).leaf_hash(),
+        (None, Some(h)) => hash32(h)?,
+        (None, None) => return Err("the bundle proves no event".into()),
+    };
+    if leaf != r.event.leaf_hash() {
+        return Err(format!(
+            "the record is not the event the log holds at index {}",
+            r.index
+        ));
+    }
+    Ok(())
+}
+
+// ================================ export ================================
+
+/// Where the export stands: the next event to send, and the leaf of the
+/// last one sent, so a log that lost or changed it is noticed.
+#[cfg(feature = "tools")]
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct State {
+    pub version: u32,
+    pub next: u64,
+    /// hex; empty when nothing was sent (`next` 0)
+    pub last_leaf: String,
+}
+
+#[cfg(feature = "tools")]
+impl State {
+    pub fn new(next: u64, last_leaf: Option<&Hash>) -> State {
+        State {
+            version: 1,
+            next,
+            last_leaf: last_leaf.map(|h| to_hex(h)).unwrap_or_default(),
+        }
+    }
+
+    /// `None` if there is no state file yet.
+    pub fn load(path: &std::path::Path) -> Result<Option<State>, String> {
+        let t = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        let st: State = serde_json::from_str(&t)
+            .map_err(|e| format!("{}: not an export state: {e}", path.display()))?;
+        st.check()
+            .map_err(|e| format!("{}: not an export state: {e}", path.display()))?;
+        Ok(Some(st))
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.version != 1 {
+            return Err(format!("version {}", self.version));
+        }
+        match (self.next, self.last_leaf.as_str()) {
+            (0, "") => Ok(()),
+            (0, _) => Err("a last leaf before anything was sent".into()),
+            (_, h) => hash32(h).map(|_| ()).map_err(|e| format!("last_leaf: {e}")),
+        }
+    }
+
+    /// The last leaf sent, if any.
+    pub fn last(&self) -> Option<Hash> {
+        hash32(&self.last_leaf).ok()
+    }
+
+    pub fn save(&self, path: &std::path::Path) -> Result<(), String> {
+        let t = serde_json::to_string(self).map_err(|e| e.to_string())?;
+        crate::fsutil::atomic_write(path, t.as_bytes(), false)
+    }
+}
+
+#[cfg(feature = "tools")]
+/// What became of a batch, from the Collector's answer (OTLP/HTTP).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Taken; it said it dropped `dropped` records, which must not be sent
+    /// again.
+    Taken { dropped: u64, message: String },
+    /// Busy or unreachable: send the same records again later.
+    Again(String),
+    /// Refused: sending them again would not help.
+    Refused(String),
+}
+
+#[cfg(feature = "tools")]
+/// A short, printable excerpt of an answer's body.
+fn excerpt(b: &[u8]) -> String {
+    String::from_utf8_lossy(b)
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(300)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+#[cfg(feature = "tools")]
+/// The Collector's answer: 2xx taken (maybe in part), 429/502/503/504
+/// busy, anything else refused.
+pub fn outcome(status: u16, body: &[u8]) -> Outcome {
+    match status {
+        200..=299 => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let ps = &v["partialSuccess"];
+            let dropped = match &ps["rejectedLogRecords"] {
+                Value::String(t) => t.parse().unwrap_or(0),
+                Value::Number(n) => n.as_u64().unwrap_or(0),
+                _ => 0,
+            };
+            let message = ps["errorMessage"]
+                .as_str()
+                .map(|m| excerpt(m.as_bytes()))
+                .unwrap_or_default();
+            Outcome::Taken { dropped, message }
+        }
+        429 | 502 | 503 | 504 => Outcome::Again(format!(
+            "the Collector is busy ({status}): {}",
+            excerpt(body)
+        )),
+        _ => Outcome::Refused(format!(
+            "the Collector refused the events ({status}): {}",
+            excerpt(body)
+        )),
+    }
+}
+
+#[cfg(feature = "tools")]
+/// Where the records go: an OTLP/HTTP logs endpoint, over TLS for https.
+pub struct Target {
+    ep: crate::http1::Endpoint,
+    /// appended to the URL's path: `/v1/logs` when it has none
+    path: &'static str,
+    #[cfg(feature = "net")]
+    tls: Option<std::sync::Arc<rustls::ClientConfig>>,
+}
+
+#[cfg(feature = "tools")]
+impl Target {
+    /// `ca` (and a client certificate) only for an `https://` URL, which
+    /// needs `ca`.
+    pub fn new(
+        url: &str,
+        ca: Option<&std::path::Path>,
+        client: Option<(&std::path::Path, &std::path::Path)>,
+    ) -> Result<Target, String> {
+        let https = url.starts_with("https://");
+        let ep = if https {
+            crate::http1::Endpoint::parse_https(url)?
+        } else if url.starts_with("http://") {
+            if ca.is_some() || client.is_some() {
+                return Err(
+                    "--ca, --client-cert and --client-key are for https:// endpoints".into(),
+                );
+            }
+            crate::http1::Endpoint::parse(url)?
+        } else {
+            return Err(format!(
+                "--endpoint: an http:// or https:// URL, not {url:?}"
+            ));
+        };
+        let path = if ep.prefix().is_empty() {
+            "/v1/logs"
+        } else {
+            ""
+        };
+        #[cfg(feature = "net")]
+        let tls = if https {
+            let ca = ca.ok_or("--ca: the CA that issued the Collector's certificate (https://)")?;
+            Some(crate::net::https_client_config(ca, client)?)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "net"))]
+        if https {
+            return Err("https:// needs a build with the `net` feature".into());
+        }
+        Ok(Target {
+            ep,
+            path,
+            #[cfg(feature = "net")]
+            tls,
+        })
+    }
+
+    /// POST one export request, and what became of it.
+    pub fn post(&self, body: &[u8], timeout: std::time::Duration) -> Outcome {
+        let b = Some((body, "application/json"));
+        #[cfg(feature = "net")]
+        let r = match &self.tls {
+            Some(t) => {
+                crate::net::https_request(&self.ep, t.clone(), "POST", self.path, b, timeout)
+            }
+            None => self.ep.request_typed("POST", self.path, b, timeout),
+        };
+        #[cfg(not(feature = "net"))]
+        let r = self.ep.request_typed("POST", self.path, b, timeout);
+        match r {
+            Ok(r) => outcome(r.status, &r.body),
+            Err(e) => Outcome::Again(format!("the Collector could not be reached: {e}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bundle::to_hex;
+    use serde_json::json;
+
+    fn ev() -> Event {
+        Event {
+            version: 1,
+            tenant_id: "acme".into(),
+            host_id: "web-1".into(),
+            seq_no: 42,
+            agent_time: 1_700_000_000,
+            ingest_time: 1_700_000_005,
+            event_type: "auth".into(),
+            severity: "warning".into(),
+            payload: "{\"user\":\"root\",\"msg\":\"a\\nb\"}".into(),
+        }
+    }
+
+    fn attrs(r: &Value) -> std::collections::BTreeMap<String, Value> {
+        r["attributes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| (a["key"].as_str().unwrap().to_string(), a["value"].clone()))
+            .collect()
+    }
+
+    #[test]
+    fn a_record_carries_the_event_and_where_the_log_holds_it() {
+        let e = ev();
+        let cover = Covering {
+            counter: 3,
+            size: 100,
+            root: [7; 32],
+        };
+        let r = log_record(9, &e, Some(&cover));
+        assert_eq!(r["timeUnixNano"], "1700000000000000000");
+        assert_eq!(r["observedTimeUnixNano"], "1700000005000000000");
+        assert_eq!(r["severityText"], "warning");
+        assert_eq!(r["severityNumber"], 13);
+        assert_eq!(r["body"], json!({ "stringValue": e.payload }));
+        let a = attrs(&r);
+        assert_eq!(a["mnz.log_index"], json!({ "intValue": "9" }));
+        assert_eq!(
+            a["mnz.leaf_hash"],
+            json!({ "stringValue": to_hex(&e.leaf_hash()) })
+        );
+        assert_eq!(a["mnz.tenant_id"], json!({ "stringValue": "acme" }));
+        assert_eq!(a["mnz.host_id"], json!({ "stringValue": "web-1" }));
+        assert_eq!(a["mnz.seq_no"], json!({ "intValue": "42" }));
+        assert_eq!(a["mnz.version"], json!({ "intValue": "1" }));
+        assert_eq!(a["mnz.agent_time"], json!({ "intValue": "1700000000" }));
+        assert_eq!(a["mnz.ingest_time"], json!({ "intValue": "1700000005" }));
+        assert_eq!(a["mnz.event_type"], json!({ "stringValue": "auth" }));
+        assert_eq!(a["mnz.severity"], json!({ "stringValue": "warning" }));
+        assert_eq!(a["mnz.checkpoint_counter"], json!({ "intValue": "3" }));
+        assert_eq!(a["mnz.checkpoint_size"], json!({ "intValue": "100" }));
+        assert_eq!(
+            a["mnz.checkpoint_root"],
+            json!({ "stringValue": to_hex(&[7; 32]) })
+        );
+    }
+
+    #[test]
+    fn without_a_covering_checkpoint_there_are_no_checkpoint_fields() {
+        let a = attrs(&log_record(9, &ev(), None));
+        assert!(a.keys().all(|k| !k.starts_with("mnz.checkpoint")), "{a:?}");
+        assert!(a.contains_key("mnz.log_index"));
+    }
+
+    #[test]
+    fn numbers_beyond_int64_are_sent_as_text_and_times_beyond_nanoseconds_left_out() {
+        let mut e = ev();
+        e.seq_no = u64::MAX;
+        e.agent_time = u64::MAX / 1_000_000_000 + 1; // * 10^9 overflows
+        let r = log_record(0, &e, None);
+        assert_eq!(
+            attrs(&r)["mnz.seq_no"],
+            json!({ "stringValue": u64::MAX.to_string() })
+        );
+        assert!(r.get("timeUnixNano").is_none(), "{r}");
+        assert_eq!(r["observedTimeUnixNano"], "1700000005000000000");
+        // and it reads back the same
+        let back = parse_record(&r.to_string()).unwrap();
+        assert_eq!(back.event, e);
+    }
+
+    #[test]
+    fn severities_map_to_otel_numbers() {
+        for (s, n) in [
+            ("trace", 1),
+            ("debug", 5),
+            ("info", 9),
+            ("informational", 9),
+            ("notice", 10),
+            ("warn", 13),
+            ("warning", 13),
+            ("err", 17),
+            ("error", 17),
+            ("crit", 21),
+            ("critical", 21),
+            ("alert", 23),
+            ("emerg", 24),
+            ("emergency", 24),
+            ("WARNING", 13),
+            ("whatever", 0),
+        ] {
+            assert_eq!(severity_number(s), n, "{s}");
+        }
+    }
+
+    #[test]
+    fn a_request_names_the_service_the_scope_and_the_log_key() {
+        let body = request_body("mnz-ledger", &[5; 32], vec![log_record(0, &ev(), None)]);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let rl = &v["resourceLogs"][0];
+        let res: Vec<_> = rl["resource"]["attributes"].as_array().unwrap().clone();
+        assert!(
+            res.contains(&json!({"key": "service.name", "value": {"stringValue": "mnz-ledger"}}))
+        );
+        assert!(res
+            .contains(&json!({"key": "mnz.log_key", "value": {"stringValue": to_hex(&[5; 32])}})));
+        assert_eq!(rl["scopeLogs"][0]["scope"]["name"], "mnz1996-ledger");
+        assert_eq!(
+            rl["scopeLogs"][0]["scope"]["version"],
+            env!("CARGO_PKG_VERSION")
+        );
+        assert_eq!(
+            rl["scopeLogs"][0]["logRecords"].as_array().unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_record_reads_back_as_the_event() {
+        let r = log_record(9, &ev(), None);
+        assert_eq!(
+            parse_record(&r.to_string()).unwrap(),
+            Exported {
+                index: 9,
+                event: ev()
+            }
+        );
+    }
+
+    /// As Loki shows a record: its attributes as text, `.` made `_`, the
+    /// body as the line; and fields of its own beside them.
+    fn flat(e: &Event, index: u64) -> Value {
+        json!({
+            "service_name": "mnz-ledger",
+            "detected_level": "warn",
+            "mnz_log_index": index.to_string(),
+            "mnz_leaf_hash": to_hex(&e.leaf_hash()),
+            "mnz_version": e.version.to_string(),
+            "mnz_tenant_id": e.tenant_id,
+            "mnz_host_id": e.host_id,
+            "mnz_seq_no": e.seq_no.to_string(),
+            "mnz_agent_time": e.agent_time.to_string(),
+            "mnz_ingest_time": e.ingest_time.to_string(),
+            "mnz_event_type": e.event_type,
+            "mnz_severity": e.severity,
+            "body": e.payload,
+        })
+    }
+
+    #[test]
+    fn a_record_as_a_siem_shows_it_reads_back_too() {
+        let back = parse_record(&flat(&ev(), 9).to_string()).unwrap();
+        assert_eq!(
+            back,
+            Exported {
+                index: 9,
+                event: ev()
+            }
+        );
+        // and with the attributes' own names
+        let mut v = flat(&ev(), 9);
+        let m = v.as_object_mut().unwrap();
+        let ty = m.remove("mnz_event_type").unwrap();
+        m.insert("mnz.event_type".into(), ty);
+        assert_eq!(parse_record(&v.to_string()).unwrap().event, ev());
+    }
+
+    #[test]
+    fn a_record_changed_after_export_is_refused() {
+        let mut v = flat(&ev(), 9);
+        v["body"] = json!("{\"user\":\"alice\"}");
+        let err = parse_record(&v.to_string()).unwrap_err();
+        assert!(err.contains("mnz.leaf_hash"), "{err}");
+        // in OTLP form too
+        let mut r = log_record(9, &ev(), None);
+        r["body"]["stringValue"] = json!("x");
+        assert!(parse_record(&r.to_string())
+            .unwrap_err()
+            .contains("mnz.leaf_hash"));
+    }
+
+    #[test]
+    fn a_field_given_twice_is_refused() {
+        let mut v = flat(&ev(), 9);
+        v["mnz.host_id"] = json!("web-2");
+        assert!(parse_record(&v.to_string()).unwrap_err().contains("twice"));
+        let mut r = log_record(9, &ev(), None);
+        r["attributes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"key": "mnz.seq_no", "value": {"intValue": "43"}}));
+        assert!(parse_record(&r.to_string()).unwrap_err().contains("twice"));
+    }
+
+    #[test]
+    fn a_key_twice_in_the_json_text_is_refused() {
+        // JSON readers differ on which of two equal keys counts: refused
+        let t = flat(&ev(), 9).to_string();
+        let dup = t.replacen('{', "{\"mnz_host_id\":\"web-2\",", 1);
+        assert!(parse_record(&dup).unwrap_err().contains("twice"), "{dup}");
+        let r = log_record(9, &ev(), None).to_string();
+        let dup = r.replacen(
+            "{\"stringValue\":",
+            "{\"stringValue\":\"x\",\"stringValue\":",
+            1,
+        );
+        assert!(parse_record(&dup).unwrap_err().contains("twice"), "{dup}");
+    }
+
+    #[test]
+    fn nesting_deep_enough_to_exhaust_the_stack_is_an_error_not_a_crash() {
+        let deep = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+        assert!(parse_record(&deep).is_err());
+        let deep = format!("{}1{}", "{\"a\":".repeat(100_000), "}".repeat(100_000));
+        assert!(parse_record(&deep).is_err());
+    }
+
+    #[test]
+    fn missing_or_malformed_fields_are_refused() {
+        for (k, bad) in [
+            ("mnz_seq_no", json!("042")),
+            ("mnz_seq_no", json!("+42")),
+            ("mnz_seq_no", json!("-1")),
+            ("mnz_seq_no", json!("")),
+            ("mnz_seq_no", json!(4.2)),
+            ("mnz_log_index", json!(null)),
+            ("mnz_tenant_id", json!(7)),
+            ("body", json!({"a": 1})),
+            ("mnz_leaf_hash", json!("zz")),
+        ] {
+            let mut v = flat(&ev(), 9);
+            v[k] = bad.clone();
+            assert!(parse_record(&v.to_string()).is_err(), "{k}={bad}");
+        }
+        for k in ["mnz_log_index", "mnz_severity", "body", "mnz_version"] {
+            let mut v = flat(&ev(), 9);
+            v.as_object_mut().unwrap().remove(k);
+            assert!(parse_record(&v.to_string()).is_err(), "without {k}");
+        }
+        // a number as a JSON number is fine, the leaf hash may be absent
+        let mut v = flat(&ev(), 9);
+        v["mnz_seq_no"] = json!(42);
+        v.as_object_mut().unwrap().remove("mnz_leaf_hash");
+        assert_eq!(parse_record(&v.to_string()).unwrap().event, ev());
+        assert!(parse_record("[1]").is_err());
+        assert!(parse_record("{").is_err());
+    }
+
+    #[cfg(feature = "tools")]
+    #[test]
+    fn the_collectors_answers_mean_taken_busy_or_refused() {
+        assert_eq!(
+            outcome(200, br#"{"partialSuccess":{}}"#),
+            Outcome::Taken {
+                dropped: 0,
+                message: String::new()
+            }
+        );
+        assert_eq!(
+            outcome(200, b""),
+            Outcome::Taken {
+                dropped: 0,
+                message: String::new()
+            }
+        );
+        assert_eq!(
+            outcome(
+                200,
+                br#"{"partialSuccess":{"rejectedLogRecords":"3","errorMessage":"old\nx"}}"#
+            ),
+            Outcome::Taken {
+                dropped: 3,
+                message: "old x".into()
+            }
+        );
+        assert_eq!(
+            outcome(202, br#"{"partialSuccess":{"rejectedLogRecords":2}}"#),
+            Outcome::Taken {
+                dropped: 2,
+                message: String::new()
+            }
+        );
+        for busy in [429, 502, 503, 504] {
+            assert!(
+                matches!(outcome(busy, b"x"), Outcome::Again(m) if m.contains(&busy.to_string()))
+            );
+        }
+        for no in [400, 401, 403, 404, 413, 500, 301, 100] {
+            assert!(
+                matches!(outcome(no, b"why"), Outcome::Refused(m) if m.contains("why")),
+                "{no}"
+            );
+        }
+        // a long or binary answer is cut short and printable
+        let Outcome::Refused(m) = outcome(400, &[0x1b; 5000]) else {
+            panic!()
+        };
+        assert!(m.len() < 400 && !m.contains('\u{1b}'));
+    }
+
+    #[cfg(feature = "tools")]
+    #[test]
+    fn the_export_state_is_checked_when_read() {
+        let d = std::env::temp_dir().join(format!("otlp-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("state.json");
+        assert_eq!(State::load(&f).unwrap(), None);
+        let st = State::new(5, Some(&[9; 32]));
+        st.save(&f).unwrap();
+        assert_eq!(State::load(&f).unwrap(), Some(st));
+        assert_eq!(State::load(&f).unwrap().unwrap().last(), Some([9; 32]));
+        State::new(0, None).save(&f).unwrap();
+        assert_eq!(State::load(&f).unwrap().unwrap().last(), None);
+        let h = to_hex(&[9; 32]);
+        for bad in [
+            json!({"version": 2, "next": 0, "last_leaf": ""}),
+            json!({"version": 1, "next": 0, "last_leaf": h}),
+            json!({"version": 1, "next": 1, "last_leaf": ""}),
+            json!({"version": 1, "next": 1, "last_leaf": "abcd"}),
+            json!({"version": 1, "next": 1, "last_leaf": h, "more": 1}),
+            json!({"version": 1, "next": 1}),
+            json!({}),
+        ] {
+            std::fs::write(&f, bad.to_string()).unwrap();
+            assert!(State::load(&f).is_err(), "{bad}");
+        }
+        std::fs::write(&f, "not json").unwrap();
+        assert!(State::load(&f).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(feature = "tools")]
+    #[test]
+    fn targets_take_the_options_their_scheme_needs() {
+        let p = std::path::Path::new("ca.pem");
+        assert!(Target::new("http://127.0.0.1:4318/v1/logs", None, None).is_ok());
+        assert_eq!(
+            Target::new("http://127.0.0.1:4318", None, None)
+                .unwrap()
+                .path,
+            "/v1/logs"
+        );
+        assert_eq!(
+            Target::new("http://127.0.0.1:4318/", None, None)
+                .unwrap()
+                .path,
+            "/v1/logs"
+        );
+        assert_eq!(
+            Target::new("http://127.0.0.1:4318/x/v1/logs", None, None)
+                .unwrap()
+                .path,
+            ""
+        );
+        assert!(Target::new("http://x/v1/logs", Some(p), None)
+            .err()
+            .unwrap()
+            .contains("https"));
+        assert!(Target::new("http://x/v1/logs", None, Some((p, p)))
+            .err()
+            .unwrap()
+            .contains("https"));
+        assert!(Target::new("https://x/v1/logs", None, None)
+            .err()
+            .unwrap()
+            .contains("--ca"));
+        assert!(Target::new("ftp://x/v1/logs", None, None)
+            .err()
+            .unwrap()
+            .contains("http"));
+        assert!(Target::new("x:4318", None, None).is_err());
+        assert!(
+            Target::new("https://x/v1/logs", Some(p), None).is_err(),
+            "no such CA file"
+        );
+    }
+
+    #[test]
+    fn a_record_matches_only_the_event_its_bundle_proves() {
+        let mut b = crate::bundle::sample_bundle(false);
+        let inc = b.inclusion.clone().unwrap();
+        let e: Event = inc.event.as_ref().unwrap().into();
+        let rec = Exported {
+            index: inc.index as u64,
+            event: e.clone(),
+        };
+        check_record(&b, &rec).unwrap();
+        // another index
+        let other = Exported {
+            index: rec.index + 1,
+            event: e.clone(),
+        };
+        assert!(check_record(&b, &other).unwrap_err().contains("index"));
+        // another event
+        let mut changed = e.clone();
+        changed.payload.push('!');
+        let err = check_record(
+            &b,
+            &Exported {
+                index: rec.index,
+                event: changed.clone(),
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("not the event"), "{err}");
+        // a bundle that proves a leaf only
+        let leaf_only = b.inclusion.as_mut().unwrap();
+        leaf_only.event = None;
+        leaf_only.leaf = Some(to_hex(&e.leaf_hash()));
+        check_record(&b, &rec).unwrap();
+        assert!(check_record(
+            &b,
+            &Exported {
+                index: rec.index,
+                event: changed
+            }
+        )
+        .is_err());
+        // a bundle that proves no event
+        b.inclusion = None;
+        assert!(check_record(&b, &rec)
+            .unwrap_err()
+            .contains("proves no event"));
+    }
+}

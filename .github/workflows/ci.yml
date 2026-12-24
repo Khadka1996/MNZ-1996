@@ -135,6 +135,25 @@ jobs:
           MNZ_REQUIRE_TPM_TESTS: "1"
         run: cargo test --locked --test tpm -- --nocapture
 
+      - name: Download the OpenTelemetry Collector and Grafana Loki (pinned, checked)
+        run: |
+          mkdir -p "$RUNNER_TEMP/otel" && cd "$RUNNER_TEMP/otel"
+          curl -sSfL -o otelcol.tgz https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.167.0/otelcol_0.167.0_linux_amd64.tar.gz
+          curl -sSfL -o loki.zip https://github.com/grafana/loki/releases/download/v3.7.11/loki-linux-amd64.zip
+          printf '%s  otelcol.tgz\n%s  loki.zip\n' \
+            e8a6ff7207221f7db70772c3eb9fdacee8d90153c8809fb34cfc2bf3037b02b2 \
+            85063c20203a7c1f24c2eaab3b057ae088a849118a1ee7828351785ce195af79 | sha256sum -c
+          tar xzf otelcol.tgz otelcol
+          unzip -q loki.zip loki-linux-amd64
+
+      - name: Events through a real Collector into Loki, checked back against the log (must run, never skip)
+        working-directory: shield/ledger-rs
+        env:
+          MNZ_OTELCOL: ${{ runner.temp }}/otel/otelcol
+          MNZ_LOKI: ${{ runner.temp }}/otel/loki-linux-amd64
+          MNZ_REQUIRE_OTLP_TESTS: "1"
+        run: cargo test --locked --test otlp -- --nocapture
+
       - name: Verifier-only build (no operational tools)
         working-directory: shield/ledger-rs
         run: cargo test --locked --no-default-features --features bundle --lib --bins

@@ -240,6 +240,43 @@ pub fn client_config(ca: &Path, cert: &Path, key: &Path) -> Result<Arc<ClientCon
     Ok(Arc::new(cfg))
 }
 
+/// Client side for a server that is not `mnz-ingest` (an OpenTelemetry
+/// Collector): its certificate must chain to `ca` (no system roots), and a
+/// client certificate is shown only if given.
+pub fn https_client_config(
+    ca: &Path,
+    client: Option<(&Path, &Path)>,
+) -> Result<Arc<ClientConfig>, String> {
+    let b = ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&tls13_only())
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots(ca)?);
+    let cfg = match client {
+        Some((cert, key)) => b
+            .with_client_auth_cert(load_certs(cert)?, load_key(key)?)
+            .map_err(|e| format!("client certificate: {e}"))?,
+        None => b.with_no_client_auth(),
+    };
+    Ok(Arc::new(cfg))
+}
+
+/// One request to an `https://` endpoint, on a fresh TLS 1.3 connection;
+/// sending it and reading the whole response may take `timeout`.
+pub fn https_request(
+    ep: &crate::http1::Endpoint,
+    tls: Arc<ClientConfig>,
+    method: &str,
+    path: &str,
+    body: Option<(&[u8], &str)>,
+    timeout: Duration,
+) -> Result<crate::http1::Response, String> {
+    let name = ServerName::try_from(ep.host().to_string())
+        .map_err(|e| format!("server name {}: {e}", ep.host()))?;
+    let tcp = ep.connect(timeout)?;
+    let conn = ClientConnection::new(tls, name).map_err(|e| e.to_string())?;
+    ep.exchange(StreamOwned::new(conn, tcp), method, path, body)
+}
+
 // ------------------------------- identity -------------------------------
 
 fn dns_label_ok(s: &str) -> bool {
