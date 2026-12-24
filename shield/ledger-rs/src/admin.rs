@@ -65,6 +65,11 @@ pub enum AdminRequest {
         host: String,
         minutes: u64,
     },
+    /// Call off a host's unused join token.
+    CancelJoin {
+        tenant: String,
+        host: String,
+    },
 }
 
 /// Where to generate the new log key inside a PKCS#11 token.
@@ -117,6 +122,13 @@ pub fn pubkey_json(s: &Store) -> serde_json::Value {
     })
 }
 
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// Apply one command to a store opened for writing.
 pub fn apply(s: &mut Store, req: &AdminRequest) -> AdminReply {
     match req {
@@ -130,11 +142,7 @@ pub fn apply(s: &mut Store, req: &AdminRequest) -> AdminReply {
                     "{tenant}/{host} is already enrolled; revoke it first (revoke-host) to join it again"
                 ));
             }
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            match crate::enroll::new_token(s.dir(), tenant, host, *minutes, now) {
+            match crate::enroll::new_token(s.dir(), tenant, host, *minutes, unix_now()) {
                 Ok((secret, expires)) => AdminReply::ok(
                     format!(
                         "join token for {tenant}/{host}: works once, until {expires} (Unix time)"
@@ -145,8 +153,21 @@ pub fn apply(s: &mut Store, req: &AdminRequest) -> AdminReply {
             }
         }
         AdminRequest::RegisterHost { tenant, host, key } => {
-            match s.register_host(tenant, host, key) {
-                Ok(()) => AdminReply::ok(format!("registered {tenant}/{host}"), None),
+            if let Err(e) = s.register_host(tenant, host, key) {
+                return AdminReply::fail(e);
+            }
+            // a token made for it must not enrol it again later
+            match crate::enroll::drop_tokens(s.dir(), tenant, host, unix_now()) {
+                Ok(_) => AdminReply::ok(format!("registered {tenant}/{host}"), None),
+                Err(e) => AdminReply::fail(format!(
+                    "registered {tenant}/{host}, but its join token could not be removed (cancel-join): {e}"
+                )),
+            }
+        }
+        AdminRequest::CancelJoin { tenant, host } => {
+            match crate::enroll::drop_tokens(s.dir(), tenant, host, unix_now()) {
+                Ok(0) => AdminReply::fail(format!("no unused join token for {tenant}/{host}")),
+                Ok(_) => AdminReply::ok(format!("join token for {tenant}/{host} called off"), None),
                 Err(e) => AdminReply::fail(e),
             }
         }

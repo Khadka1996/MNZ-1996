@@ -5,6 +5,7 @@
 //!   mnz-ledger register-host --store DIR --tenant T --host H --key HEX
 //!   mnz-ledger revoke-host   --store DIR --tenant T --host H --reason TEXT
 //!   mnz-ledger join-token    --store DIR --tenant T --host H --ca ROOT.pem [--minutes N]
+//!   mnz-ledger cancel-join   --store DIR --tenant T --host H
 //!   mnz-ledger rotate-key    --store DIR [--pkcs11-module LIB --pkcs11-token LABEL --pkcs11-key NEW-LABEL]
 //!   mnz-ledger append        --store DIR [--require-auth] [--checkpoint-every N]   (stdin: JSON lines)
 //!   mnz-ledger checkpoint    --store DIR
@@ -101,6 +102,7 @@ USAGE:
   mnz-ledger register-host --store DIR --tenant T --host H --key HEX
   mnz-ledger revoke-host   --store DIR --tenant T --host H --reason TEXT
   mnz-ledger join-token    --store DIR --tenant T --host H --ca ROOT.pem [--minutes N]
+  mnz-ledger cancel-join   --store DIR --tenant T --host H
   mnz-ledger rotate-key    --store DIR [--pkcs11-module LIB --pkcs11-token LABEL --pkcs11-key NEW-LABEL]
   mnz-ledger append        --store DIR [--require-auth] [--checkpoint-every N]  (JSON lines on stdin)
   mnz-ledger checkpoint    --store DIR
@@ -221,6 +223,13 @@ fn main() {
         }
         "pubkey" => print_pubkey(&Store::open(dir, false).unwrap_or_else(|e| die(2, e))),
         "join-token" => join_token(dir, &a),
+        "cancel-join" => run_admin(
+            dir,
+            AdminRequest::CancelJoin {
+                tenant: a.req("tenant").unwrap_or_else(|e| die(2, e)).into(),
+                host: a.req("host").unwrap_or_else(|e| die(2, e)).into(),
+            },
+        ),
         "revoke-host" => run_admin(
             dir,
             AdminRequest::RevokeHost {

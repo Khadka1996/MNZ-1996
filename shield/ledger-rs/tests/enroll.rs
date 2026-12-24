@@ -58,7 +58,19 @@ fn run(bin: &str, args: &[&str], stdin: &str) -> Output {
         .spawn()
         .unwrap();
     let _ = c.stdin.take().unwrap().write_all(stdin.as_bytes());
-    c.wait_with_output().unwrap()
+    // a hung program fails the test instead of hanging it
+    let pid = c.id();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(c.wait_with_output());
+    });
+    match rx.recv_timeout(Duration::from_secs(60)) {
+        Ok(o) => o.unwrap(),
+        Err(_) => {
+            let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+            panic!("{bin} {args:?} did not finish within 60 s");
+        }
+    }
 }
 
 fn ok(bin: &str, args: &[&str]) -> String {
@@ -245,15 +257,13 @@ fn try_start(
 }
 
 fn start(name: &str, hours: u64) -> Env {
+    start_with(name, hours, IngestConfig::default())
+}
+
+fn start_with(name: &str, hours: u64, cfg: IngestConfig) -> Env {
     let d = tmp(name);
     let pki = pki(&d, Some("mnz"));
-    let (bound, log) = try_start(
-        &d,
-        files(&d, None),
-        Some(issuing(&d, hours)),
-        IngestConfig::default(),
-    )
-    .unwrap();
+    let (bound, log) = try_start(&d, files(&d, None), Some(issuing(&d, hours)), cfg).unwrap();
     Env {
         store: d.join("store"),
         d,
@@ -526,6 +536,167 @@ fn a_revoked_host_is_refused_renewal() {
     let err = c.renew().err().unwrap();
     assert!(err.contains("not enrolled"), "{err}");
     assert!(e.said("renewal refused"));
+    // a new connection with its certificate is refused at once
+    let mut again = client_for(&e, &j.ca_pem, &j.client_pem, "rv2");
+    assert!(again.send(&lines(&state, 1, 1)[0]).is_err());
+    assert!(e.said("closed: host acme/web-1 is not enrolled"));
+
+    // web-1 rebuilt and enrolled again: the old certificate stays dead
+    let t2 = token(&e, "web-1");
+    let (state2, pk2) = agent(&e, "web-1-new");
+    let j2 = join(
+        &t2,
+        &join_addr(&e),
+        "localhost",
+        &pk2,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let err = c.renew().err().unwrap();
+    assert!(err.contains("earlier enrolment"), "{err}");
+    let mut old = client_for(&e, &j.ca_pem, &j.client_pem, "rv3");
+    assert!(old.send(&lines(&state, 1, 1)[0]).is_err());
+    assert!(e.said("closed: this certificate is from an earlier enrolment"));
+    // the new one works and renews
+    let _ = state2;
+    let mut new = client_for(&e, &j2.ca_pem, &j2.client_pem, "rv4");
+    assert!(new.renew().is_ok());
+}
+
+#[test]
+fn only_certificates_this_server_issued_are_renewed() {
+    // web-1 is enrolled, but its certificate comes straight from the root
+    let e = start("rootcert", 24);
+    let t = token(&e, "web-1");
+    let (_, pk) = agent(&e, "web-1");
+    join(
+        &t,
+        &join_addr(&e),
+        "localhost",
+        &pk,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let key = KeyPair::generate().unwrap();
+    let mut cp = CertificateParams::new(vec!["web-1.acme.mnz".to_string()]).unwrap();
+    cp.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let now = time::OffsetDateTime::now_utc();
+    cp.not_before = now - time::Duration::hours(1);
+    cp.not_after = now + time::Duration::days(1);
+    let cert = cp.signed_by(&key, &e.pki.root).unwrap();
+    let pem = format!("{}{}", key.serialize_pem(), cert.pem());
+    let mut c = client_for(&e, &e.pki.root_pem, &pem, "fromroot");
+    let err = c.renew().err().unwrap();
+    assert!(
+        err.contains("only certificates this server issued"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_host_has_one_live_token_and_none_after_it_joined_or_was_revoked() {
+    let e = start("tokens", 24);
+    let addr = join_addr(&e);
+    let ten = Duration::from_secs(10);
+    // a new token replaces the one before
+    let first = token(&e, "web-1");
+    let second = token(&e, "web-1");
+    let (_, pk) = agent(&e, "web-1");
+    let err = join(&first, &addr, "localhost", &pk, ten).err().unwrap();
+    assert!(err.contains("unknown or already used"), "{err}");
+    join(&second, &addr, "localhost", &pk, ten).unwrap();
+    // joining used it up; enrolling the host another way drops its token
+    let text = fs::read_to_string(e.store.join("join-tokens.json")).unwrap();
+    assert!(!text.contains("web-1"), "{text}");
+    let t4 = token(&e, "web-4");
+    let (_, pk4) = agent(&e, "web-4");
+    ok(
+        LEDGER,
+        &[
+            "register-host",
+            "--store",
+            p(&e.store),
+            "--tenant",
+            "acme",
+            "--host",
+            "web-4",
+            "--key",
+            &to_hex(&pk4),
+        ],
+    );
+    let text = fs::read_to_string(e.store.join("join-tokens.json")).unwrap();
+    assert!(!text.contains("web-4"), "{text}");
+    let (_, pk5) = agent(&e, "web-4b");
+    let err = join(&t4, &addr, "localhost", &pk5, ten).err().unwrap();
+    assert!(err.contains("unknown or already used"), "{err}");
+    // and a token can be called off before it is used
+    let t3 = token(&e, "web-3");
+    ok(
+        LEDGER,
+        &[
+            "cancel-join",
+            "--store",
+            p(&e.store),
+            "--tenant",
+            "acme",
+            "--host",
+            "web-3",
+        ],
+    );
+    let (_, pk3) = agent(&e, "web-3");
+    let err = join(&t3, &addr, "localhost", &pk3, ten).err().unwrap();
+    assert!(err.contains("unknown or already used"), "{err}");
+    let out = fails(
+        LEDGER,
+        &[
+            "cancel-join",
+            "--store",
+            p(&e.store),
+            "--tenant",
+            "acme",
+            "--host",
+            "web-3",
+        ],
+    );
+    assert!(out.contains("no unused join token for acme/web-3"), "{out}");
+}
+
+#[test]
+fn an_open_connection_is_closed_once_its_host_is_revoked() {
+    let cfg = IngestConfig {
+        cert_recheck: Duration::from_millis(100),
+        ..IngestConfig::default()
+    };
+    let e = start_with("recheck", 24, cfg);
+    let t = token(&e, "web-1");
+    let (state, pk) = agent(&e, "web-1");
+    let j = join(
+        &t,
+        &join_addr(&e),
+        "localhost",
+        &pk,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let mut c = client_for(&e, &j.ca_pem, &j.client_pem, "rc");
+    send_all(&mut c, &lines(&state, 0, 1));
+    ok(
+        LEDGER,
+        &[
+            "revoke-host",
+            "--store",
+            p(&e.store),
+            "--tenant",
+            "acme",
+            "--host",
+            "web-1",
+            "--reason",
+            "laptop stolen",
+        ],
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(c.send(&lines(&state, 1, 1)[0]).is_err());
+    assert!(e.said("closed: host acme/web-1 is not enrolled"));
 }
 
 #[test]
@@ -705,6 +876,10 @@ fn renewal_requests_are_checked() {
 #[test]
 fn only_a_certificate_for_one_host_is_renewed() {
     let e = start("twonames", 24);
+    let int = Issuer::new(
+        e.pki.int_params.clone(),
+        KeyPair::from_pem(&e.pki.int_key.serialize_pem()).unwrap(),
+    );
     let key = KeyPair::generate().unwrap();
     let mut cp = CertificateParams::new(vec![
         "web-1.acme.mnz".to_string(),
@@ -715,11 +890,12 @@ fn only_a_certificate_for_one_host_is_renewed() {
     let now = time::OffsetDateTime::now_utc();
     cp.not_before = now - time::Duration::hours(1);
     cp.not_after = now + time::Duration::days(1);
-    let cert = cp.signed_by(&key, &e.pki.root).unwrap();
-    let pem = format!("{}{}", key.serialize_pem(), cert.pem());
+    let cert = cp.signed_by(&key, &int).unwrap();
+    let int_pem = fs::read_to_string(e.d.join("int.pem")).unwrap();
+    let pem = format!("{}{}{int_pem}", key.serialize_pem(), cert.pem());
     let mut c = client_for(&e, &e.pki.root_pem, &pem, "two");
-    let err = c.renew().err().unwrap();
-    assert!(err.contains("not one HOST.TENANT.mnz name"), "{err}");
+    assert!(c.renew().is_err());
+    assert!(e.said("is not one HOST.TENANT.mnz name"));
 }
 
 /// A server that answers one line with `result` and a certificate for a

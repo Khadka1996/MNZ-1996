@@ -680,6 +680,10 @@ struct Tracker {
     seq: SeqChecker,
     /// hosts whose enrolment was revoked (and not renewed)
     revoked: std::collections::HashSet<HostId>,
+    /// log index of the registration of each enrolled host: certificates
+    /// mnz-ingest issued belong to one enrolment
+    #[serde(default, with = "crate::pairs")]
+    enrolment: HashMap<HostId, u64>,
     /// every agent key any host has used: a key is never enrolled twice
     keys_used: std::collections::HashSet<[u8; 32]>,
     ledger_seq: u64,
@@ -929,6 +933,7 @@ impl Tracker {
                 }
                 self.keys_used.insert(pk);
                 self.last_seen.insert(key.clone(), e.ingest_time);
+                self.enrolment.insert(key.clone(), index as u64);
                 self.hosts.insert(
                     key,
                     HostKey {
@@ -947,6 +952,7 @@ impl Tracker {
                         key.0, key.1
                     ));
                 }
+                self.enrolment.remove(&key);
                 self.revoked.insert(key);
             }
             EV_KEY_ROTATED => {
@@ -2499,6 +2505,17 @@ impl Store {
         self.tracker
             .hosts
             .contains_key(&(tenant.to_string(), host.to_string()))
+    }
+
+    /// Which enrolment of `tenant`/`host` is current: the log index of its
+    /// registration; `None` if it is not enrolled. 0 for a host enrolled
+    /// before this was kept.
+    pub fn enrolment(&self, tenant: &str, host: &str) -> Option<u64> {
+        let k = (tenant.to_string(), host.to_string());
+        self.tracker
+            .hosts
+            .contains_key(&k)
+            .then(|| self.tracker.enrolment.get(&k).copied().unwrap_or(0))
     }
 
     /// Hosts whose enrolment is revoked.

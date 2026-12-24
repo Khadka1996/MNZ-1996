@@ -194,7 +194,9 @@ pub fn new_token(
         return Err(format!("a token lasts 1..={MAX_TOKEN_MINUTES} minutes"));
     }
     let mut b = load(dir)?;
-    b.tokens.retain(|e| e.expires > now);
+    // one live token per host: a new one replaces the one before
+    b.tokens
+        .retain(|e| e.expires > now && (e.tenant != tenant || e.host != host));
     if b.tokens.len() >= MAX_TOKENS {
         return Err(format!(
             "{MAX_TOKENS} unused tokens already; wait for some to expire"
@@ -244,6 +246,120 @@ pub fn use_token(dir: &Path, secret: &[u8; 32], now: u64) -> Result<(), String> 
     let mut b = load(dir)?;
     b.tokens.retain(|e| e.sha256 != id);
     save(dir, b, now)
+}
+
+/// The certificates mnz-ingest issued, per host: only these are renewed,
+/// and only while the enrolment they were issued in lasts.
+pub const ISSUED_FILE: &str = "issued-certs.json";
+/// Serials kept per host: the newest and the one before (still in use
+/// on connections opened before the renewal).
+const KEEP_SERIALS: usize = 2;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Issued {
+    tenant: String,
+    host: String,
+    /// log index of the registration the certificates belong to
+    enrolment: u64,
+    serials: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IssuedBook {
+    version: u32,
+    hosts: Vec<Issued>,
+}
+
+fn load_issued(dir: &Path) -> Result<IssuedBook, String> {
+    let path = dir.join(ISSUED_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(IssuedBook {
+                version: 1,
+                hosts: Vec::new(),
+            })
+        }
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let b: IssuedBook =
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    if b.version != 1 {
+        return Err(format!(
+            "{}: unsupported version {}",
+            path.display(),
+            b.version
+        ));
+    }
+    Ok(b)
+}
+
+/// Note that certificate `serial` was issued to `tenant`/`host` in the
+/// enrolment registered at log index `enrolment`. A new enrolment forgets
+/// every certificate of the one before.
+pub fn record_issued(
+    dir: &Path,
+    tenant: &str,
+    host: &str,
+    enrolment: u64,
+    serial: &str,
+) -> Result<(), String> {
+    let mut b = load_issued(dir)?;
+    match b
+        .hosts
+        .iter_mut()
+        .find(|e| e.tenant == tenant && e.host == host)
+    {
+        Some(e) if e.enrolment == enrolment => {
+            e.serials.push(serial.to_string());
+            let extra = e.serials.len().saturating_sub(KEEP_SERIALS);
+            e.serials.drain(..extra);
+        }
+        Some(e) => {
+            e.enrolment = enrolment;
+            e.serials = vec![serial.to_string()];
+        }
+        None => b.hosts.push(Issued {
+            tenant: tenant.into(),
+            host: host.into(),
+            enrolment,
+            serials: vec![serial.to_string()],
+        }),
+    }
+    let text = serde_json::to_string_pretty(&b).map_err(|e| e.to_string())?;
+    crate::fsutil::atomic_write(&dir.join(ISSUED_FILE), text.as_bytes(), true)
+}
+
+/// Is `serial` one of the newest certificates issued to `tenant`/`host`
+/// in the enrolment registered at log index `enrolment`?
+pub fn is_current(
+    dir: &Path,
+    tenant: &str,
+    host: &str,
+    enrolment: u64,
+    serial: &str,
+) -> Result<bool, String> {
+    Ok(load_issued(dir)?.hosts.iter().any(|e| {
+        e.tenant == tenant
+            && e.host == host
+            && e.enrolment == enrolment
+            && e.serials.iter().any(|s| s == serial)
+    }))
+}
+
+/// Remove every token for `tenant`/`host` (it was enrolled, or its join
+/// is called off). Returns how many there were.
+pub fn drop_tokens(dir: &Path, tenant: &str, host: &str, now: u64) -> Result<usize, String> {
+    let mut b = load(dir)?;
+    let before = b.tokens.len();
+    b.tokens.retain(|e| e.tenant != tenant || e.host != host);
+    let n = before - b.tokens.len();
+    if n > 0 {
+        save(dir, b, now)?;
+    }
+    Ok(n)
 }
 
 #[cfg(test)]
@@ -348,6 +464,68 @@ mod tests {
         let text = std::fs::read_to_string(d.join(TOKENS_FILE)).unwrap();
         assert!(!text.contains(&secret_id(&d1)), "{text}");
         assert!(text.contains("web-3"), "{text}");
+    }
+
+    #[test]
+    fn only_the_newest_certificates_of_the_current_enrolment_are_current() {
+        let d = tmp("issued");
+        let dir = d.as_path();
+        // nothing issued yet
+        assert!(!is_current(dir, "acme", "web-1", 7, "aa").unwrap());
+        record_issued(dir, "acme", "web-1", 7, "aa").unwrap();
+        assert!(is_current(dir, "acme", "web-1", 7, "aa").unwrap());
+        // bound to the host and to the enrolment
+        assert!(!is_current(dir, "acme", "web-2", 7, "aa").unwrap());
+        assert!(!is_current(dir, "beta", "web-1", 7, "aa").unwrap());
+        assert!(!is_current(dir, "acme", "web-1", 8, "aa").unwrap());
+        // a renewal keeps the one before, not older ones
+        record_issued(dir, "acme", "web-1", 7, "bb").unwrap();
+        assert!(is_current(dir, "acme", "web-1", 7, "aa").unwrap());
+        record_issued(dir, "acme", "web-1", 7, "cc").unwrap();
+        assert!(!is_current(dir, "acme", "web-1", 7, "aa").unwrap());
+        assert!(is_current(dir, "acme", "web-1", 7, "bb").unwrap());
+        assert!(is_current(dir, "acme", "web-1", 7, "cc").unwrap());
+        // another host is kept apart
+        record_issued(dir, "acme", "web-2", 9, "dd").unwrap();
+        assert!(is_current(dir, "acme", "web-1", 7, "cc").unwrap());
+        // a new enrolment starts again: nothing from the one before works
+        record_issued(dir, "acme", "web-1", 12, "ee").unwrap();
+        assert!(!is_current(dir, "acme", "web-1", 7, "cc").unwrap());
+        assert!(!is_current(dir, "acme", "web-1", 12, "cc").unwrap());
+        assert!(is_current(dir, "acme", "web-1", 12, "ee").unwrap());
+        assert!(is_current(dir, "acme", "web-2", 9, "dd").unwrap());
+        // the file is private and fails closed when unreadable
+        use std::os::unix::fs::PermissionsExt;
+        let f = dir.join(ISSUED_FILE);
+        assert_eq!(
+            std::fs::metadata(&f).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::write(&f, "{").unwrap();
+        assert!(is_current(dir, "acme", "web-1", 12, "ee").is_err());
+        assert!(record_issued(dir, "acme", "web-1", 12, "ff").is_err());
+        std::fs::write(&f, r#"{"version":2,"hosts":[]}"#).unwrap();
+        assert!(is_current(dir, "acme", "web-1", 12, "ee").is_err());
+    }
+
+    #[test]
+    fn a_host_has_one_live_token_at_a_time() {
+        let d = tmp("onelive");
+        let (a, _) = new_token(&d, "acme", "web-1", 60, 1000).unwrap();
+        let (b, _) = new_token(&d, "acme", "web-1", 60, 1000).unwrap();
+        let (c, _) = new_token(&d, "acme", "web-2", 60, 1000).unwrap();
+        let (x, _) = new_token(&d, "other", "web-1", 60, 1000).unwrap();
+        assert!(check_token(&d, &a, "acme", "web-1", 1000).is_err());
+        assert!(check_token(&d, &b, "acme", "web-1", 1000).is_ok());
+        // dropping a host's tokens leaves the others
+        assert_eq!(drop_tokens(&d, "acme", "web-1", 1000).unwrap(), 1);
+        assert!(check_token(&d, &b, "acme", "web-1", 1000).is_err());
+        assert!(check_token(&d, &c, "acme", "web-2", 1000).is_ok());
+        assert!(check_token(&d, &x, "other", "web-1", 1000).is_ok());
+        assert_eq!(drop_tokens(&d, "acme", "web-1", 1000).unwrap(), 0);
+        // and nothing to drop is no error, even without a file
+        let empty = tmp("onelive-empty");
+        assert_eq!(drop_tokens(&empty, "acme", "web-1", 0).unwrap(), 0);
     }
 
     #[test]

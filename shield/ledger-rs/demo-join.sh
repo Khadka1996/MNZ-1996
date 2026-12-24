@@ -50,16 +50,17 @@ if "$B/mnz-agent" join --token "$TOKEN" --connect "$JOIN" --server-name localhos
   echo "TOKEN WORKED TWICE"; exit 1
 fi
 
-say "7. INCIDENT: web-1 is revoked in the ledger; its certificate is not renewed again"
+say "7. INCIDENT: web-1 is revoked in the ledger; its certificates are refused and not renewed"
 "$B/mnz-ledger" revoke-host --store "$D/store" --tenant acme --host web-1 --reason "host compromised"
 printf 'attacker: rm -rf /var/log\n' >> "$D/auth.log"
 "$B/mnz-agent" run --state "$D/host/agent.json" --file "$D/auth.log" > "$D/more.jsonl"
 if "$B/mnz-send" --connect "$ADDR" --server-name localhost --ca "$D/host/ca.pem" \
-  --cert "$D/host/client.pem" --key "$D/host/client.pem" --renew-before 90000 < "$D/more.jsonl" 2> "$D/send.log"; then
+  --cert "$D/host/client.pem" --key "$D/host/client.pem" --renew-before 90000 \
+  --give-up-after 3 < "$D/more.jsonl" 2> "$D/send.log"; then
   echo "REVOKED HOST STILL SENDS"; exit 1
 fi
-grep -o "renewal failed: [^;]*" "$D/send.log" | head -1
-grep -c "REJECTED" "$D/send.log" | xargs echo "events refused:"
+grep -q "not enrolled" "$D/send.log" || { echo "NO REASON GIVEN"; cat "$D/send.log"; exit 1; }
+grep -o "giving up: .*" "$D/send.log" | head -1
 
 say "8. the store verifies, and records the join"
 "$B/mnz-ledger" checkpoint --store "$D/store" > /dev/null

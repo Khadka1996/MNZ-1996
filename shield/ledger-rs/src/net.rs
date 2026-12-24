@@ -1133,6 +1133,12 @@ fn handle(
         Ok(slot) => slot,
         Err(e) => return hang_up(&mut s, e),
     };
+    // a certificate this server issued works only while its enrolment does
+    if let Some(issuer) = issuer {
+        if let Err(e) = check_issued(&peer, issuer, &jobs) {
+            return hang_up(&mut s, e);
+        }
+    }
     log(&format!(
         "connected: {names} (certificate serial {})",
         crate::issuer::serial_of(&peer).unwrap_or_else(|_| "?".into())
@@ -1158,6 +1164,11 @@ fn handle(
             if let Err(e) = still_valid(&*now_tls.verifier, &chain) {
                 let why = format!("client certificate no longer valid: {e}");
                 return hang_up(r.get_mut(), why);
+            }
+            if let Some(issuer) = issuer {
+                if let Err(e) = check_issued(&peer, issuer, &jobs) {
+                    return hang_up(r.get_mut(), e);
+                }
             }
             checked = (now_tls.generation, Instant::now());
         }
@@ -1233,9 +1244,6 @@ fn renew(
     if renewed {
         return Err("one renewal per connection: connect again with the new certificate".into());
     }
-    let name = cert_names(peer)?;
-    let (tenant, host) =
-        identity_of(&name).ok_or_else(|| format!("'{name}' is not one HOST.TENANT.mnz name"))?;
     let key: [u8; 65] = hex_exact("tls_key", &req.tls_key)?;
     check_proof(
         &key,
@@ -1243,13 +1251,59 @@ fn renew(
         &[&req.tls_key],
         &hex_proof(&req.proof)?,
     )?;
-    let (t, h) = (tenant.clone(), host.clone());
-    if !on_store(jobs, move |s| s.is_enrolled(&t, &h))? {
+    if !issuer.issued_by_me(peer) {
+        return Err(
+            "only certificates this server issued are renewed: join with a token (mnz-agent join)"
+                .into(),
+        );
+    }
+    let name = cert_names(peer)?;
+    let (tenant, host) =
+        identity_of(&name).ok_or_else(|| format!("'{name}' is not one HOST.TENANT.mnz name"))?;
+    let old = crate::issuer::serial_of(peer)?;
+    // made first, never sent unless the old one is still current
+    let pem = issuer.issue(&name, &key)?;
+    let new = crate::issuer::pem_serial(&pem)?;
+    on_store(jobs, move |s| -> Result<(), String> {
+        let enrolment = current_enrolment(s, &tenant, &host, &old)?;
+        crate::enroll::record_issued(s.dir(), &tenant, &host, enrolment, &new)
+    })??;
+    Ok((name, pem))
+}
+
+/// The enrolment `serial` (a certificate this server issued to
+/// `tenant`/`host`) belongs to, if it is still current: the host is
+/// enrolled, has not been enrolled again since, and has not renewed
+/// twice since.
+fn current_enrolment(s: &Store, tenant: &str, host: &str, serial: &str) -> Result<u64, String> {
+    let enrolment = s
+        .enrolment(tenant, host)
+        .ok_or_else(|| format!("host {tenant}/{host} is not enrolled (revoked?)"))?;
+    if !crate::enroll::is_current(s.dir(), tenant, host, enrolment, serial)? {
         return Err(format!(
-            "host {tenant}/{host} is not enrolled (revoked?): no new certificate"
+            "this certificate is from an earlier enrolment of {tenant}/{host}, or was replaced by newer ones"
         ));
     }
-    Ok((name.clone(), issuer.issue(&name, &key)?))
+    Ok(enrolment)
+}
+
+/// A certificate this server issued works only while it is current (see
+/// `current_enrolment`); other certificates are left to the CA checks.
+fn check_issued(
+    peer: &CertificateDer<'_>,
+    issuer: &CertIssuer,
+    jobs: &mpsc::Sender<Work>,
+) -> Result<(), String> {
+    if !issuer.issued_by_me(peer) {
+        return Ok(());
+    }
+    let name = cert_names(peer)?;
+    let (tenant, host) =
+        identity_of(&name).ok_or_else(|| format!("'{name}' is not one HOST.TENANT.mnz name"))?;
+    let serial = crate::issuer::serial_of(peer)?;
+    on_store(jobs, move |s| {
+        current_enrolment(s, &tenant, &host, &serial).map(|_| ())
+    })?
 }
 
 /// A join: check the request, issue the certificate, then (in the writer)
@@ -1282,13 +1336,21 @@ fn join_request(
     )?;
     // made before the token is used up, never sent unless the join succeeds
     let pem = issuer.issue(&name, &key)?;
+    let serial = crate::issuer::pem_serial(&pem)?;
     let (t, h, a) = (req.tenant, req.host, req.agent_key);
     on_store(jobs, move |s| -> Result<(), String> {
         let now = unix_now();
         crate::enroll::check_token(s.dir(), &secret, &t, &h, now)?;
         // used up first: a token never works twice, even if what follows fails
         crate::enroll::use_token(s.dir(), &secret, now)?;
-        s.register_host(&t, &h, &a)
+        s.register_host(&t, &h, &a)?;
+        // the certificate belongs to this enrolment, and works only in it
+        let enrolment = s
+            .enrolment(&t, &h)
+            .ok_or("registered, but not enrolled: impossible")?;
+        crate::enroll::record_issued(s.dir(), &t, &h, enrolment, &serial).map_err(|e| {
+            format!("{t}/{h} is enrolled, but its certificate could not be recorded (revoke it and join again): {e}")
+        })
     })??;
     Ok((name, pem))
 }

@@ -114,6 +114,13 @@ fn first_cert(pem: &str) -> Result<x509_cert::Certificate, String> {
 }
 
 /// A certificate's serial number, in hex.
+/// The serial number (hex) of the first certificate in `pem`.
+pub fn pem_serial(pem: &str) -> Result<String, String> {
+    Ok(crate::bundle::to_hex(
+        first_cert(pem)?.tbs_certificate.serial_number.as_bytes(),
+    ))
+}
+
 pub fn serial_of(der: &[u8]) -> Result<String, String> {
     let c = x509_cert::Certificate::from_der(der).map_err(|e| e.to_string())?;
     Ok(crate::bundle::to_hex(
@@ -243,6 +250,8 @@ fn subject_key_id(cert: &x509_cert::Certificate) -> Result<Option<Vec<u8>>, Stri
 /// Issues client certificates from the intermediate CA.
 pub struct CertIssuer {
     issuer: Issuer<'static, KeyPair>,
+    /// the intermediate's own certificate
+    ca: CertificateDer<'static>,
     /// the intermediate (and any CA certificates above it but the root),
     /// sent after each new certificate
     chain: Vec<CertificateDer<'static>>,
@@ -298,6 +307,7 @@ impl CertIssuer {
         };
         let me = CertIssuer {
             issuer: Issuer::new(params, key_pair),
+            ca: chain[0].clone(),
             chain,
             lifetime,
         };
@@ -310,6 +320,27 @@ impl CertIssuer {
             format!("a certificate from this intermediate CA is not accepted by the server: {e}")
         })?;
         Ok(me)
+    }
+
+    /// Did this issuer make `leaf`? Checked with rustls-webpki, with the
+    /// intermediate itself as the only trust anchor.
+    pub fn issued_by_me(&self, leaf: &CertificateDer<'_>) -> bool {
+        let Ok(anchor) = webpki::anchor_from_trusted_cert(&self.ca) else {
+            return false;
+        };
+        let Ok(ee) = webpki::EndEntityCert::try_from(leaf) else {
+            return false;
+        };
+        ee.verify_for_usage(
+            webpki::ALL_VERIFICATION_ALGS,
+            &[anchor],
+            &[],
+            rustls::pki_types::UnixTime::now(),
+            webpki::KeyUsage::client_auth(),
+            None,
+            None,
+        )
+        .is_ok()
     }
 
     /// How long issued certificates last.
