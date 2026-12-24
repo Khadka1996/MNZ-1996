@@ -44,6 +44,8 @@ pub mod gossipnet;
 pub mod http1;
 #[cfg(feature = "tools")]
 pub mod keys;
+#[cfg(feature = "tools")]
+pub mod metrics;
 #[cfg(feature = "net")]
 pub mod net;
 #[cfg(kani)]

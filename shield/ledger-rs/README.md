@@ -476,6 +476,37 @@ events by calling them alerts.
 These are simple matches, not a query language: no regular expressions,
 no correlation between rules, no ATT&CK mapping yet.
 
+### `mnz-ledger metrics` — Prometheus text
+
+`mnz-ledger metrics` reads a store (read-only, also while `mnz-ingest`
+runs) and prints its state in the Prometheus text format. There is no
+network listener: point node_exporter's textfile collector at a file
+instead, which `--out` replaces whole so it is never read half-written:
+
+```sh
+mnz-ledger metrics --store log/ --alerts-state alerts.json \
+  --out /var/lib/node_exporter/textfile/mnz.prom --every 60
+```
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `mnz_store_up` | gauge | 1 if the store could be read; 0 (and nothing else, exit status 1) if not |
+| `mnz_log_events_total` | counter | events in the log (its rate is the ingest rate) |
+| `mnz_log_stored_bytes` | gauge | bytes of `events.jsonl` (archived events not counted) |
+| `mnz_checkpoints_total`, `mnz_checkpoint_size`, `mnz_checkpoint_timestamp_seconds` | counter, gauges | checkpoints signed; the latest one's size and time |
+| `mnz_seq_anomalies_total{kind}` | counter | `gap`, `duplicate`, `backwards` |
+| `mnz_hosts{state}` | gauge | `registered`, `revoked` |
+| `mnz_host_last_seen_timestamp_seconds{tenant,host}` | gauge | the ledger's time of the host's last event (of its registration, before it sent any) |
+| `mnz_host_last_seq{tenant,host}` | gauge | the highest sequence number the host sent |
+| `mnz_disk_free_bytes` | gauge | free space on the store's disk |
+| `mnz_alerts_active{kind}`, `mnz_alerts_owed{to}` | gauges | with `--alerts-state`: alerts raised and not cleared; alerts not yet taken by the `--exec` program or written to the `--log` file |
+
+Tenant and host names are label values, escaped as the format requires,
+so no name can end a label or a line and make up a metric of its own
+(checked with Prometheus's own parser). A bad alerts state file is an
+error (exit status 2), not "no alerts". Labels per host: a store with very
+many hosts makes as many series.
+
 ### `mnz-agent` — host agent MVP
 
 Reads one source and emits one signed event per entry on stdout,

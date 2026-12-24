@@ -16,6 +16,7 @@
 //!   mnz-ledger alerts        --store DIR [--state FILE] [--exec PROGRAM] [--log FILE]
 //!                            [--every SECS] [--max-silence SECS] [--min-free-mb N]
 //!                            [--now UNIX] [--rules FILE [--rules-from now|start]]
+//!   mnz-ledger metrics       --store DIR [--out FILE] [--every SECS] [--alerts-state FILE]
 //!   mnz-ledger decoy-new     --store DIR --kind KIND --label TEXT [--value TEXT]
 //!   mnz-ledger decoys        --store DIR
 //!   mnz-ledger decoy-touches --store DIR
@@ -66,6 +67,7 @@ use mnz1996_ledger::admin::{self, AdminPkcs11, AdminReply, AdminRequest};
 use mnz1996_ledger::alerts::{self, free_bytes, Limits, Observed, State, MAX_SEEN_PER_ROUND};
 use mnz1996_ledger::cli::Args;
 use mnz1996_ledger::decoy::Kind;
+use mnz1996_ledger::metrics;
 use mnz1996_ledger::rules::Rules;
 use mnz1996_ledger::store::{ClockFault, Outcome, Store, StoredCosig, MAX_LINE};
 
@@ -88,6 +90,7 @@ USAGE:
   mnz-ledger alerts        --store DIR [--state FILE] [--exec PROGRAM] [--log FILE]
                            [--every SECS] [--max-silence SECS] [--min-free-mb N]
                            [--now UNIX] [--rules FILE [--rules-from now|start]]
+  mnz-ledger metrics       --store DIR [--out FILE] [--every SECS] [--alerts-state FILE]
   mnz-ledger decoy-new     --store DIR --kind KIND --label TEXT [--value TEXT]
                            (KIND: api-key, cloud-key, db-record, admin-user, config-file)
   mnz-ledger decoys        --store DIR
@@ -144,6 +147,7 @@ fn main() {
             "min-free-mb",
             "rules",
             "rules-from",
+            "alerts-state",
         ],
         &["require-auth"],
     )
@@ -295,6 +299,7 @@ fn main() {
             eprintln!("all registered hosts reported within {max}s");
         }
         "alerts" => alerts_cmd(&a, dir),
+        "metrics" => metrics_cmd(&a, dir),
         "clock" => {
             let (skew, delay) = (
                 num("max-skew").unwrap_or(300),
@@ -753,6 +758,62 @@ fn hand_on(prog: &str, alert: &serde_json::Value) -> Result<(), String> {
 /// Watch the store for silence, gaps, a nearly full disk and a log that
 /// shrank. Each alert is a JSON line on stdout and, with --exec, given to
 /// PROGRAM on its stdin; one it does not take waits in the state file.
+/// `mnz-ledger metrics`: the store, and with `--alerts-state` the alerts,
+/// as Prometheus text on stdout or, with `--out`, in a file replaced whole
+/// (for node_exporter's textfile collector). A store that cannot be read
+/// gives `mnz_store_up 0` and exit status 1; a bad alerts state file is a
+/// usage error (2), not "no alerts".
+fn metrics_cmd(a: &Args, dir: &Path) {
+    let every = a.u64_opt("every").unwrap_or_else(|e| die(2, e));
+    if every == Some(0) {
+        die(2, "--every: at least 1 second");
+    }
+    if a.get("out") == Some("") {
+        die(2, "--out: a file to write the metrics to");
+    }
+    let out = a.get("out").map(PathBuf::from);
+    let alerts_state = a.get("alerts-state").map(PathBuf::from);
+    let mut store: Option<Store> = None;
+    loop {
+        let opened = match store.as_mut() {
+            Some(s) => s.refresh(),
+            None => Store::open(dir, false).map(|s| store = Some(s)),
+        };
+        let mut text = match opened {
+            Ok(()) => {
+                let s = store.as_ref().expect("opened above");
+                metrics::of_store(s, free_bytes(s.dir()))
+            }
+            Err(e) => {
+                store = None;
+                eprintln!("mnz-ledger metrics: {e}");
+                metrics::down()
+            }
+        };
+        let up = store.is_some();
+        if let Some(p) = &alerts_state {
+            let st = State::load(p).unwrap_or_else(|e| die(2, e));
+            text.push_str(&metrics::of_alerts(&st));
+        }
+        match &out {
+            Some(f) => metrics::write_file(f, &text).unwrap_or_else(|e| die(2, e)),
+            None => {
+                let mut o = std::io::stdout().lock();
+                if o.write_all(text.as_bytes())
+                    .and_then(|_| o.flush())
+                    .is_err()
+                {
+                    die(2, "output closed");
+                }
+            }
+        }
+        let Some(secs) = every else {
+            exit(if up { 0 } else { 1 });
+        };
+        std::thread::sleep(Duration::from_secs(secs));
+    }
+}
+
 /// Write the alerts owed to the `--log` file, in order, each saved as
 /// written: a crash between a write and its save writes that one again,
 /// and none is lost. The error, if one could not be written.

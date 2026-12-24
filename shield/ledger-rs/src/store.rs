@@ -214,6 +214,17 @@ struct HostRegisteredPayload {
     ed25519: String,
 }
 
+/// What a registered host has sent ([`Store::host_activity`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostActivity {
+    pub tenant: String,
+    pub host: String,
+    /// The ledger's time of its last event, or of its registration.
+    pub last_seen: Option<u64>,
+    /// The highest sequence number it sent.
+    pub last_seq: Option<u64>,
+}
+
 /// A signed hybrid checkpoint as stored (and as a witness keeps it).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -2921,6 +2932,26 @@ impl Store {
             })
             .collect();
         out.sort();
+        out
+    }
+
+    /// Every registered host, with the ledger's time of its last event (of
+    /// its registration, before it sent any: silence counts from then) and
+    /// the highest sequence number it sent, if it sent any; by tenant and
+    /// host.
+    pub fn host_activity(&self) -> Vec<HostActivity> {
+        let mut out: Vec<_> = self
+            .tracker
+            .hosts
+            .keys()
+            .map(|k| HostActivity {
+                tenant: k.0.clone(),
+                host: k.1.clone(),
+                last_seen: self.tracker.last_seen.get(k).copied(),
+                last_seq: self.tracker.last.get(k).map(|(seq, _)| *seq),
+            })
+            .collect();
+        out.sort_by(|a, b| (&a.tenant, &a.host).cmp(&(&b.tenant, &b.host)));
         out
     }
 
