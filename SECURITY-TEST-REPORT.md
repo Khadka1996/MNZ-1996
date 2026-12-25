@@ -142,13 +142,17 @@ Run by `shield/ledger-rs/tests/net.rs` and `demo-network.sh` (both in CI).
 | Valid certificate for host B sending host A's (validly signed) events | **Rejected and logged** (certificate names `HOST.TENANT.mnz`) |
 | Client talks to a server with a different name | **Client refuses** (server certificate checked) |
 | Network retry re-sends already-logged events | **No duplicates** (exact re-send is a no-op) |
+| Connection cut while 64 lines are in flight | **Every line stored once, in order**; the ones stored before the cut are "already logged" when sent again, none refused as out of order |
+| A line not stored (disk nearly full, failed batch) while later lines of the same connection are already on their way | **None of the later ones is stored**, so the line sent again is never behind a stored one (no false replay alarm); the server hangs up, and every connection with a line in a failed batch is marked (unit tests with a real failed write) |
+| Many lines sent ahead to use more than the daily amount | **Refused** at the first line over it: lines are charged when read, before any is stored; the lines before it are still answered |
+| Many lines sent ahead to fill the server's memory | **Bounded**: a connection reads at most 256 KiB ahead before it answers |
 | Flooding one connection | **Throttled** to the configured rate (sender slowed, nothing dropped) |
 | Many junk lines | **Connection closed** after `--max-rejects` rejections |
 | Over-long line (2 MiB) | **Connection closed**, nothing buffered |
 | More connections than `--max-conns` | **Refused** |
 | TLS key file readable by others | **Refused** at startup |
 | Admin socket directory open to other users or a symlink | **Refused** by the server and by `mnz-ledger` (the owner check is code-reviewed only: testing it needs root) |
-| Admin request with unknown fields, an unknown operation, or over 64 KiB | **Refused**, nothing applied |
+| Admin request with unknown fields, an unknown operation, or over 256 KiB | **Refused**, nothing applied |
 | Admin request the store refuses (e.g. a malformed host key) | **Refused** through the socket exactly as on the store (exit 1) |
 | Stale admin socket left by a killed server | **Ignored**: the command falls back to the store, which it can then lock |
 

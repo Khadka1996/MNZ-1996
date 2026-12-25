@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
@@ -12,8 +12,11 @@ use std::time::{Duration, Instant};
 
 use mnz1996_ledger::agent::Agent;
 use mnz1996_ledger::bundle::to_hex;
-use mnz1996_ledger::net::{client_config, serve, Client, IngestConfig, TlsFiles};
+use mnz1996_ledger::net::{client_config, serve, Client, IngestConfig, Pipeline, TlsFiles};
 use mnz1996_ledger::store::Store;
+mod common;
+use common::{proxy, switch};
+
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateRevocationListParams, ExtendedKeyUsagePurpose,
     IsCa, Issuer, KeyIdMethod, KeyPair, KeyUsagePurpose, RevocationReason, RevokedCertParams,
@@ -776,6 +779,10 @@ fn agent_to_ingest_over_the_network_with_the_real_binaries() {
     let msg = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success() && msg.contains("accepted 3"), "{msg}");
 
+    // the checkpoint after the second event follows the answers
+    eventually("a checkpoint", || {
+        Store::open(&store, false).is_ok_and(|s| !s.checkpoints().is_empty())
+    });
     // witness-side commands work while the server holds the store
     run(ledger, &["prove", "--store", &p(&store)]);
     let o = Command::new(ledger)
@@ -1229,5 +1236,393 @@ fn a_failed_batch_is_sent_again_and_nothing_is_lost() {
         .unwrap()
         .iter()
         .any(|l| l.contains("store opened again")));
+    let _ = fs::remove_dir_all(&e.d);
+}
+
+fn client_via(e: &Env, cert: &(PathBuf, PathBuf), addr: SocketAddr) -> Client {
+    let tls = client_config(&e.ca, &cert.0, &cert.1).unwrap();
+    Client::new(&addr.to_string(), "localhost", tls, Duration::from_secs(5)).unwrap()
+}
+
+/// Send all `lines` through `p`, sending again after every error; returns
+/// each line's answer, in order, and how many errors there were.
+fn send_all(p: &mut Pipeline<usize>, lines: &[String]) -> (Vec<(usize, String)>, usize) {
+    let (mut answers, mut errors) = (Vec::new(), 0);
+    let recover = |p: &mut Pipeline<usize>, errors: &mut usize| {
+        *errors += 1;
+        while p.resend().is_err() {
+            *errors += 1;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    for (i, l) in lines.iter().enumerate() {
+        while p.full() {
+            match p.answer() {
+                Ok((n, r)) => answers.push((n, r.result)),
+                Err(_) => recover(p, &mut errors),
+            }
+        }
+        if p.push(i, l.clone()).is_err() {
+            recover(p, &mut errors);
+        }
+    }
+    while p.in_flight() > 0 {
+        match p.answer() {
+            Ok((n, r)) => answers.push((n, r.result)),
+            Err(_) => recover(p, &mut errors),
+        }
+    }
+    (answers, errors)
+}
+
+fn seqs_of(store: &Path, host: &str) -> Vec<u64> {
+    fs::read_to_string(store.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|v| v["event"]["host_id"] == host)
+        .map(|v| v["event"]["seq_no"].as_u64().unwrap())
+        .collect()
+}
+
+/// Unsigned lines for web-2 (not enrolled), `seq` 0, 1, ...: cheap for the
+/// server to check, so that only the network is timed (a debug build
+/// checks signatures slowly).
+fn plain_lines(n: u64) -> Vec<String> {
+    (0..n)
+        .map(|seq| {
+            format!(
+                "{{\"version\":1,\"tenant_id\":\"acme\",\"host_id\":\"web-2\",\"seq_no\":{seq},\
+                 \"agent_time\":1,\"type\":\"log.line\",\"severity\":\"info\",\"payload\":\"line {seq}\"}}"
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_pipelined_sender_is_not_held_back_by_the_network_delay() {
+    // one checkpoint each time the writer stores what has arrived: their
+    // number says how many groups the events were stored in
+    let e = start(
+        "pipeline",
+        IngestConfig {
+            require_auth: false,
+            checkpoint_every: 1,
+            ..Default::default()
+        },
+    );
+    let far = proxy(e.addr, Duration::from_millis(50), None);
+    let lines = plain_lines(250);
+    let n = lines.len();
+    // one line at a time: each waits for a round trip
+    let mut one = Pipeline::new(client_via(&e, &e.other_host, far), 1);
+    let t = Instant::now();
+    let (first, errors) = send_all(&mut one, &lines[..10]);
+    assert!(t.elapsed() >= Duration::from_secs(1), "{:?}", t.elapsed());
+    assert_eq!(errors, 0);
+    assert!(first.iter().all(|(_, r)| r == "accepted"), "{first:?}");
+    let before = Store::open(&e.store, false).unwrap().verify().checkpoints;
+    // 64 ahead: the rest in a few round trips, not one each (24 s)
+    let mut many = Pipeline::new(client_via(&e, &e.other_host, far), 64);
+    let t = Instant::now();
+    let (rest, errors) = send_all(&mut many, &lines[10..]);
+    let took = t.elapsed();
+    assert_eq!(errors, 0);
+    assert_eq!(
+        rest.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+        (0..n - 10).collect::<Vec<_>>()
+    );
+    assert!(rest.iter().all(|(_, r)| r == "accepted"), "{rest:?}");
+    assert!(
+        took < Duration::from_secs(5),
+        "{} lines took {took:?}",
+        n - 10
+    );
+    // and the server stored them in groups, one sync for many
+    let groups = Store::open(&e.store, false).unwrap().verify().checkpoints - before;
+    assert!(
+        groups <= (n - 10) / 4,
+        "{groups} groups for {} lines",
+        n - 10
+    );
+    assert_eq!(
+        seqs_of(&e.store, "web-2"),
+        (0..n as u64).collect::<Vec<_>>()
+    );
+    let _ = fs::remove_dir_all(&e.d);
+}
+
+#[test]
+fn pipelined_lines_survive_a_cut_connection() {
+    let e = start("pipeline-cut", IngestConfig::default());
+    let lines = agent_lines(&e, 200);
+    let n = lines.len();
+    let cut = proxy(e.addr, Duration::from_millis(5), Some(40_000));
+    let mut p = Pipeline::new(client_via(&e, &e.good, cut), 64);
+    let (answers, errors) = send_all(&mut p, &lines);
+    assert!(errors > 0, "the connection was never cut");
+    assert_eq!(
+        answers.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+        (0..n).collect::<Vec<_>>()
+    );
+    // what was stored before the cut is "already logged" when sent again;
+    // nothing is refused as out of order
+    assert!(
+        answers
+            .iter()
+            .all(|(_, r)| r == "accepted" || r == "already_logged"),
+        "{answers:?}"
+    );
+    assert_eq!(
+        seqs_of(&e.store, "web-1"),
+        (0..n as u64).collect::<Vec<_>>()
+    );
+    assert!(!e.log.lock().unwrap().iter().any(|l| l.contains("rejected")));
+    let r = Store::open(&e.store, false).unwrap().verify();
+    assert!(r.problems.is_empty(), "{:?}", r.problems);
+    let _ = fs::remove_dir_all(&e.d);
+}
+
+#[test]
+fn a_host_over_its_quota_hears_what_became_of_the_lines_before() {
+    let e = start(
+        "pipeline-quota",
+        IngestConfig {
+            require_auth: false,
+            host_bytes_per_day: 5_000,
+            ..Default::default()
+        },
+    );
+    // five lines of about 2,100 bytes, sent at once in one TLS record: the
+    // server has them all before it answers any
+    let lines: Vec<String> = plain_lines(5)
+        .into_iter()
+        .map(|l| {
+            l.replace(
+                "\"payload\":\"line ",
+                &format!("\"payload\":\"{}", "x".repeat(2000)),
+            )
+        })
+        .collect();
+    assert!(lines.iter().all(|l| (2_000..2_500).contains(&l.len())));
+    let tls = client_config(&e.ca, &e.other_host.0, &e.other_host.1).unwrap();
+    let tcp = TcpStream::connect(e.addr).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let conn = rustls::ClientConnection::new(tls, "localhost".try_into().unwrap()).unwrap();
+    let mut s = BufReader::new(rustls::StreamOwned::new(conn, tcp));
+    let all: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    s.get_mut().write_all(all.as_bytes()).unwrap();
+    s.get_mut().flush().unwrap();
+    // each line is charged as it is read: the fourth is refused before any
+    // is stored, and the three before it are answered first
+    let mut replies = Vec::new();
+    for _ in 0..4 {
+        let mut r = String::new();
+        s.read_line(&mut r).unwrap();
+        replies.push(serde_json::from_str::<serde_json::Value>(&r).unwrap());
+    }
+    let results: Vec<&str> = replies
+        .iter()
+        .map(|r| r["result"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        results,
+        ["accepted", "accepted", "accepted", "closed"],
+        "{replies:?}"
+    );
+    assert!(replies[3]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("bytes a day"));
+    let _ = fs::remove_dir_all(&e.d);
+}
+
+#[test]
+fn after_a_line_that_was_not_stored_the_server_hangs_up() {
+    // the lines a client sent after it are not stored either: it must send
+    // again from that one, so on a new connection
+    let e = start(
+        "pipeline-error",
+        IngestConfig {
+            min_free_bytes: u64::MAX,
+            ..Default::default()
+        },
+    );
+    let lines = agent_lines(&e, 2);
+    let tls = client_config(&e.ca, &e.good.0, &e.good.1).unwrap();
+    let tcp = TcpStream::connect(e.addr).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let conn = rustls::ClientConnection::new(tls, "localhost".try_into().unwrap()).unwrap();
+    let mut s = BufReader::new(rustls::StreamOwned::new(conn, tcp));
+    for l in &lines {
+        s.get_mut().write_all(format!("{l}\n").as_bytes()).unwrap();
+    }
+    s.get_mut().flush().unwrap();
+    let mut reply = String::new();
+    s.read_line(&mut reply).unwrap();
+    assert!(reply.contains("\"error\""), "{reply}");
+    // nothing more: no answer to the second line, the connection ends
+    let mut rest = String::new();
+    let t = Instant::now();
+    let _ = s.read_line(&mut rest);
+    assert!(
+        t.elapsed() < Duration::from_secs(5),
+        "the server kept the connection"
+    );
+    assert!(rest.is_empty(), "{rest}");
+    let _ = fs::remove_dir_all(&e.d);
+}
+
+fn mnz_send(e: &Env, cert: &(PathBuf, PathBuf), addr: SocketAddr, more: &[&str]) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_mnz-send"));
+    c.args(["--connect", &addr.to_string()])
+        .args(["--server-name", "localhost"])
+        .args(["--ca", e.ca.to_str().unwrap()])
+        .args(["--cert", cert.0.to_str().unwrap()])
+        .args(["--key", cert.1.to_str().unwrap()])
+        .args(more)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped());
+    c
+}
+
+/// Pipe `input` to `c`; its exit code and what it said.
+fn run_with(mut c: Command, input: &str) -> (Option<i32>, String) {
+    let mut child = c.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let o = child.wait_with_output().unwrap();
+    (
+        o.status.code(),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn mnz_send_sends_ahead_and_sends_again_after_a_cut() {
+    let e = start(
+        "send-ahead",
+        IngestConfig {
+            require_auth: false,
+            ..Default::default()
+        },
+    );
+    // 200 lines over a 100 ms round trip: 20 s one at a time
+    let far = proxy(e.addr, Duration::from_millis(50), None);
+    let input: String = plain_lines(200).iter().map(|l| format!("{l}\n")).collect();
+    let t = Instant::now();
+    let (code, said) = run_with(mnz_send(&e, &e.other_host, far, &[]), &input);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(
+        said.contains("accepted 200, already logged 0, rejected 0"),
+        "{said}"
+    );
+    assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+    // signed lines through a connection that is cut: every one gets in,
+    // once, and none is refused as out of order
+    let lines = agent_lines(&e, 150);
+    let n = lines.len();
+    let cut = proxy(e.addr, Duration::from_millis(5), Some(40_000));
+    let input: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    let (code, said) = run_with(
+        mnz_send(&e, &e.good, cut, &["--give-up-after", "60"]),
+        &input,
+    );
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("retrying"), "{said}");
+    assert!(said.contains(", rejected 0"), "{said}");
+    assert_eq!(
+        seqs_of(&e.store, "web-1"),
+        (0..n as u64).collect::<Vec<_>>()
+    );
+    // nonsense is refused
+    for w in ["0", "257", "x"] {
+        let (code, said) = run_with(mnz_send(&e, &e.good, e.addr, &["--window", w]), "");
+        assert_eq!(code, Some(2), "{said}");
+    }
+    let _ = fs::remove_dir_all(&e.d);
+}
+
+#[test]
+fn mnz_send_takes_answers_while_the_agent_is_quiet() {
+    let e = start("send-quiet", IngestConfig::default());
+    let mut child = mnz_send(&e, &e.other_host, e.addr, &[]).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    // one line, then nothing more for now: its answer is not held back
+    // until the next line comes
+    writeln!(stdin, "{{}}").unwrap();
+    stdin.flush().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let err = child.stderr.take().unwrap();
+    std::thread::spawn(move || {
+        for l in BufReader::new(err).lines().map_while(Result::ok) {
+            let _ = tx.send(l);
+        }
+    });
+    let said = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(said.contains("line 1: REJECTED"), "{said}");
+    drop(stdin);
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+    let _ = fs::remove_dir_all(&e.d);
+}
+
+#[test]
+fn mnz_send_waits_longer_each_time_and_starts_over_after_an_answer() {
+    let e = start(
+        "send-outages",
+        IngestConfig {
+            require_auth: false,
+            ..Default::default()
+        },
+    );
+    let net = switch(e.addr, false);
+    let started = Instant::now();
+    let mut child = mnz_send(&e, &e.other_host, net.addr, &["--give-up-after", "5"])
+        .spawn()
+        .unwrap();
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let (err, keep) = (child.stderr.take().unwrap(), said.clone());
+    std::thread::spawn(move || {
+        for l in BufReader::new(err).lines().map_while(Result::ok) {
+            keep.lock().unwrap().push(l);
+        }
+    });
+    // a line every 20 ms, for 10 s
+    let mut stdin = child.stdin.take().unwrap();
+    let feeder = std::thread::spawn(move || {
+        for l in plain_lines(500) {
+            if writeln!(stdin, "{l}").is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let at = |s: u64| std::thread::sleep((started + Duration::from_secs(s)) - Instant::now());
+    // the network is down for 3 s: the wait doubles each time
+    at(3);
+    let retries = said
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.contains("retrying"))
+        .count();
+    assert!((2..=6).contains(&retries), "{retries} retries in 3 s");
+    net.set(true);
+    // after 6 s of answers it is down again, for 1 s: that is a new
+    // outage, not 10 s of one (--give-up-after 5)
+    at(9);
+    net.set(false);
+    at(10);
+    net.set(true);
+    feeder.join().unwrap();
+    let code = child.wait().unwrap().code();
+    let said = said.lock().unwrap().join("\n");
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains(", rejected 0"), "{said}");
+    assert_eq!(seqs_of(&e.store, "web-2"), (0..500).collect::<Vec<_>>());
     let _ = fs::remove_dir_all(&e.d);
 }

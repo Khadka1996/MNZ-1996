@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mnz1996_ledger::agent::Agent;
 use mnz1996_ledger::bundle::to_hex;
@@ -25,6 +25,8 @@ use rcgen::{
     NameConstraints, RevocationReason, RevokedCertParams, SerialNumber,
 };
 use sha2::{Digest, Sha256};
+
+mod common;
 
 const LEDGER: &str = env!("CARGO_BIN_EXE_mnz-ledger");
 const AGENT: &str = env!("CARGO_BIN_EXE_mnz-agent");
@@ -1810,4 +1812,111 @@ fn a_refused_certificate_holds_none_of_its_hosts_connection_slots() {
         "{:?}",
         started.elapsed()
     );
+}
+
+#[test]
+fn mnz_send_renews_in_a_stream_once_the_lines_sent_are_answered() {
+    let d = tmp("renew-stream");
+    pki(&d, Some("mnz"));
+    let (_server, ingest, joins, server_log) = ingest_binary(
+        &d,
+        &[
+            "--issuer-cert",
+            p(&d.join("int.pem")),
+            "--issuer-key",
+            p(&d.join("int-key.pem")),
+            "--join-listen",
+            "127.0.0.1:0",
+            "--cert-hours",
+            "2",
+        ],
+    );
+    let store = d.join("store");
+    let token = ok(
+        LEDGER,
+        &[
+            "join-token",
+            "--store",
+            p(&store),
+            "--tenant",
+            "acme",
+            "--host",
+            "web-1",
+            "--ca",
+            p(&d.join("root.pem")),
+        ],
+    );
+    let host = d.join("host");
+    ok(
+        AGENT,
+        &[
+            "join",
+            "--token",
+            token.trim(),
+            "--connect",
+            &joins,
+            "--server-name",
+            "localhost",
+            "--dir",
+            p(&host),
+        ],
+    );
+    let log = d.join("app.log");
+    fs::write(
+        &log,
+        (0..300).map(|i| format!("line {i}\n")).collect::<String>(),
+    )
+    .unwrap();
+    let events = ok(
+        AGENT,
+        &[
+            "run",
+            "--state",
+            p(&host.join("agent.json")),
+            "--file",
+            p(&log),
+        ],
+    );
+    // renewal comes due 2 s in, while lines are on their way (a round trip
+    // of 100 ms, a line every 15 ms)
+    let (ca_file, client_file) = (host.join("ca.pem"), host.join("client.pem"));
+    let (_, until) = validity(&fs::read_to_string(&client_file).unwrap()).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let before = (until - now - 2).to_string();
+    let far = common::proxy(ingest.parse().unwrap(), Duration::from_millis(50), None);
+    let mut child = Command::new(SEND)
+        .args(["--connect", &far.to_string(), "--server-name", "localhost"])
+        .args(["--ca", p(&ca_file), "--cert", p(&client_file)])
+        .args(["--key", p(&client_file), "--renew-before", &before])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for l in events.lines() {
+        writeln!(stdin, "{l}").unwrap();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    drop(stdin);
+    let o = child.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(o.status.success(), "{said}");
+    assert_eq!(said.matches("certificate renewed").count(), 1, "{said}");
+    assert!(!said.contains("renewal failed"), "{said}");
+    assert!(said.contains("rejected 0"), "{said}");
+    // and the lines after it went over a connection with the new
+    // certificate, not only after the last line
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while serials(&server_log).len() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "{:?}",
+            server_log.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = fs::remove_dir_all(&d);
 }

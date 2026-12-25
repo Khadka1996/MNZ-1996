@@ -8,7 +8,11 @@
 //!   exactly that tenant and host. Anything else is rejected and logged.
 //! * The protocol is JSON lines: the client sends one [`Submission`] per
 //!   line, the server answers one [`Reply`] per line after the event is on
-//!   disk (fsync), so "accepted" means durable.
+//!   disk (fsync), so "accepted" means durable. A client may send ahead
+//!   ([`Pipeline`]); answers come in the order of the lines, and what has
+//!   arrived is stored as one batch. After a line that could not be stored
+//!   the connection ends, and no line sent after it on that connection is
+//!   stored.
 //! * **Revocation:** an optional CRL file (PEM, one or more CRLs signed by
 //!   the CA). The server re-reads its CA, certificate, key and CRL when they
 //!   change, without a restart; open connections re-check their client
@@ -36,10 +40,11 @@
 //!
 //! [`Submission`]: crate::store::Submission
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -634,6 +639,10 @@ struct Job {
     peer: CertificateDer<'static>,
     /// the answer, and how many bytes the log grew by
     reply: mpsc::Sender<(Reply, u64)>,
+    /// set once a line of this connection is not stored: the lines it sent
+    /// after that one are not stored either, since storing them first would
+    /// turn that line, sent again, into a step back (a "replay")
+    failed: Arc<AtomicBool>,
 }
 
 /// Work for the single writer: an event from a client, or an admin command.
@@ -678,7 +687,12 @@ fn checkpoint_due(cfg: &IngestConfig, since: u64, elapsed: Duration, closing: bo
 const MAX_BATCH: usize = 256;
 
 /// Events of the open batch, each waiting for its answer.
-type Pending = Vec<(mpsc::Sender<(Reply, u64)>, Result<Outcome, String>, u64)>;
+type Pending = Vec<(
+    mpsc::Sender<(Reply, u64)>,
+    Result<Outcome, String>,
+    u64,
+    Arc<AtomicBool>,
+)>;
 
 /// The single writer: owns the store, applies jobs in arrival order, signs
 /// checkpoints on count or time. The events waiting when it looks are
@@ -752,11 +766,18 @@ fn writer(mut store: Store, jobs: mpsc::Receiver<Work>, cfg: IngestConfig, log: 
                         });
                     }
                     let before = store.stored_bytes();
-                    let out = if low {
+                    let out = if j.failed.load(Ordering::SeqCst) {
+                        Err("an earlier line on this connection was not stored: \
+                             send again from that one"
+                            .to_string())
+                    } else if low {
                         Err("the server's disk is nearly full".to_string())
                     } else {
                         store.submit_with(&j.line, cfg.require_auth, &check)
                     };
+                    if out.is_err() {
+                        j.failed.store(true, Ordering::SeqCst);
+                    }
                     if let Ok(Outcome::Rejected(r)) = &out {
                         log(&format!("rejected: {r}"));
                     }
@@ -764,7 +785,7 @@ fn writer(mut store: Store, jobs: mpsc::Receiver<Work>, cfg: IngestConfig, log: 
                         log(&a);
                     }
                     let grown = store.stored_bytes().saturating_sub(before);
-                    pending.push((j.reply, out, grown));
+                    pending.push((j.reply, out, grown, j.failed));
                 }
             }
         }
@@ -796,14 +817,21 @@ fn commit(store: &mut Store, pending: &mut Pending, log: &impl Fn(&str)) -> u64 
     }
     let done = store.commit_batch();
     let mut accepted = 0;
-    for (reply, out, grown) in pending.drain(..) {
+    for (reply, out, grown, failed) in pending.drain(..) {
         let (out, grown) = match &done {
             Ok(()) => (out, grown),
-            Err(e) => (Err(e.clone()), 0),
+            Err(e) => {
+                failed.store(true, Ordering::SeqCst);
+                (Err(e.clone()), 0)
+            }
         };
         match &out {
             Ok(Outcome::Accepted { .. }) => accepted += 1,
-            Err(e) if done.is_ok() && !e.contains("disk is nearly full") => {
+            Err(e)
+                if done.is_ok()
+                    && !e.contains("disk is nearly full")
+                    && !e.contains("an earlier line on this connection") =>
+            {
                 log(&format!("STORAGE ERROR: {e}"))
             }
             _ => {}
@@ -865,9 +893,10 @@ impl Bucket {
 const DAY: f64 = 86_400.0;
 
 /// Bytes the log may still grow by for a host (refusals are logged too):
-/// `per_day` at most, refilled evenly over the day. What a line costs is
-/// known once it is stored, so one line per connection may overdraw it; the
-/// next waits until that is made up for.
+/// `per_day` at most, refilled evenly over the day. A line is charged its
+/// length when it is read, and what it really cost once it is stored, so
+/// the lines a connection has sent ahead may overdraw it by what their
+/// records add; the next line waits until that is made up for.
 struct Quota {
     per_day: u64,
     left: f64,
@@ -906,6 +935,13 @@ impl Quota {
     fn spend(&mut self, bytes: u64) {
         if self.per_day > 0 {
             self.left -= bytes as f64;
+        }
+    }
+
+    /// A line charged `reserved` when it was read cost `used`.
+    fn settle(&mut self, reserved: u64, used: u64) {
+        if self.per_day > 0 {
+            self.left += reserved as f64 - used as f64;
         }
     }
 
@@ -975,10 +1011,17 @@ impl HostSlot {
             .map_or(Duration::ZERO, |h| h.bucket.take(Instant::now()))
     }
 
-    /// Charge what the log grew by to the host's daily quota.
+    /// Charge a line's length to the host's daily quota when it is read.
     fn spend(&self, bytes: u64) {
         if let Some(h) = self.hosts.lock().get_mut(&self.name) {
             h.quota.spend(bytes);
+        }
+    }
+
+    /// Once it is stored: charge what the log grew by instead.
+    fn settle(&self, reserved: u64, used: u64) {
+        if let Some(h) = self.hosts.lock().get_mut(&self.name) {
+            h.quota.settle(reserved, used);
         }
     }
 
@@ -1120,6 +1163,9 @@ fn handle(
     issuer: Option<&CertIssuer>,
     log: &dyn Fn(&str),
 ) -> Result<(), String> {
+    // answers go out as they are ready, not held for the next (Nagle):
+    // a client sending ahead waits on each of them
+    let _ = tcp.set_nodelay(true);
     let tcp = Timed::new(tcp, cfg.handshake_timeout);
     let at_start = current(&tls);
     let mut checked = (at_start.generation, Instant::now());
@@ -1162,12 +1208,23 @@ fn handle(
     drop(waiting);
     s.sock.idle(cfg.idle_timeout).map_err(|e| e.to_string())?;
     let mut r = BufReader::new(s);
+    let mut ahead = Ahead::default();
     let mut rejects = 0u64;
     let mut renewed = false;
     loop {
+        // answer the oldest line, unless another can be read at once and
+        // stored with it
+        if ahead.answer_first(!r.buffer().is_empty()) {
+            ahead.answer(r.get_mut(), &slot, &mut rejects, cfg)?;
+            continue;
+        }
         let line = match read_line_bounded(&mut r, MAX_LINE) {
             Ok(Some(l)) => l,
-            Ok(None) => return Ok(()),
+            Ok(None) => {
+                // the client stopped sending; its answers may still be read
+                let _ = ahead.drain(r.get_mut(), &slot, &mut rejects, cfg);
+                return Ok(());
+            }
             Err(e) => return Err(e.to_string()),
         };
         if line.trim().is_empty() {
@@ -1178,22 +1235,27 @@ fn handle(
         let now_tls = current(&tls);
         if now_tls.generation != checked.0 || checked.1.elapsed() >= cfg.cert_recheck {
             if let Err(e) = still_valid(&*now_tls.verifier, &chain) {
+                ahead.drain(r.get_mut(), &slot, &mut rejects, cfg)?;
                 let why = format!("client certificate no longer valid: {e}");
                 return hang_up(r.get_mut(), why);
             }
             if let Err(e) = check_issued(&peer, &jobs, false) {
+                ahead.drain(r.get_mut(), &slot, &mut rejects, cfg)?;
                 return hang_up(r.get_mut(), e);
             }
             checked = (now_tls.generation, Instant::now());
         }
         drop(now_tls);
         if let Err(e) = slot.check_quota() {
+            ahead.drain(r.get_mut(), &slot, &mut rejects, cfg)?;
             return hang_up(r.get_mut(), e);
         }
         // slow the sender down instead of dropping its events (no-op when
         // a token is available)
         std::thread::sleep(slot.take());
         if let Ok(req) = serde_json::from_str::<RenewRequest>(&line) {
+            // answered in turn, after the lines before it
+            ahead.drain(r.get_mut(), &slot, &mut rejects, cfg)?;
             let reply = match renew(&req, &peer, issuer, &jobs, renewed) {
                 Ok((name, pem)) => {
                     renewed = true;
@@ -1222,22 +1284,91 @@ fn handle(
             }
             continue;
         }
+        let len = line.len();
         let (tx, rx) = mpsc::channel();
         jobs.send(Work::Event(Job {
             line,
             peer: peer.clone(),
             reply: tx,
+            failed: ahead.failed.clone(),
         }))
         .map_err(|_| "ledger writer stopped")?;
+        slot.spend(len as u64);
+        ahead.bytes += len;
+        ahead.waiting.push_back((rx, len));
+    }
+}
+
+/// Most bytes of a connection's lines waiting for their answers. A client
+/// may send ahead without waiting for each answer (pipelining); what has
+/// arrived is stored as one batch, and a connection still holds little more
+/// memory than one line's worth.
+const AHEAD_BYTES: usize = 256 * 1024;
+
+/// One connection's lines sent to the writer, oldest first.
+#[derive(Default)]
+struct Ahead {
+    waiting: VecDeque<(mpsc::Receiver<(Reply, u64)>, usize)>,
+    bytes: usize,
+    /// shared with the writer: see [`Job::failed`]
+    failed: Arc<AtomicBool>,
+}
+
+impl Ahead {
+    /// Whether to answer the oldest line before reading another: when no
+    /// more has arrived (`more`: read without waiting on the network), or
+    /// enough is waiting.
+    fn answer_first(&self, more: bool) -> bool {
+        !self.waiting.is_empty() && (self.bytes >= AHEAD_BYTES || !more)
+    }
+
+    /// Wait for the oldest line's answer and send it. A line that could not
+    /// be stored ends the connection: the lines after it are not stored
+    /// either, and the client sends them again from that one.
+    fn answer(
+        &mut self,
+        w: &mut impl Write,
+        slot: &HostSlot,
+        rejects: &mut u64,
+        cfg: &IngestConfig,
+    ) -> Result<(), String> {
+        let Some((rx, len)) = self.waiting.pop_front() else {
+            return Ok(());
+        };
+        self.bytes -= len;
         let (reply, grown) = rx.recv().map_err(|_| "ledger writer stopped")?;
-        slot.spend(grown);
-        write_reply(r.get_mut(), &reply)?;
-        if reply.result == "rejected" {
-            rejects += 1;
-            if rejects >= cfg.max_rejects {
-                return Err(format!("closed after {rejects} rejected lines"));
+        slot.settle(len as u64, grown);
+        write_reply(w, &reply)?;
+        match reply.result.as_str() {
+            "rejected" => {
+                *rejects += 1;
+                if *rejects >= cfg.max_rejects {
+                    return Err(format!("closed after {rejects} rejected lines"));
+                }
             }
+            "error" => {
+                return Err(format!(
+                    "closed after a line that was not stored: {}",
+                    printable(reply.reason.as_deref().unwrap_or(""))
+                ))
+            }
+            _ => {}
         }
+        Ok(())
+    }
+
+    /// Answer every line waiting.
+    fn drain(
+        &mut self,
+        w: &mut impl Write,
+        slot: &HostSlot,
+        rejects: &mut u64,
+        cfg: &IngestConfig,
+    ) -> Result<(), String> {
+        while !self.waiting.is_empty() {
+            self.answer(w, slot, rejects, cfg)?;
+        }
+        Ok(())
     }
 }
 
@@ -1781,7 +1912,33 @@ impl Client {
     /// dropped and the caller should send the line again: it may or may not
     /// be in the ledger, which treats an exact re-send as a no-op.
     pub fn send(&mut self, line: &str) -> Result<Reply, String> {
-        let res = self.exchange(line).and_then(|r| match r.result.as_str() {
+        self.post(line)?;
+        self.receive()
+    }
+
+    /// Send one line without waiting for its answer: answers come back in
+    /// the order the lines were sent ([`Client::receive`], [`Pipeline`]).
+    /// On an error the connection is dropped.
+    pub fn post(&mut self, line: &str) -> Result<(), String> {
+        let res = (|| {
+            let w = self.connect()?.get_mut();
+            w.write_all(line.as_bytes())
+                .and_then(|_| w.write_all(b"\n"))
+                .and_then(|_| w.flush())
+                .map_err(|e| format!("send: {e}"))
+        })();
+        if res.is_err() {
+            self.conn = None;
+        }
+        res
+    }
+
+    /// What became of the oldest line sent and not answered yet: accepted,
+    /// already logged or rejected. Anything else is an error, after which
+    /// the connection is dropped and the lines not answered should be sent
+    /// again.
+    pub fn receive(&mut self) -> Result<Reply, String> {
+        let res = self.read_reply().and_then(|r| match r.result.as_str() {
             "accepted" | "already_logged" | "rejected" => Ok(r),
             other => Err(format!(
                 "server: {other}: {}",
@@ -1794,15 +1951,10 @@ impl Client {
         res
     }
 
-    /// One line out, one reply back, whatever it says.
-    fn exchange(&mut self, line: &str) -> Result<Reply, String> {
+    /// The next answer, whatever it says.
+    fn read_reply(&mut self) -> Result<Reply, String> {
         let res = (|| {
-            let c = self.connect()?;
-            let w = c.get_mut();
-            w.write_all(line.as_bytes())
-                .and_then(|_| w.write_all(b"\n"))
-                .and_then(|_| w.flush())
-                .map_err(|e| format!("send: {e}"))?;
+            let c = self.conn.as_mut().ok_or("not connected")?;
             let text = read_line_bounded(c, MAX_LINE)
                 .map_err(|e| format!("receive: {e}"))?
                 .ok_or("server closed the connection")?;
@@ -1812,6 +1964,12 @@ impl Client {
             self.conn = None;
         }
         res
+    }
+
+    /// One line out, one reply back, whatever it says.
+    fn exchange(&mut self, line: &str) -> Result<Reply, String> {
+        self.post(line)?;
+        self.read_reply()
     }
 
     /// Ask the server for a new certificate, for a new key made here.
@@ -1857,6 +2015,103 @@ impl Client {
             let _ = s.flush();
         }
         self.tls = tls;
+    }
+}
+
+/// Most bytes of lines a [`Pipeline`] keeps waiting for their answers.
+pub const PIPELINE_BYTES: usize = 4 << 20;
+
+/// Lines sent ahead on one [`Client`]: at most `window` (and
+/// [`PIPELINE_BYTES`]) wait for their answers, so the network's delay is
+/// paid once per window, not once per line. Each line is kept until it is
+/// answered: after any error, [`Pipeline::resend`] sends again, in order,
+/// every line that may not be in the log (an exact re-send is a no-op
+/// there). `T` tags each line for its answer, a line number say.
+pub struct Pipeline<T> {
+    client: Client,
+    window: usize,
+    flight: VecDeque<(T, String)>,
+    bytes: usize,
+    /// an error since the last [`Pipeline::resend`]: nothing more may go
+    /// out before the lines in flight, or it would overtake them
+    broken: bool,
+}
+
+impl<T> Pipeline<T> {
+    pub fn new(client: Client, window: usize) -> Pipeline<T> {
+        Pipeline {
+            client,
+            window: window.max(1),
+            flight: VecDeque::new(),
+            bytes: 0,
+            broken: false,
+        }
+    }
+
+    /// Lines sent and not answered yet.
+    pub fn in_flight(&self) -> usize {
+        self.flight.len()
+    }
+
+    /// The oldest line's tag.
+    pub fn oldest(&self) -> Option<&T> {
+        self.flight.front().map(|(t, _)| t)
+    }
+
+    /// Whether to wait for an answer before sending more.
+    pub fn full(&self) -> bool {
+        self.flight.len() >= self.window || self.bytes >= PIPELINE_BYTES
+    }
+
+    /// Send `line`. It is kept, and goes out with the others after an
+    /// error ([`Pipeline::resend`]).
+    pub fn push(&mut self, tag: T, line: String) -> Result<(), String> {
+        self.bytes += line.len();
+        self.flight.push_back((tag, line));
+        if self.broken {
+            return Err("lines in flight must be sent again first".into());
+        }
+        let line = &self.flight.back().expect("pushed above").1;
+        let res = self.client.post(line);
+        self.broken = res.is_err();
+        res
+    }
+
+    /// The oldest line's answer (accepted, already logged or rejected),
+    /// with its tag. On an error the line stays in flight.
+    pub fn answer(&mut self) -> Result<(T, Reply), String> {
+        if self.flight.is_empty() {
+            return Err("no line in flight".into());
+        }
+        // after an error the connection is gone: this fails too
+        match self.client.receive() {
+            Ok(reply) => {
+                let (tag, line) = self.flight.pop_front().expect("not empty");
+                self.bytes -= line.len();
+                Ok((tag, reply))
+            }
+            Err(e) => {
+                self.broken = true;
+                Err(e)
+            }
+        }
+    }
+
+    /// On a new connection (an error dropped the old one), send every line
+    /// in flight again, in order.
+    pub fn resend(&mut self) -> Result<(), String> {
+        self.broken = true;
+        for (_, line) in &self.flight {
+            self.client.post(line)?;
+        }
+        self.broken = false;
+        Ok(())
+    }
+
+    /// The connection, for what must not be pipelined (a renewal: only
+    /// with nothing in flight).
+    pub fn client(&mut self) -> &mut Client {
+        &mut self.client
     }
 }
 
@@ -2213,9 +2468,19 @@ mod tests {
         // unused bytes add up to one day's worth, no more
         assert!(q.is_full(t + s(10 * 86_400)));
         assert_eq!(q.left, 86_400.0);
+        // a line is charged its length when read, and what it cost once
+        // stored
+        let mut q = Quota::new(86_400, t);
+        q.spend(500);
+        q.settle(500, 800);
+        assert_eq!(q.left, 86_400.0 - 800.0);
+        q.spend(500);
+        q.settle(500, 0); // nothing stored: nothing charged
+        assert_eq!(q.left, 86_400.0 - 800.0);
         // 0: no quota
         let mut q = Quota::new(0, t);
         q.spend(u64::MAX);
+        q.settle(0, u64::MAX);
         assert_eq!(q.check(t), Ok(()));
         assert!(q.is_full(t));
     }
@@ -2315,6 +2580,193 @@ mod tests {
         assert_eq!(w.lock().len(), 5, "addresses with nothing open are gone");
         // even the smallest server lets one in
         assert!(Arc::new(Waiting::default()).enter(ip("::1"), 1).is_ok());
+    }
+
+    #[test]
+    fn a_pipeline_keeps_every_line_until_it_is_answered() {
+        let tls = Arc::new(
+            ClientConfig::builder_with_provider(provider())
+                .with_protocol_versions(&tls13_only())
+                .unwrap()
+                .with_root_certificates(RootCertStore::empty())
+                .with_no_client_auth(),
+        );
+        // nothing listens there: every send fails
+        let gone = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let client = || {
+            Client::new(
+                &gone.to_string(),
+                "localhost",
+                tls.clone(),
+                Duration::from_secs(1),
+            )
+            .unwrap()
+        };
+        let mut p = Pipeline::new(client(), 3);
+        assert!(p.push(1, "a".into()).is_err());
+        // after an error nothing goes out before the lines in flight
+        let e = p.push(2, "b".into()).unwrap_err();
+        assert!(e.contains("sent again first"), "{e}");
+        assert!(p.answer().is_err());
+        assert!(p.resend().is_err());
+        assert_eq!((p.in_flight(), p.oldest()), (2, Some(&1)));
+        assert!(!p.full());
+        let _ = p.push(3, "c".into());
+        assert!(p.full());
+        // full by bytes as well as by lines
+        let mut q = Pipeline::new(client(), 1000);
+        let _ = q.push(1, "x".repeat(PIPELINE_BYTES - 1));
+        assert!(!q.full());
+        let _ = q.push(2, "x".into());
+        assert!(q.full());
+        assert!(Pipeline::<u8>::new(client(), 0).window == 1);
+    }
+
+    #[test]
+    fn a_connection_reads_ahead_only_so_far() {
+        let mut a = Ahead::default();
+        assert!(!a.answer_first(false)); // nothing to answer
+        let (_tx, rx) = mpsc::channel();
+        a.waiting.push_back((rx, 10));
+        a.bytes = 10;
+        assert!(!a.answer_first(true)); // more has arrived: read it too
+        assert!(a.answer_first(false));
+        a.bytes = AHEAD_BYTES;
+        assert!(a.answer_first(true)); // enough is waiting
+    }
+
+    /// A batch that fails takes every line in it, so every connection with
+    /// a line in it is marked, not only the one whose write failed.
+    #[test]
+    fn a_failed_batch_marks_every_connection_in_it() {
+        const ME: &str = "net::tests::a_failed_batch_marks_every_connection_in_it";
+        if std::env::var_os("MNZ_NET_FSIZE_CHILD").is_none() {
+            // files may grow to about 20 KiB only
+            let o = std::process::Command::new("sh")
+                .args(["-c", "trap '' XFSZ; ulimit -S -f 40; exec \"$@\"", "sh"])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", ME, "--nocapture"])
+                .env("MNZ_NET_FSIZE_CHILD", "1")
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&o.stdout);
+            assert!(
+                o.status.success() && out.contains("1 passed"),
+                "{out}\n{}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            return;
+        }
+        let d = std::env::temp_dir().join(format!("mnz-net-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        Store::init(&d).unwrap();
+        let far = rcgen::date_time_ymd(2100, 1, 1);
+        let peer = chain_valid_until(far, far).1.remove(0);
+        let line = |seq: u64, size: usize| {
+            format!(
+                "{{\"version\":1,\"tenant_id\":\"acme\",\"host_id\":\"web-1\",\"seq_no\":{seq},\
+                 \"agent_time\":1,\"type\":\"log.line\",\"severity\":\"info\",\"payload\":\"{}\"}}",
+                "x".repeat(size)
+            )
+        };
+        let cfg = IngestConfig {
+            require_auth: false,
+            ..IngestConfig::default()
+        };
+        let (tx, rx) = mpsc::channel();
+        let job = |seq, size, failed: &Arc<AtomicBool>| {
+            let (rtx, rrx) = mpsc::channel();
+            tx.send(Work::Event(Job {
+                line: line(seq, size),
+                peer: peer.clone(),
+                reply: rtx,
+                failed: Arc::clone(failed),
+            }))
+            .unwrap();
+            rrx
+        };
+        let (a, b, c) = (Arc::default(), Arc::default(), Arc::default());
+        // one batch: b's line is written, a's is too big for the file
+        let first = job(0, 10, &b);
+        let big = job(1, 60_000, &a);
+        let st = Store::open(&d, true).unwrap();
+        let w = std::thread::spawn(move || writer(st, rx, cfg, |_: &str| {}));
+        assert_eq!(first.recv().unwrap().0.result, "error");
+        assert_eq!(big.recv().unwrap().0.result, "error");
+        assert!(b.load(Ordering::SeqCst), "b's line was in the failed batch");
+        let pid = std::process::id().to_string();
+        let lifted = std::process::Command::new("prlimit")
+            .args(["--pid", &pid, "--fsize=unlimited"])
+            .status()
+            .unwrap();
+        assert!(lifted.success());
+        // b's next line is refused: line 0 must be sent again first
+        assert_eq!(job(1, 10, &b).recv().unwrap().0.result, "error");
+        assert_eq!(job(0, 10, &c).recv().unwrap().0.result, "accepted");
+        assert_eq!(job(1, 10, &c).recv().unwrap().0.result, "accepted");
+        drop(tx);
+        w.join().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn once_a_line_is_not_stored_none_after_it_on_its_connection_is() {
+        let d = std::env::temp_dir().join(format!("mnz-net-poison-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        Store::init(&d).unwrap();
+        let far = rcgen::date_time_ymd(2100, 1, 1);
+        let peer = chain_valid_until(far, far).1.remove(0);
+        let line = |seq: u64| {
+            format!(
+                "{{\"version\":1,\"tenant_id\":\"acme\",\"host_id\":\"web-1\",\"seq_no\":{seq},\
+                 \"agent_time\":1,\"type\":\"log.line\",\"severity\":\"info\",\"payload\":\"x\"}}"
+            )
+        };
+        // the writer, given these lines in turn: what became of each
+        let run = |cfg: IngestConfig, todo: &[(u64, &Arc<AtomicBool>)]| -> Vec<String> {
+            let (tx, rx) = mpsc::channel();
+            let st = Store::open(&d, true).unwrap();
+            let w = std::thread::spawn(move || writer(st, rx, cfg, |_: &str| {}));
+            let mut out = Vec::new();
+            for (seq, failed) in todo {
+                let (rtx, rrx) = mpsc::channel();
+                tx.send(Work::Event(Job {
+                    line: line(*seq),
+                    peer: peer.clone(),
+                    reply: rtx,
+                    failed: Arc::clone(failed),
+                }))
+                .unwrap();
+                out.push(rrx.recv().unwrap().0.result);
+            }
+            drop(tx);
+            w.join().unwrap();
+            out
+        };
+        let cfg = IngestConfig {
+            require_auth: false,
+            ..IngestConfig::default()
+        };
+        let (a, b, c) = (Arc::default(), Arc::default(), Arc::default());
+        assert_eq!(run(cfg.clone(), &[(0, &c)]), ["accepted"]);
+        // line 1 is not stored (no room): its connection is marked
+        let full = IngestConfig {
+            min_free_bytes: u64::MAX,
+            ..cfg.clone()
+        };
+        assert_eq!(run(full, &[(1, &a)]), ["error"]);
+        assert!(a.load(Ordering::SeqCst));
+        // with room again, line 2 sent ahead on that connection is not
+        // stored either: line 1 must go first, on a new connection
+        assert_eq!(
+            run(cfg, &[(2, &a), (1, &b), (2, &b)]),
+            ["error", "accepted", "accepted"]
+        );
+        assert!(!b.load(Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// (CA verifier without CRLs, [leaf]) with fixed validity dates.
