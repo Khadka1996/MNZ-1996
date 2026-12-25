@@ -143,8 +143,9 @@ NAMED ADMINISTRATORS (once a roster is set, admin commands need approvals):
   mnz-ledger admin-log     --store DIR
 ";
 
+/// Exit with `msg`, escaped: it can carry text from a file or an argument.
 fn die(code: i32, msg: impl std::fmt::Display) -> ! {
-    eprintln!("mnz-ledger: {msg}");
+    eprintln!("mnz-ledger: {}", shown(&msg.to_string()));
     exit(code)
 }
 
@@ -738,13 +739,16 @@ fn admin_key_cmd(a: &Args) {
     );
 }
 
-/// `text` with control and bidirectional-format characters written as
+/// `text` with control and invisible format characters (bidi, zero-width) written as
 /// `\u{..}`, so a file cannot rewrite the terminal it is shown on.
 fn shown(text: &str) -> String {
     text.chars()
         .map(|c| {
-            let bidi = matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-            if (c.is_control() && c != '\n') || bidi {
+            // invisible: they reorder or hide what is around them
+            let format = matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}'
+                | '\u{feff}');
+            if (c.is_control() && c != '\n') || format {
                 format!("\\u{{{:x}}}", c as u32)
             } else {
                 c.to_string()

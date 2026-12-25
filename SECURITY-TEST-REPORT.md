@@ -368,6 +368,7 @@ Every fix ships with a regression test, so it cannot silently come back.
 | 48 | Medium | **An approved join could outlast its token:** an approval for a token longer than tokens may last, or for an enrolled host, left a grant in force for a long time, which a token made before the roster could have used. Approvals are now bounded like tokens, the first roster removes earlier tokens, and a revocation ends the grant | Automated security review of the feature | Fixed |
 | 49 | Medium | **`approve` printed what a file said unescaped:** names and text with terminal escapes or text-direction characters could make the screen show something other than what was signed. Everything shown is escaped and invalid names are refused | Automated security review of the feature | Fixed |
 | 50 | Low | **`approve` signed without asking:** it now asks on a terminal and otherwise needs `--yes`; `show` prints a proposal without signing | Automated security review of the feature | Fixed |
+| 51 | Medium | **Error messages were not escaped:** a refused proposal's error repeated the bad name or file name as it was, terminal escapes included, and zero-width and Arabic-letter-mark characters were not escaped at all. Every `mnz-ledger` error is now escaped like what `show` prints | Automated security review of the fix | Fixed |
 
 ## 4. OWASP-style API checklist (shieldfy/API-Security-Checklist)
 

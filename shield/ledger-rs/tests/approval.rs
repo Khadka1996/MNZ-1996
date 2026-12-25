@@ -344,7 +344,7 @@ fn what_is_shown_is_what_is_signed_and_a_decoy_stays_secret() {
         "--host",
         "web-1",
         "--reason",
-        "ok\u{202e}gnihton",
+        "ok\u{202e}gnih\u{200b}ton\u{61c}",
         "--propose",
         p(&rp),
         "--admin-key",
@@ -352,7 +352,10 @@ fn what_is_shown_is_what_is_signed_and_a_decoy_stays_secret() {
     ]);
     let shown = ok(&["show", p(&rp)]);
     assert!(
-        shown.contains("\\u{202e}") && !shown.contains('\u{202e}'),
+        shown.contains("\\u{202e}")
+            && !shown.contains('\u{202e}')
+            && !shown.contains('\u{200b}')
+            && !shown.contains('\u{61c}'),
         "{shown}"
     );
     // a file naming someone with a terminal escape is refused
@@ -363,9 +366,20 @@ fn what_is_shown_is_what_is_signed_and_a_decoy_stays_secret() {
         text.replace("\"name\": \"alice\"", "\"name\": \"\\u001b[2Jalice\""),
     )
     .unwrap();
-    assert!(fails(&["show", p(&bad)]).contains("name"));
+    // and the refusal does not pass the escape on to the terminal either
+    let e = fails(&["show", p(&bad)]);
+    assert!(
+        e.contains("name") && e.contains("\\u{1b}") && !e.contains('\u{1b}'),
+        "{e}"
+    );
     let (bob, _) = admin(&d, "bob", "hosts");
-    assert!(fails(&["approve", p(&bad), "--admin-key", p(&bob), "--yes"]).contains("name"));
+    let e = fails(&["approve", p(&bad), "--admin-key", p(&bob), "--yes"]);
+    assert!(e.contains("name") && !e.contains('\u{1b}'), "{e}");
+    // nor does a file name that carries one
+    let odd = d.join("odd\u{1b}[2J\u{202e}.prop");
+    std::fs::write(&odd, "not json").unwrap();
+    let e = fails(&["show", p(&odd)]);
+    assert!(!e.contains('\u{1b}') && !e.contains('\u{202e}'), "{e}");
 
     // a decoy: proposed sealed, its file private, its secrets never logged
     let dp = d.join("decoy.prop");
