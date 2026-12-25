@@ -36,6 +36,15 @@ impl Timed {
         self.tcp.set_write_timeout(Some(each))
     }
 
+    /// No deadline any more, and none for reads: the peer sends when it
+    /// has something; each single write may take `each`.
+    #[cfg(feature = "net")]
+    pub fn waiting_for_reads(&mut self, each: Duration) -> Result<()> {
+        self.until = None;
+        self.tcp.set_read_timeout(None)?;
+        self.tcp.set_write_timeout(Some(each))
+    }
+
     fn left(&self) -> Result<Option<Duration>> {
         let Some(until) = self.until else {
             return Ok(None);

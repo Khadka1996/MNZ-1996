@@ -331,6 +331,11 @@ reference litewitness (`shield/interop/c2sp-interop.sh`).
 | Make the standby write outside its folder, over its lock, its journal or the index (`../`, absolute paths, `lock`, `index/`, `standby/`) | **Refused**, nothing written (`the_standby_writes_only_inside_its_folder_and_only_what_is_copied`) |
 | Copy to the standby with a certificate that is not the server's | **Refused** after the handshake: only the name given to `--primary`, from the CA |
 | Promote while the standby still runs, or a copy that does not verify | **Refused** (`a_standby_in_use_cannot_be_opened_twice`; `promote` verifies the store first) |
+| Revoke the standby's certificate, or let its CRL go stale, while the server is connected to it | **Nothing more sent**: the server checks the standby's certificate before every copy, with the CRL as it is then; it takes no events until a trusted standby has them (`a_server_copies_nothing_to_a_revoked_standby`, `nothing_is_sent_to_a_standby_no_longer_trusted`) |
+| Revoke the server's certificate while it is connected to the standby | **Nothing more applied**: the standby checks it before applying each copy (`a_standby_takes_nothing_more_from_a_primary_revoked_while_connected`, `nothing_is_applied_once_the_primary_is_no_longer_trusted`) |
+| Open many connections to the standby and never finish the handshake | **Limited**: counted per address as at the ingest port, cut when the handshake time is up; the server, once known, gives its place back (`strangers_cannot_hold_a_standby_open`) |
+| Read the store's keys from the standby's journal or folder as another user | **Closed**: the folder must be mode 0700 (else refused), the journal is 0600 and removed after a failed copy (`the_journal_is_its_owners_alone_and_goes_with_a_failed_copy`, `a_standby_folder_others_may_open_is_refused`) |
+| Crash the server during a key rotation, so that opening the store signs the handover checkpoint, then promote the standby | **No fork**: opening copies that checkpoint to the standby first, or signs nothing and does not start (`a_rotation_finished_on_opening_is_shown_to_the_hook_before_it_is_signed`, `a_server_whose_standby_cannot_be_reached_signs_nothing_on_opening`) |
 
 ## 3. Bugs found and fixed
 

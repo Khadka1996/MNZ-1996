@@ -1321,9 +1321,12 @@ pub struct StoreReport {
 /// checkpoint is not written. See [`Store::set_before_publishing`].
 pub type BeforePublishing = Box<dyn FnMut(&[(&str, &[u8])]) -> Result<(), String> + Send>;
 
+/// The hook as a store keeps it: the same one across [`Store::reopen`].
+type Hook = std::sync::Arc<std::sync::Mutex<BeforePublishing>>;
+
 pub struct Store {
     dir: PathBuf,
-    before_publishing: Option<BeforePublishing>,
+    before_publishing: Option<Hook>,
     /// `None` when opened for reading: the secret files are left alone
     signer: Option<HybridCheckpointSigner>,
     public: PublicKeys,
@@ -1554,7 +1557,16 @@ impl Store {
         } else {
             None
         };
-        Self::open_with(dir, lock, true)
+        Self::open_with(dir, lock, true, None)
+    }
+
+    /// [`Store::open`] for writing, with `hook` seeing every checkpoint
+    /// before it is written (see [`Store::set_before_publishing`]) from the
+    /// start: opening itself signs one when it finishes a key rotation.
+    pub fn open_publishing(dir: &Path, hook: BeforePublishing) -> Result<Store, String> {
+        let lock = Lock::acquire(dir)?;
+        let hook = std::sync::Arc::new(std::sync::Mutex::new(hook));
+        Self::open_with(dir, Some(lock), true, Some(hook))
     }
 
     /// Open the store again from its files, keeping its lock: after a
@@ -1567,9 +1579,9 @@ impl Store {
             Some(l) => l,
             None => Lock::acquire(&self.dir)?,
         };
-        let hook = self.before_publishing.take();
-        *self = Self::open_with(&self.dir.clone(), Some(lock), true)?;
-        self.before_publishing = hook;
+        // the hook stays with this store if opening fails
+        let hook = self.before_publishing.clone();
+        *self = Self::open_with(&self.dir.clone(), Some(lock), true, hook)?;
         Ok(())
     }
 
@@ -1613,7 +1625,12 @@ impl Store {
     }
 
     /// `use_index`: start from the saved index, if it checks out.
-    fn open_with(dir: &Path, lock: Option<Lock>, use_index: bool) -> Result<Store, String> {
+    fn open_with(
+        dir: &Path,
+        lock: Option<Lock>,
+        use_index: bool,
+        before_publishing: Option<Hook>,
+    ) -> Result<Store, String> {
         let write = lock.is_some();
         let (signer, key_location, c2sp, public) = match PublicKeys::load(&dir.join(Self::PUBLIC))?
         {
@@ -1694,7 +1711,7 @@ impl Store {
             saved_at: 0,
             save_every: Self::SAVE_EVERY,
             _lock: lock,
-            before_publishing: None,
+            before_publishing,
         };
         for (i, l) in cp_lines.iter().enumerate() {
             s.checkpoints
@@ -2853,7 +2870,7 @@ impl Store {
     /// standby copy gets it first, see [`crate::standby`]): if `f` fails,
     /// the checkpoint is not written.
     pub fn set_before_publishing(&mut self, f: Option<BeforePublishing>) {
-        self.before_publishing = f;
+        self.before_publishing = f.map(|f| std::sync::Arc::new(std::sync::Mutex::new(f)));
     }
 
     /// This store, a standby's copy, takes over from its primary: log that
@@ -2933,14 +2950,15 @@ impl Store {
             Some(c2) => Some(serde_json::to_string(c2).map_err(|e| e.to_string())?),
             None => None,
         };
-        if let Some(f) = self.before_publishing.as_mut() {
+        if let Some(f) = &self.before_publishing {
+            let mut f = f.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let with_nl = |l: &str| [l.as_bytes(), b"\n"].concat();
             let (a, b) = (with_nl(&line), c2_line.as_deref().map(with_nl));
             let mut lines = vec![(Self::CHECKPOINTS, a.as_slice())];
             if let Some(b) = &b {
                 lines.push((Self::C2SP_CHECKPOINTS, b.as_slice()));
             }
-            f(&lines).map_err(|e| format!("checkpoint {counter} not signed: {e}"))?;
+            (*f)(&lines).map_err(|e| format!("checkpoint {counter} not signed: {e}"))?;
         }
         append_line(&self.dir.join(Self::CHECKPOINTS), &line)?;
         if let Ok(n) = usize::try_from(sc.checkpoint.size) {
@@ -3429,7 +3447,7 @@ impl Store {
         if self.from_snapshot == 0 {
             return self.verify_with(self);
         }
-        let full = match Self::open_with(&self.dir, None, false) {
+        let full = match Self::open_with(&self.dir, None, false, None) {
             Ok(full) => full,
             Err(e) => {
                 return StoreReport {
@@ -3676,6 +3694,28 @@ impl Store {
                     .into(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+impl Store {
+    /// A key rotation logged, its handover checkpoint (number `handover`)
+    /// not signed yet: as a crash leaves it.
+    pub(crate) fn leave_rotation_unfinished(&mut self, handover: u64) {
+        let next_path = self.dir.join(Self::NEXT_KEYS);
+        KeysFile::generate(None)
+            .unwrap()
+            .write_new(&next_path)
+            .unwrap();
+        let (next, _) = KeysFile::load(&next_path).unwrap();
+        let r = self
+            .signer()
+            .unwrap()
+            .sign_rotation(&next, handover)
+            .unwrap();
+        let p = serde_json::to_string(&WireKeyRotation::from_rotation(&r)).unwrap();
+        self.append_ledger_event(EV_KEY_ROTATED, "warn", &p)
+            .unwrap();
     }
 }
 
@@ -4871,7 +4911,7 @@ mod tests {
     /// is none (the `replayed.json` note is about such openings).
     fn open_full(d: &Path, write: bool) -> Result<Store, String> {
         let lock = write.then(|| Lock::acquire(d).unwrap());
-        Store::open_with(d, lock, false)
+        Store::open_with(d, lock, false, None)
     }
 
     /// Replace `from` by `to` in line `n` of a store's file.
@@ -5952,6 +5992,50 @@ mod tests {
             .write_new(&next_path)
             .unwrap();
         assert!(s.rotate_key(None).unwrap_err().contains("in progress"));
+    }
+
+    #[test]
+    fn a_rotation_finished_on_opening_is_shown_to_the_hook_before_it_is_signed() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use std::sync::{Arc, Mutex};
+        let interrupt = |s: &mut Store, at: u64| s.leave_rotation_unfinished(at);
+        let d = tmpdir("rot-hook");
+        Store::init(&d).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        s.checkpoint().unwrap();
+        interrupt(&mut s, 2);
+        drop(s);
+        let cps = std::fs::read(d.join(Store::CHECKPOINTS)).unwrap();
+        let (seen, fail) = (Arc::new(Mutex::new(0)), Arc::new(AtomicBool::new(true)));
+        let hook = || -> BeforePublishing {
+            let (seen, fail) = (seen.clone(), fail.clone());
+            Box::new(move |_| {
+                *seen.lock().unwrap() += 1;
+                if fail.load(SeqCst) {
+                    Err("the standby is away".into())
+                } else {
+                    Ok(())
+                }
+            })
+        };
+        // the standby is away: nothing is signed here
+        let e = Store::open_publishing(&d, hook()).err().unwrap();
+        assert!(e.contains("the standby is away"), "{e}");
+        assert_eq!(std::fs::read(d.join(Store::CHECKPOINTS)).unwrap(), cps);
+        assert!(d.join(Store::NEXT_KEYS).exists());
+        fail.store(false, SeqCst);
+        let mut s = Store::open_publishing(&d, hook()).unwrap();
+        assert_eq!(*seen.lock().unwrap(), 2);
+        assert_eq!(s.checkpoints().len(), 2);
+        // opened again: a failure keeps the hook for the next try
+        interrupt(&mut s, 3);
+        fail.store(true, SeqCst);
+        assert!(s.reopen().is_err());
+        fail.store(false, SeqCst);
+        s.reopen().unwrap();
+        assert_eq!(*seen.lock().unwrap(), 4);
+        assert_eq!(s.checkpoints().len(), 3);
+        assert!(s.verify().problems.is_empty());
     }
 
     #[test]

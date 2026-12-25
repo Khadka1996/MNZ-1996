@@ -1740,6 +1740,7 @@ struct Pairing {
     standby: (PathBuf, PathBuf),
     primary: (PathBuf, PathBuf),
     host: (PathBuf, PathBuf),
+    authority: Arc<Ca>,
 }
 
 fn pairing(name: &str) -> Pairing {
@@ -1754,36 +1755,66 @@ fn pairing(name: &str) -> Pairing {
         host: leaf(&ca, &d, "web2", "web-2.acme.mnz", true, false),
         ca: ca_path,
         d,
+        authority: Arc::new(ca),
     }
 }
 
 impl Pairing {
     fn standby_at(&self, store: &Path, listen: &str) -> (KillOnDrop, String, Arc<Mutex<String>>) {
+        self.standby_with(store, listen, &[])
+    }
+
+    fn standby_with(
+        &self,
+        store: &Path,
+        listen: &str,
+        extra: &[&str],
+    ) -> (KillOnDrop, String, Arc<Mutex<String>>) {
         let p = |x: &Path| x.to_str().unwrap().to_string();
         ingest_with(
             &[
-                "standby",
-                "--store",
-                &p(store),
-                "--listen",
-                listen,
-                "--ca",
-                &p(&self.ca),
-                "--cert",
-                &p(&self.standby.0),
-                "--key",
-                &p(&self.standby.1),
-                "--primary",
-                "primary.mnz",
-            ],
+                &[
+                    "standby",
+                    "--store",
+                    &p(store),
+                    "--listen",
+                    listen,
+                    "--ca",
+                    &p(&self.ca),
+                    "--cert",
+                    &p(&self.standby.0),
+                    "--key",
+                    &p(&self.standby.1),
+                    "--primary",
+                    "primary.mnz",
+                ][..],
+                extra,
+            ]
+            .concat(),
             ", on ",
         )
+    }
+
+    /// A CRL from the pairing's CA revoking these certificates, in `file`.
+    fn revoke(&self, file: &str, revoked: &[&str]) -> PathBuf {
+        let path = self.d.join(file);
+        replace(&path, &crl_pem(&self.authority, revoked, 2100));
+        path
     }
 
     fn serve(
         &self,
         store: &Path,
         standby: Option<&str>,
+    ) -> (KillOnDrop, String, Arc<Mutex<String>>) {
+        self.serve_with(store, standby, &[])
+    }
+
+    fn serve_with(
+        &self,
+        store: &Path,
+        standby: Option<&str>,
+        extra: &[&str],
     ) -> (KillOnDrop, String, Arc<Mutex<String>>) {
         let p = |x: &Path| x.to_str().unwrap().to_string();
         let mut args = vec![
@@ -1814,6 +1845,7 @@ impl Pairing {
                 p(&self.primary.1),
             ]);
         }
+        args.extend(extra.iter().map(|x| x.to_string()));
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         ingest_with(&args, "listening on ")
     }
@@ -1968,10 +2000,119 @@ fn only_the_named_server_may_copy_to_a_standby() {
 }
 
 #[test]
+fn a_server_copies_nothing_to_a_revoked_standby() {
+    let t = pairing("standby-revoked");
+    let (primary, standby) = (t.d.join("primary"), t.d.join("standby"));
+    init_store(&primary);
+    let crl = t.revoke("crl.pem", &["standby"]);
+    let (_sb, sb_addr, _) = t.standby_at(&standby, "127.0.0.1:0");
+    let crl_arg = crl.to_str().unwrap();
+    let (_server, addr, said) = t.serve_with(&primary, Some(&sb_addr), &["--crl", crl_arg]);
+    let lines = plain_lines(3);
+    let (code, msg) = send_lines(&t.ca, &t.host, &addr, &lines, "3");
+    assert_ne!(code, Some(0), "{msg}");
+    assert!(!standby.join("keys.json").exists(), "nothing copied");
+    assert!(
+        said.lock().unwrap().to_lowercase().contains("revoked"),
+        "{}",
+        said.lock().unwrap()
+    );
+    // the standby's certificate is no longer on the list
+    t.revoke("crl.pem", &[]);
+    let (code, msg) = send_lines(&t.ca, &t.host, &addr, &lines, "30");
+    assert_eq!(code, Some(0), "{msg}\n{}", said.lock().unwrap());
+    assert_eq!(seqs_of(&standby, "web-2"), [0, 1, 2]);
+    // revoked on the connection the copies already go over, or a CRL
+    // past its next update, which says nothing: no copy goes on it
+    for (revoked, year) in [(&["standby"][..], 2100), (&[][..], 2021)] {
+        replace(&crl, &crl_pem(&t.authority, revoked, year));
+        let more: Vec<String> = plain_lines(5).into_iter().skip(3).collect();
+        let (code, msg) = send_lines(&t.ca, &t.host, &addr, &more, "3");
+        assert_ne!(code, Some(0), "{msg}");
+        assert_eq!(seqs_of(&standby, "web-2"), [0, 1, 2]);
+    }
+    let _ = fs::remove_dir_all(&t.d);
+}
+
+#[test]
+fn a_standby_takes_nothing_more_from_a_primary_revoked_while_connected() {
+    let t = pairing("standby-primary-revoked");
+    let (primary, standby) = (t.d.join("primary"), t.d.join("standby"));
+    init_store(&primary);
+    let crl = t.revoke("crl.pem", &[]);
+    let crl_arg = crl.to_str().unwrap();
+    let (_sb, sb_addr, sb_said) = t.standby_with(&standby, "127.0.0.1:0", &["--crl", crl_arg]);
+    let (_server, addr, said) = t.serve(&primary, Some(&sb_addr));
+    let (code, msg) = send_lines(&t.ca, &t.host, &addr, &plain_lines(3), "30");
+    assert_eq!(code, Some(0), "{msg}\n{}", said.lock().unwrap());
+    assert_eq!(seqs_of(&standby, "web-2"), [0, 1, 2]);
+    // revoked on the connection the copies already go over
+    t.revoke("crl.pem", &["primary"]);
+    let more: Vec<String> = plain_lines(5).into_iter().skip(3).collect();
+    let (code, msg) = send_lines(&t.ca, &t.host, &addr, &more, "3");
+    assert_ne!(code, Some(0), "{msg}");
+    assert_eq!(seqs_of(&standby, "web-2"), [0, 1, 2]);
+    let s = sb_said.lock().unwrap();
+    assert!(s.to_lowercase().contains("revoked"), "{s}");
+    let _ = fs::remove_dir_all(&t.d);
+}
+
+#[test]
+fn strangers_cannot_hold_a_standby_open() {
+    use std::io::Read as _;
+    let t = pairing("standby-strangers");
+    let standby = t.d.join("standby");
+    // four waiting connections at most, one from each address
+    let (_sb, sb_addr, sb_said) = t.standby_with(&standby, "127.0.0.1:0", &["--max-conns", "4"]);
+    let first = std::net::TcpStream::connect(&sb_addr).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let mut second = std::net::TcpStream::connect(&sb_addr).unwrap();
+    second
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut b = [0u8; 1];
+    assert!(
+        matches!(second.read(&mut b), Ok(0) | Err(_)),
+        "closed at once"
+    );
+    // the first is cut once its handshake time is up
+    let mut first = first;
+    first
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let at = std::time::Instant::now();
+    assert!(matches!(first.read(&mut b), Ok(0) | Err(_)));
+    assert!(at.elapsed() < Duration::from_secs(20));
+    assert!(sb_said.lock().unwrap().contains("waiting"));
+    // the primary, from the same address, waits only until it is known
+    let primary = t.d.join("primary");
+    init_store(&primary);
+    let (_server, addr, said) = t.serve(&primary, Some(&sb_addr));
+    let (code, msg) = send_lines(&t.ca, &t.host, &addr, &plain_lines(1), "30");
+    assert_eq!(code, Some(0), "{msg}\n{}", said.lock().unwrap());
+    let mut third = std::net::TcpStream::connect(&sb_addr).unwrap();
+    third
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    assert!(
+        matches!(third.read(&mut b), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+            || e.kind() == std::io::ErrorKind::TimedOut),
+        "a stranger may wait now: {}",
+        sb_said.lock().unwrap()
+    );
+    let _ = fs::remove_dir_all(&t.d);
+}
+
+#[test]
 fn a_copy_that_does_not_verify_is_not_promoted() {
     let t = pairing("standby-bad-copy");
     let copy = t.d.join("copy");
     init_store(&copy);
+    // as a standby makes its folder
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let mut s = Store::open(&copy, true).unwrap();
     for l in plain_lines(3) {
         s.submit(&l, false).unwrap();

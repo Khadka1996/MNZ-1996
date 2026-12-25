@@ -264,6 +264,10 @@ impl<T: Read + Write + Send> Conn for T {}
 /// Makes a new connection to the standby.
 pub type Connect = Box<dyn FnMut() -> Result<Box<dyn Conn>, String> + Send>;
 
+/// Whether the standby may still be sent the store (its certificate not
+/// revoked or expired since it connected).
+pub type Trusted = Box<dyn FnMut() -> Result<(), String> + Send>;
+
 /// What the standby holds of one file, as far as the primary knows.
 #[derive(Clone, Debug)]
 struct Have {
@@ -280,6 +284,7 @@ pub struct Mirror {
     conn: Option<BufReader<Box<dyn Conn>>>,
     /// what the standby holds (`None`: ask it)
     have: Option<BTreeMap<String, Have>>,
+    trusted: Option<Trusted>,
 }
 
 impl Mirror {
@@ -289,7 +294,14 @@ impl Mirror {
             connect,
             conn: None,
             have: None,
+            trusted: None,
         }
+    }
+
+    /// Before each copy, ask `trusted` whether the standby still may have
+    /// it; if not, nothing is sent and the copy fails.
+    pub fn check_before_sending(&mut self, trusted: Trusted) {
+        self.trusted = Some(trusted);
     }
 
     /// Send the standby what changed. Returns how many bytes of files were
@@ -323,6 +335,9 @@ impl Mirror {
             Some(c) => c,
             None => BufReader::new((self.connect)()?),
         };
+        if let Some(t) = &mut self.trusted {
+            t()?;
+        }
         let have = match self.have.take() {
             Some(h) => h,
             None => listed(&mut conn, &self.dir)?,
@@ -500,6 +515,24 @@ impl Standby {
             b.create(dir)
                 .map_err(|e| format!("{}: {e}", dir.display()))?;
         }
+        // it receives the store's secret keys
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir)
+                .map_err(|e| format!("{}: {e}", dir.display()))?
+                .permissions()
+                .mode();
+            if mode & 0o077 != 0 {
+                return Err(format!(
+                    "{} is open to other users (mode {:o}), and a standby receives the \
+                     store's keys; run: chmod 700 {}",
+                    dir.display(),
+                    mode & 0o777,
+                    dir.display()
+                ));
+            }
+        }
         let lock = Lock::acquire(dir)?;
         let s = Standby {
             dir: dir.to_path_buf(),
@@ -533,9 +566,27 @@ impl Standby {
 
     /// Serve one connection from the primary, until it ends.
     pub fn serve(&mut self, conn: &mut (impl Read + Write)) -> Result<(), String> {
+        self.serve_checked(conn, &mut || Ok(()))
+    }
+
+    /// [`Standby::serve`], applying a copy only while `trusted` says the
+    /// primary still is (its certificate not revoked since it connected).
+    pub fn serve_checked(
+        &mut self,
+        conn: &mut (impl Read + Write),
+        trusted: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
         let mut r = BufReader::new(conn);
         let r = &mut r;
-        let out = self.serve_ops(r);
+        let out = self.serve_ops(r, trusted);
+        if out.is_err() {
+            // a copy received whole is applied when the standby starts;
+            // what came before an error goes (it may hold the keys)
+            let st = self.staging();
+            if !st.join(READY).exists() {
+                let _ = fs::remove_file(st.join(JOURNAL));
+            }
+        }
         if let Err(e) = &out {
             let a = Answer {
                 error: Some(e.clone()),
@@ -546,7 +597,11 @@ impl Standby {
         out
     }
 
-    fn serve_ops<C: Read + Write>(&mut self, r: &mut BufReader<&mut C>) -> Result<(), String> {
+    fn serve_ops<C: Read + Write>(
+        &mut self,
+        r: &mut BufReader<&mut C>,
+        trusted: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
         self.recover()?;
         let mut journal: Option<File> = None;
         while let Some(op) = read_op(r)? {
@@ -579,6 +634,7 @@ impl Standby {
                 }
                 Op::Commit => {
                     if let Some(j) = journal.take() {
+                        trusted()?;
                         j.sync_all().map_err(|e| format!("the journal: {e}"))?;
                         drop(j);
                         atomic_write(&self.staging().join(READY), b"", false)?;
@@ -591,19 +647,31 @@ impl Standby {
         Ok(())
     }
 
+    /// A new, empty journal, readable by this user only (it may hold keys).
     fn new_journal(&self) -> Result<File, String> {
         let st = self.staging();
+        let err = |q: &Path, e: std::io::Error| format!("{}: {e}", q.display());
         if !st.exists() {
-            fs::create_dir(&st).map_err(|e| format!("{}: {e}", st.display()))?;
+            let mut b = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                b.mode(0o700);
+            }
+            b.create(&st).map_err(|e| err(&st, e))?;
             sync_parent(&st);
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&st, fs::Permissions::from_mode(0o700)).map_err(|e| err(&st, e))?;
+        }
         let p = st.join(JOURNAL);
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&p)
-            .map_err(|e| format!("{}: {e}", p.display()))
+        match fs::remove_file(&p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(err(&p, e)),
+            _ => {}
+        }
+        private_options().open(&p).map_err(|e| err(&p, e))
     }
 
     /// Every file copied here, with its SHA-256.
@@ -664,12 +732,9 @@ impl Standby {
     fn append(&self, rel: &str, at: u64, len: u64, from: &mut impl Read) -> Result<(), String> {
         let p = self.place(rel)?;
         let err = |e: std::io::Error| format!("{}: {e}", p.display());
-        let mut f = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&p)
-            .map_err(err)?;
+        let mut o = private_options();
+        o.create_new(false).create(true).truncate(false);
+        let mut f = o.open(&p).map_err(err)?;
         let have = f.metadata().map_err(err)?.len();
         if have < at {
             return Err(format!(
@@ -691,14 +756,7 @@ impl Standby {
         ));
         let err = |q: &Path, e: std::io::Error| format!("{}: {e}", q.display());
         let _ = fs::remove_file(&tmp);
-        let mut o = OpenOptions::new();
-        o.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            o.mode(0o600);
-        }
-        let mut f = o.open(&tmp).map_err(|e| err(&tmp, e))?;
+        let mut f = private_options().open(&tmp).map_err(|e| err(&tmp, e))?;
         copy_exactly(from, &mut f, len).map_err(|e| format!("{rel}: {e}"))?;
         #[cfg(unix)]
         {
@@ -714,6 +772,18 @@ impl Standby {
         sync_parent(&p);
         Ok(())
     }
+}
+
+/// For a new file only this user may read (mode 0600).
+fn private_options() -> OpenOptions {
+    let mut o = OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o
 }
 
 fn reply(w: &mut impl Write, a: &Answer) -> Result<(), String> {
@@ -1121,13 +1191,15 @@ mod tests {
     fn a_copy_the_standby_cannot_write_is_an_error() {
         use std::os::unix::fs::PermissionsExt;
         let mut p = Pair::new("standby-readonly");
+        add(&mut p.store, 0..1);
         let mut m = p.mirror();
         m.sync().unwrap();
-        add(&mut p.store, 0..3);
-        let st = p.standby.join(STAGING);
-        fs::set_permissions(&st, fs::Permissions::from_mode(0o500)).unwrap();
+        add(&mut p.store, 1..3);
+        // the copy is received whole, but cannot be applied
+        let ev = p.standby.join("events.jsonl");
+        fs::set_permissions(&ev, fs::Permissions::from_mode(0o400)).unwrap();
         let r = m.sync();
-        fs::set_permissions(&st, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&ev, fs::Permissions::from_mode(0o600)).unwrap();
         let e = r.unwrap_err();
         assert!(e.contains("the standby"), "{e}");
         m.sync().unwrap();
@@ -1273,6 +1345,133 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), n + 2);
         let r = s.verify();
         assert!(r.problems.is_empty(), "{:?}", r.problems);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_journal_is_its_owners_alone_and_goes_with_a_failed_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |q: &Path| fs::metadata(q).unwrap().permissions().mode() & 0o777;
+        let mut p = Pair::new("standby-private");
+        // left by an older version, open to all
+        let st = p.standby.join(STAGING);
+        fs::create_dir_all(&st).unwrap();
+        fs::set_permissions(&st, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(st.join(JOURNAL), b"old").unwrap();
+        fs::set_permissions(st.join(JOURNAL), fs::Permissions::from_mode(0o644)).unwrap();
+        {
+            let sb = p.sb.lock().unwrap();
+            let j = sb.new_journal().unwrap();
+            assert_eq!(mode(&st), 0o700);
+            assert_eq!(mode(&st.join(JOURNAL)), 0o600);
+            assert_eq!(j.metadata().unwrap().len(), 0);
+        }
+        // the store's key files travel in the journal: a copy cut short
+        // leaves none of it behind
+        add(&mut p.store, 0..200);
+        let sb = p.sb.clone();
+        let mut m = Mirror::new(
+            &p.primary,
+            Box::new(move || {
+                let (a, mut b) = UnixStream::pair().map_err(|e| e.to_string())?;
+                let sb = sb.clone();
+                std::thread::spawn(move || {
+                    let _ = sb.lock().unwrap().serve(&mut b);
+                });
+                Ok(Box::new(Cut {
+                    inner: a,
+                    left: 20_000,
+                }) as Box<dyn Conn>)
+            }),
+        );
+        assert!(m.sync().is_err());
+        drop(m);
+        let _idle = p.sb.lock().unwrap();
+        assert!(!st.join(JOURNAL).exists());
+    }
+
+    #[test]
+    fn nothing_is_sent_to_a_standby_no_longer_trusted() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let mut p = Pair::new("standby-not-trusted");
+        add(&mut p.store, 0..10);
+        let mut m = p.mirror();
+        let trusted = Arc::new(AtomicBool::new(true));
+        let t = trusted.clone();
+        m.check_before_sending(Box::new(move || {
+            if t.load(SeqCst) {
+                Ok(())
+            } else {
+                Err("the standby's certificate is revoked".into())
+            }
+        }));
+        m.sync().unwrap();
+        let before = files(&p.standby);
+        add(&mut p.store, 10..20);
+        trusted.store(false, SeqCst);
+        let e = m.sync().unwrap_err();
+        assert!(e.contains("revoked"), "{e}");
+        {
+            let _idle = p.sb.lock().unwrap();
+            assert_eq!(files(&p.standby), before);
+        }
+        trusted.store(true, SeqCst);
+        m.sync().unwrap();
+        assert!(p.same());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_standby_folder_others_may_open_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = test_dir("standby-open-to-all");
+        let sb = d.join("sb");
+        fs::create_dir(&sb).unwrap();
+        fs::set_permissions(&sb, fs::Permissions::from_mode(0o750)).unwrap();
+        let e = Standby::open(&sb).err().unwrap();
+        assert!(e.contains("chmod 700"), "{e}");
+        fs::set_permissions(&sb, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(Standby::open(&sb).is_ok());
+    }
+
+    #[test]
+    fn nothing_is_applied_once_the_primary_is_no_longer_trusted() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let mut p = Pair::new("standby-untrusted");
+        add(&mut p.store, 0..10);
+        p.mirror().sync().unwrap();
+        let before = files(&p.standby);
+        add(&mut p.store, 10..20);
+        let trusted = Arc::new(AtomicBool::new(false));
+        let (sb, t) = (p.sb.clone(), trusted.clone());
+        let mut m = Mirror::new(
+            &p.primary,
+            Box::new(move || {
+                let (a, mut b) = UnixStream::pair().map_err(|e| e.to_string())?;
+                let (sb, t) = (sb.clone(), t.clone());
+                std::thread::spawn(move || {
+                    let mut check = || {
+                        if t.load(SeqCst) {
+                            Ok(())
+                        } else {
+                            Err("the primary's certificate is revoked".to_string())
+                        }
+                    };
+                    let _ = sb.lock().unwrap().serve_checked(&mut b, &mut check);
+                });
+                Ok(Box::new(a) as Box<dyn Conn>)
+            }),
+        );
+        let e = m.sync().unwrap_err();
+        assert!(e.contains("revoked"), "{e}");
+        {
+            let _idle = p.sb.lock().unwrap();
+            assert_eq!(files(&p.standby), before);
+            assert!(!p.standby.join(STAGING).join(JOURNAL).exists());
+        }
+        trusted.store(true, SeqCst);
+        m.sync().unwrap();
+        assert!(p.same());
     }
 
     #[test]

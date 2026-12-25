@@ -8,7 +8,7 @@
 //!              [--issuer-cert INT.pem --issuer-key INT-KEY.pem [--join-listen ADDR] [--cert-hours N]]
 //!              [--standby ADDR --standby-name NAME --standby-cert PRIMARY.pem --standby-key PRIMARY-KEY.pem]
 //!   mnz-ingest standby --store DIR --listen ADDR --ca CA.pem --cert STANDBY.pem --key STANDBY-KEY.pem
-//!              --primary NAME [--crl CRL.pem]
+//!              --primary NAME [--crl CRL.pem] [--max-conns N]
 //!   mnz-ingest promote --store DIR
 //!
 //! With --standby the server keeps a copy of its store on a standby
@@ -23,7 +23,9 @@
 //! checkpoint), then `mnz-ingest serve` on it; senders send again what was
 //! not answered. Never start the old server again with a standby: make it
 //! a standby of the new one instead, from an empty folder. A key held in a
-//! PKCS#11 token must be in a token the standby can use too.
+//! PKCS#11 token must be in a token the standby can use too. With --crl,
+//! each side checks the other's certificate again before every copy; the
+//! standby's folder must be closed to other users (it receives the keys).
 //!
 //! With --issuer-cert/--issuer-key (an intermediate CA signed by CA.pem and
 //! name-constrained to .mnz) the server issues client certificates itself:
@@ -59,7 +61,9 @@ use std::path::Path;
 use std::process::exit;
 
 use mnz1996_ledger::cli::Args;
-use mnz1996_ledger::net::{serve_standby, serve_with, IngestConfig, Issuing, TlsFiles};
+use mnz1996_ledger::net::{
+    open_serving, serve_standby, serve_with, IngestConfig, Issuing, TlsFiles,
+};
 use mnz1996_ledger::standby::{self, Standby};
 use mnz1996_ledger::store::Store;
 
@@ -74,7 +78,7 @@ USAGE:
              [--issuer-cert INT.pem --issuer-key INT-KEY.pem [--join-listen ADDR] [--cert-hours N]]
              [--standby ADDR --standby-name NAME --standby-cert PRIMARY.pem --standby-key PRIMARY-KEY.pem]
   mnz-ingest standby --store DIR --listen ADDR --ca CA.pem --cert STANDBY.pem --key STANDBY-KEY.pem
-             --primary NAME [--crl CRL.pem]
+             --primary NAME [--crl CRL.pem] [--max-conns N]
   mnz-ingest promote --store DIR
 ";
 
@@ -113,10 +117,17 @@ fn main() {
                 key: req("key").into(),
                 crl: a.get("crl").map(Into::into),
             };
+            let cfg = IngestConfig::from_args(&a).unwrap_or_else(|e| die(2, e));
             let sb = Standby::open(Path::new(&req("store"))).unwrap_or_else(|e| die(2, e));
-            serve_standby(sb, &req("listen"), &files, &req("primary"), None, |m| {
-                eprintln!("mnz-ingest: {m}")
-            })
+            serve_standby(
+                sb,
+                &req("listen"),
+                &files,
+                &req("primary"),
+                &cfg,
+                None,
+                |m| eprintln!("mnz-ingest: {m}"),
+            )
             .unwrap_or_else(|e| die(2, e));
             return;
         }
@@ -140,7 +151,7 @@ fn main() {
         crl: a.get("crl").map(Into::into),
     };
     let issuing = issuing(&a).unwrap_or_else(|e| die(2, format!("{e}\n\n{USAGE}")));
-    let store = Store::open(Path::new(&req("store")), true).unwrap_or_else(|e| die(2, e));
+    let store = open_serving(Path::new(&req("store")), &cfg).unwrap_or_else(|e| die(2, e));
     serve_with(store, &req("listen"), files, issuing, cfg, None, |m| {
         eprintln!("mnz-ingest: {m}")
     })

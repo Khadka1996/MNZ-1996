@@ -563,18 +563,74 @@ pub struct StandbyTarget {
     pub ca: PathBuf,
     pub cert: PathBuf,
     pub key: PathBuf,
+    /// CRLs from `ca` the standby's certificate is checked against
+    pub crl: Option<PathBuf>,
 }
 
 /// How long the primary waits on its standby (to connect: a tenth of it).
 const STANDBY_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl StandbyTarget {
+    /// What copies the store in `dir` to this standby: over connections
+    /// from [`StandbyTarget::connect`], each copy sent only while the
+    /// standby's certificate is still accepted (the CA and CRL files as
+    /// they are then: revoked or expired since it connected, it gets
+    /// nothing more).
+    pub fn mirror(&self, dir: &Path) -> crate::standby::Mirror {
+        type Chain = Vec<CertificateDer<'static>>;
+        let shown: Arc<Mutex<Option<Chain>>> = Arc::default();
+        let mut m = crate::standby::Mirror::new(dir, self.connect_showing(shown.clone()));
+        let t = self.clone();
+        let files = |t: &StandbyTarget| {
+            let at = |p: &Path| {
+                std::fs::metadata(p)
+                    .ok()
+                    .and_then(|m| Some((m.len(), m.modified().ok()?)))
+            };
+            (at(&t.ca), t.crl.as_deref().map(at))
+        };
+        let mut loaded = None;
+        m.check_before_sending(Box::new(move || {
+            let Some(chain) = shown.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
+                return Ok(());
+            };
+            let now = files(&t);
+            let v = match &loaded {
+                Some((seen, v)) if *seen == now => Arc::clone(v),
+                _ => {
+                    let v = standby_verifier(&t)?;
+                    loaded = Some((now, v.clone()));
+                    v
+                }
+            };
+            let name = ServerName::try_from(t.name.clone())
+                .map_err(|e| format!("--standby-name {}: {e}", t.name))?;
+            let (ee, rest) = chain
+                .split_first()
+                .ok_or("the standby showed no certificate")?;
+            use rustls::client::danger::ServerCertVerifier;
+            v.verify_server_cert(ee, rest, &name, &[], UnixTime::now())
+                .map(|_| ())
+                .map_err(|e| format!("the standby's certificate is no longer accepted: {e}"))
+        }));
+        m
+    }
+
     /// Connections to the standby. The files are read again for each, so
     /// renewed ones are taken up.
     pub fn connect(&self) -> crate::standby::Connect {
+        self.connect_showing(Arc::default())
+    }
+
+    /// [`StandbyTarget::connect`], keeping the certificates each new
+    /// connection's standby showed in `shown`.
+    fn connect_showing(
+        &self,
+        shown: Arc<Mutex<Option<Vec<CertificateDer<'static>>>>>,
+    ) -> crate::standby::Connect {
         let t = self.clone();
         Box::new(move || {
-            let cfg = client_config(&t.ca, &t.cert, &t.key)?;
+            let cfg = standby_client_config(&t)?;
             let name = ServerName::try_from(t.name.clone())
                 .map_err(|e| format!("--standby-name {}: {e}", t.name))?;
             let addr = t
@@ -596,9 +652,41 @@ impl StandbyTarget {
                     .complete_io(&mut s.sock)
                     .map_err(|e| format!("{}: handshake: {e}", t.addr))?;
             }
+            let chain = s
+                .conn
+                .peer_certificates()
+                .map(|c| c.iter().map(|c| c.clone().into_owned()).collect());
+            *shown.lock().unwrap_or_else(PoisonError::into_inner) = chain;
             Ok(Box::new(s) as Box<dyn crate::standby::Conn>)
         })
     }
+}
+
+/// The primary's side of a connection to its standby: the standby's
+/// certificate must chain to the CA and, with CRLs, not be revoked (a stale
+/// CRL is an error: the store's keys go over this connection).
+fn standby_client_config(t: &StandbyTarget) -> Result<Arc<ClientConfig>, String> {
+    let verifier = standby_verifier(t)?;
+    let cfg = ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&tls13_only())
+        .map_err(|e| e.to_string())?
+        .with_webpki_verifier(verifier)
+        .with_client_auth_cert(load_certs(&t.cert)?, load_key(&t.key)?)
+        .map_err(|e| format!("client certificate: {e}"))?;
+    Ok(Arc::new(cfg))
+}
+
+/// How the standby's certificate is checked: against the CA and, with
+/// CRLs, for revocation.
+fn standby_verifier(
+    t: &StandbyTarget,
+) -> Result<Arc<rustls::client::WebPkiServerVerifier>, String> {
+    let roots = Arc::new(roots(&t.ca)?);
+    let mut b = rustls::client::WebPkiServerVerifier::builder_with_provider(roots, provider());
+    if let Some(crl) = &t.crl {
+        b = b.with_crls(load_crls(crl)?).enforce_revocation_expiration();
+    }
+    b.build().map_err(|e| format!("standby verifier: {e}"))
 }
 
 impl Default for IngestConfig {
@@ -690,6 +778,7 @@ impl IngestConfig {
                     ca: a.req("ca")?.into(),
                     cert: a.req("standby-cert")?.into(),
                     key: a.req("standby-key")?.into(),
+                    crl: a.get("crl").map(Into::into),
                 }),
                 None if ["standby-name", "standby-cert", "standby-key"]
                     .iter()
@@ -816,6 +905,35 @@ fn lock_copy(c: &Mutex<Copy>) -> MutexGuard<'_, Copy> {
     c.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A store to serve ([`serve_with`]), with its standby copy if it has one.
+pub struct Serving {
+    store: Store,
+    copy: Option<Arc<Mutex<Copy>>>,
+}
+
+impl From<Store> for Serving {
+    fn from(store: Store) -> Self {
+        Serving { store, copy: None }
+    }
+}
+
+/// Open the store in `dir` for [`serve_with`]. With a standby, every
+/// checkpoint is copied to it before it is written here from the start,
+/// including one that opening signs itself (finishing a key rotation): if
+/// the standby cannot be reached then, nothing is signed and this fails.
+pub fn open_serving(dir: &Path, cfg: &IngestConfig) -> Result<Serving, String> {
+    let Some(t) = &cfg.standby else {
+        return Ok(Store::open(dir, true)?.into());
+    };
+    let copy = Copy::new(t.mirror(dir));
+    let c = copy.clone();
+    let store = Store::open_publishing(dir, Box::new(move |l| lock_copy(&c).sync_with(l)))?;
+    Ok(Serving {
+        store,
+        copy: Some(copy),
+    })
+}
+
 /// Whether the writer should sign a checkpoint now: `since` events arrived
 /// since the last one, `elapsed` time passed, `closing` at shutdown.
 fn checkpoint_due(cfg: &IngestConfig, since: u64, elapsed: Duration, closing: bool) -> bool {
@@ -846,7 +964,7 @@ fn writer(
     mut store: Store,
     jobs: mpsc::Receiver<Work>,
     cfg: IngestConfig,
-    mirror: Option<crate::standby::Mirror>,
+    copy: Option<Arc<Mutex<Copy>>>,
     log: impl Fn(&str),
 ) {
     for m in store.decoy_notes() {
@@ -855,7 +973,6 @@ fn writer(
     for a in store.take_alerts() {
         log(&a);
     }
-    let copy = mirror.map(Copy::new);
     if let Some(c) = &copy {
         // a checkpoint is on the standby before it is here
         let c = c.clone();
@@ -1909,7 +2026,7 @@ pub fn serve(
 /// [`serve`], issuing client certificates too if `issuing` says how:
 /// renewals for connected hosts, and joins on their own address.
 pub fn serve_with(
-    store: Store,
+    store: impl Into<Serving>,
     listen: &str,
     files: TlsFiles,
     issuing: Option<Issuing>,
@@ -1917,6 +2034,7 @@ pub fn serve_with(
     ready: Option<Box<dyn FnOnce(Bound) + Send>>,
     log: impl Fn(&str) + Send + Sync + 'static,
 ) -> Result<(), String> {
+    let Serving { store, copy } = store.into();
     let tls: SharedTls = Arc::new(RwLock::new(Arc::new(load_server_tls_for(
         &files,
         issuing.is_some(),
@@ -1988,10 +2106,11 @@ pub fn serve_with(
         std::thread::spawn(move || admin_loop(admin, jobs, move |m| log(m)));
     }
     {
-        let mirror = cfg
-            .standby
-            .as_ref()
-            .map(|t| crate::standby::Mirror::new(store.dir(), t.connect()));
+        let copy = copy.or_else(|| {
+            cfg.standby
+                .as_ref()
+                .map(|t| Copy::new(t.mirror(store.dir())))
+        });
         if let Some(t) = &cfg.standby {
             log(&format!(
                 "copying to the standby {} ({}) before answering",
@@ -2000,7 +2119,7 @@ pub fn serve_with(
         }
         let cfg = cfg.clone();
         let log = log.clone();
-        std::thread::spawn(move || writer(store, jrx, cfg, mirror, move |m| log(m)));
+        std::thread::spawn(move || writer(store, jrx, cfg, copy, move |m| log(m)));
     }
     // last: whoever waits for this may use the admin socket too
     if let Some(r) = ready {
@@ -2092,6 +2211,7 @@ pub fn serve_standby(
     listen: &str,
     files: &TlsFiles,
     primary: &str,
+    cfg: &IngestConfig,
     ready: Option<mpsc::Sender<SocketAddr>>,
     log: impl Fn(&str) + Send + Sync + 'static,
 ) -> Result<(), String> {
@@ -2109,18 +2229,30 @@ pub fn serve_standby(
     let standby = Arc::new(Mutex::new(standby));
     // the connection being served, cut when another one is
     let current: Arc<Mutex<Option<TcpStream>>> = Arc::default();
+    // connections that have not shown a certificate yet, as at the ingest port
+    let waiting = Arc::new(Waiting::default());
     for stream in listener.incoming() {
         let Ok(tcp) = stream else { continue };
         let Ok(peer) = tcp.peer_addr() else { continue };
+        let slot = match waiting.enter(peer.ip(), cfg.max_conns) {
+            Ok(slot) => slot,
+            Err(e) => {
+                log(&format!("{peer}: {e}"));
+                continue; // dropping the socket closes it
+            }
+        };
         let (files, primary, log) = (files.clone(), primary.to_string(), log.clone());
         let (standby, current) = (standby.clone(), current.clone());
-        std::thread::spawn(move || {
+        let handshake = cfg.handshake_timeout;
+        let log_failed = log.clone();
+        let spawned = std::thread::Builder::new().spawn(move || {
             let said = |m: &str| log(&format!("{peer}: {m}"));
             let r = (|| -> Result<(), String> {
-                let tls = load_server_tls(&files)?;
-                tcp.set_read_timeout(Some(Duration::from_secs(10)))
-                    .map_err(|e| e.to_string())?;
+                let mut tls = load_server_tls(&files)?;
+                let mut seen = files.fingerprint();
                 let handle = tcp.try_clone().map_err(|e| e.to_string())?;
+                // one deadline for the whole handshake
+                let tcp = Timed::new(tcp, handshake);
                 let conn = ServerConnection::new(tls.config.clone()).map_err(|e| e.to_string())?;
                 let mut s = StreamOwned::new(conn, tcp);
                 while s.conn.is_handshaking() {
@@ -2128,13 +2260,18 @@ pub fn serve_standby(
                         .complete_io(&mut s.sock)
                         .map_err(|e| format!("handshake: {e}"))?;
                 }
-                let names = match s.conn.peer_certificates().and_then(|c| c.first()) {
-                    Some(leaf) => cert_names(leaf)?,
-                    None => return Err("no client certificate".into()),
-                };
+                let chain: Vec<CertificateDer<'static>> = s
+                    .conn
+                    .peer_certificates()
+                    .ok_or("no client certificate")?
+                    .iter()
+                    .map(|c| c.clone().into_owned())
+                    .collect();
+                let names = cert_names(chain.first().ok_or("no client certificate")?)?;
                 if !names.split(',').any(|n| n == primary) {
                     return Err(format!("{names} is not the primary ({primary}): refused"));
                 }
+                drop(slot);
                 if let Some(old) = current
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -2144,16 +2281,33 @@ pub fn serve_standby(
                 }
                 // the primary sends when its store changes, however long
                 // that takes
-                s.sock.set_read_timeout(None).map_err(|e| e.to_string())?;
+                s.sock
+                    .waiting_for_reads(STANDBY_TIMEOUT)
+                    .map_err(|e| e.to_string())?;
                 said(&format!("connected: {names}"));
+                // revoked (a new CRL) or expired since the handshake: no
+                // copy from it is applied any more
+                let mut trusted = || {
+                    let now = files.fingerprint();
+                    if now != seen {
+                        tls = load_server_tls(&files)?;
+                        seen = now;
+                    }
+                    still_valid(&*tls.verifier, &chain).map_err(|e| {
+                        format!("the primary's certificate is no longer accepted ({e}): refused")
+                    })
+                };
                 let mut sb = standby.lock().unwrap_or_else(PoisonError::into_inner);
-                sb.serve(&mut s)
+                sb.serve_checked(&mut s, &mut trusted)
             })();
             match r {
                 Ok(()) => said("closed"),
                 Err(e) => said(&e),
             }
         });
+        if let Err(e) = spawned {
+            log_failed(&format!("{peer}: not served: {e}"));
+        }
     }
     Ok(())
 }
@@ -3209,6 +3363,34 @@ mod tests {
     }
 
     #[test]
+    fn a_server_whose_standby_cannot_be_reached_signs_nothing_on_opening() {
+        let d = crate::fsutil::test_dir("net-open-serving");
+        Store::init(&d).unwrap();
+        let mut s = Store::open(&d, true).unwrap();
+        s.checkpoint().unwrap();
+        s.leave_rotation_unfinished(2);
+        drop(s);
+        let cps = std::fs::read(d.join("checkpoints.jsonl")).unwrap();
+        let cfg = IngestConfig {
+            standby: Some(StandbyTarget {
+                addr: "127.0.0.1:1".into(),
+                name: "standby.mnz".into(),
+                ca: d.join("no-ca.pem"),
+                cert: d.join("no.pem"),
+                key: d.join("no-key.pem"),
+                crl: None,
+            }),
+            ..IngestConfig::default()
+        };
+        let e = open_serving(&d, &cfg).err().unwrap();
+        assert!(e.contains("standby"), "{e}");
+        assert_eq!(std::fs::read(d.join("checkpoints.jsonl")).unwrap(), cps);
+        // without a standby, opening finishes the rotation at once
+        let s = open_serving(&d, &IngestConfig::default()).unwrap();
+        assert_eq!(s.store.checkpoints().len(), 2);
+    }
+
+    #[test]
     #[cfg(unix)]
     fn nothing_is_answered_or_signed_before_the_standby_has_it() {
         let d = crate::fsutil::test_dir("net-standby");
@@ -3242,7 +3424,7 @@ mod tests {
         let w = {
             let logged = logged.clone();
             std::thread::spawn(move || {
-                writer(st, rx, cfg, Some(mirror), move |m: &str| {
+                writer(st, rx, cfg, Some(Copy::new(mirror)), move |m: &str| {
                     logged.lock().unwrap().push(m.to_string())
                 })
             })
@@ -3292,11 +3474,12 @@ mod tests {
         assert!(!a.ok && a.message.starts_with("refused"), "{}", a.message);
         assert!(!tokens(&primary), "not done");
         // tried again at most once a second, however much arrives
-        let tries = ends.lock().unwrap().tries;
+        let (tries, since) = (ends.lock().unwrap().tries, Instant::now());
         for n in 0..20 {
             assert_eq!(event(n).result, "error");
         }
-        assert!(ends.lock().unwrap().tries <= tries + 1);
+        let seconds = (since.elapsed().as_millis() / COPY_RETRY.as_millis()) as usize;
+        assert!(ends.lock().unwrap().tries <= tries + 1 + seconds);
         // back: once it has caught up, events are answered, and each is on
         // the standby when it is
         back();
