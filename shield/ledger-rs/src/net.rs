@@ -2248,8 +2248,10 @@ pub fn serve_standby(
         let spawned = std::thread::Builder::new().spawn(move || {
             let said = |m: &str| log(&format!("{peer}: {m}"));
             let r = (|| -> Result<(), String> {
-                let mut tls = load_server_tls(&files)?;
+                // noted before loading: files replaced while they load are
+                // seen as changed, and loaded again, at the next copy
                 let mut seen = files.fingerprint();
+                let mut tls = load_server_tls(&files)?;
                 let handle = tcp.try_clone().map_err(|e| e.to_string())?;
                 // one deadline for the whole handshake
                 let tcp = Timed::new(tcp, handshake);
