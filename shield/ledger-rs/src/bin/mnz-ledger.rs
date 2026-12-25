@@ -149,6 +149,12 @@ fn die(code: i32, msg: impl std::fmt::Display) -> ! {
     exit(code)
 }
 
+/// [`die`] with the usage after it, as written.
+fn die_usage(msg: impl std::fmt::Display) -> ! {
+    eprintln!("mnz-ledger: {}\n\n{USAGE}", shown(&msg.to_string()));
+    exit(2)
+}
+
 fn main() {
     // args_os: non-UTF-8 arguments are a clean error, never a panic.
     let argv = std::env::args_os().collect(); // nosemgrep
@@ -207,7 +213,7 @@ fn main() {
         ],
         &["require-auth", "yes"],
     )
-    .unwrap_or_else(|e| die(2, format!("{e}\n\n{USAGE}")));
+    .unwrap_or_else(|e| die_usage(e));
     if a.command.is_empty() || a.command == "help" {
         eprint!("{USAGE}");
         exit(2);
@@ -594,7 +600,7 @@ fn main() {
                 exit(1);
             }
         }
-        other => die(2, format!("unknown command '{other}'\n\n{USAGE}")),
+        other => die_usage(format!("unknown command '{other}'")),
     }
 }
 
@@ -739,19 +745,16 @@ fn admin_key_cmd(a: &Args) {
     );
 }
 
-/// `text` with control and invisible format characters (bidi, zero-width) written as
-/// `\u{..}`, so a file cannot rewrite the terminal it is shown on.
+/// `text` as visible ASCII: anything else (control and invisible
+/// characters, letters that look alike) is written as `\u{..}`, so a file
+/// cannot rewrite or disguise what the terminal shows.
 fn shown(text: &str) -> String {
     text.chars()
         .map(|c| {
-            // invisible: they reorder or hide what is around them
-            let format = matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}'
-                | '\u{feff}');
-            if (c.is_control() && c != '\n') || format {
-                format!("\\u{{{:x}}}", c as u32)
-            } else {
+            if c.is_ascii_graphic() || c == ' ' || c == '\n' {
                 c.to_string()
+            } else {
+                format!("\\u{{{:x}}}", c as u32)
             }
         })
         .collect()

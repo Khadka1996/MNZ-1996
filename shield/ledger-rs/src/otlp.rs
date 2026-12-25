@@ -140,13 +140,13 @@ pub struct Exported {
     pub unchecked: Vec<String>,
 }
 
-/// A name taken from a record, safe to print: anything but letters,
-/// digits, ASCII punctuation and spaces (control characters, terminal
-/// escapes, bidirectional overrides) is written as `\u{..}`.
+/// A name taken from a record, safe to print: anything but visible ASCII
+/// and spaces (control characters, terminal escapes, bidirectional
+/// overrides, invisible fillers) is written as `\u{..}`.
 fn shown(k: &str) -> String {
     k.chars()
         .map(|c| {
-            if c.is_ascii_graphic() || c == ' ' || c.is_alphanumeric() {
+            if c.is_ascii_graphic() || c == ' ' {
                 c.to_string()
             } else {
                 format!("\\u{{{:x}}}", u32::from(c))
@@ -683,6 +683,15 @@ mod tests {
     use super::*;
     use crate::bundle::to_hex;
     use serde_json::json;
+
+    #[test]
+    fn a_name_is_shown_in_visible_ascii_only() {
+        assert_eq!(shown("mnz.log index"), "mnz.log index");
+        assert_eq!(
+            shown("a\u{1b}[2J\u{202e}\u{3164}\u{e0041}é"),
+            "a\\u{1b}[2J\\u{202e}\\u{3164}\\u{e0041}\\u{e9}"
+        );
+    }
 
     fn ev() -> Event {
         Event {
