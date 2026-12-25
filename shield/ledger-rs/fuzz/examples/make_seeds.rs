@@ -148,4 +148,13 @@ fn main() {
         "strangers",
         common::line(1, "a", false).replace("web-1", "web-2") + "\nnot json\n",
     );
+
+    // edits of the genuine approval the target builds, and a roster
+    put("admin_approval", "edit-start", *b"\x0a\x00{\"x\":1}");
+    put("admin_approval", "edit-name", *b"\x40\x00bob");
+    put(
+        "admin_approval",
+        "roster",
+        r#"{"version":1,"people":[],"need":{"hosts":1,"keys":1,"decoys":1,"storage":1,"roster":1}}"#,
+    );
 }

@@ -397,6 +397,7 @@ Admission rules, applied when an event arrives and re-checked by
 | Sequence number jumps forward | accepted, **gap** stays visible in `verify-store` |
 | Reserved ids (`@…`) or event types (`ledger.*`), oversize fields | **rejected** |
 | Revoked host (`revoke-host`), signed or not | **rejected** until re-enrolled with a never-used key |
+| With a roster: an admin event (`ledger.host-registered`, `-revoked`, `key-rotated`, `decoy-registered`) its people did not approve | does not count, reported by `verify-store` (see "Named administrators") |
 
 Every rejection is appended to the log as a `ledger.rejected` event, so
 forgery attempts become evidence instead of disappearing.
@@ -841,7 +842,7 @@ mnz-agent run --state agent.json --file /var/log/auth.log --follow \
 | A closed connection | is not a refused event: `mnz-send` keeps the event and tries again until the server has said what became of it |
 | Checkpoints | signed every `--checkpoint-every` events or `--checkpoint-interval` seconds |
 | While running | `prove`, `verify-store` and `add-cosig` keep working (read-only / separate lock); `register-host`, `revoke-host`, `join-token`, `cancel-join`, `rotate-key` and `checkpoint` are sent to the server over its admin socket; other writers (`append`) are locked out |
-| Admin socket | `STORE/admin/admin.sock`, a Unix socket in a directory that must be mode 0700 and owned by the store's owner (anything else is refused, by the server and the client); one JSON request of at most 64 KiB per connection, applied between events by the single writer, so the store's own checks apply unchanged |
+| Admin socket | `STORE/admin/admin.sock`, a Unix socket in a directory that must be mode 0700 and owned by the store's owner (anything else is refused, by the server and the client); one JSON request of at most 256 KiB per connection, applied between events by the single writer, so the store's own checks apply unchanged. With a roster (below), every request but `checkpoint` must also carry its approvals |
 
 mTLS protects the transport and who may connect. It does not replace the
 agent's event signatures, which are still checked on every event.
@@ -914,6 +915,47 @@ short-lived server certificates can be renewed in place. If a reload fails
 (e.g. a corrupt CRL), the previous files stay in force and the failure is
 logged; a revocation is never silently lifted. A CRL past its `nextUpdate`
 refuses every client (fail closed): reissue it on time (`dev-certs.sh DIR crl`).
+
+### Named administrators and two-person approval
+
+Without a roster, whoever can reach the store administers it, and the log
+does not say who did what. A roster names the people who administer the
+store, gives each of them roles, and says how many of them must approve
+each kind of action. Once it is set, every admin command (all but
+`checkpoint`) needs those approvals, and the log names the people behind
+each action.
+
+```bash
+# each administrator, on their own machine: a key that never leaves it
+mnz-ledger admin-key --out alice.key --name alice --roles hosts,keys,decoys,storage,roster
+#   prints alice's roster entry (her public keys); collect everyone's into roster.json:
+#   {"version": 1, "people": [ENTRY, ENTRY, ...],
+#    "need": {"hosts": 1, "keys": 2, "decoys": 1, "storage": 2, "roster": 2}}
+
+# the roster itself: proposed by one, signed by everyone it names, then submitted
+mnz-ledger set-roster --store log/ --roster roster.json --propose roster.prop --admin-key alice.key
+mnz-ledger approve roster.prop --admin-key bob.key        # bob reads what he signs, then signs
+mnz-ledger submit --store log/ roster.prop
+
+# from now on: any admin command with --propose writes a signed proposal instead of acting
+mnz-ledger rotate-key --store log/ --propose rotate.prop --admin-key alice.key [--hours 24]
+mnz-ledger approve rotate.prop --admin-key bob.key
+mnz-ledger submit --store log/ rotate.prop                # through mnz-ingest if it runs
+
+mnz-ledger roster --store log/                            # who administers it now
+mnz-ledger admin-log --store log/                         # every admin action and who approved it
+```
+
+| Property | How |
+|---|---|
+| Roles | `hosts` (register-host, revoke-host, join-token, cancel-join), `keys` (rotate-key), `decoys` (new-decoy), `storage` (archive, compress-archive), `roster` (set-roster). `checkpoint` needs no approval: it changes nothing |
+| How many | `need` per role: that many different people holding the role, 1 to 5. A roster that would leave a role with fewer holders than it needs is refused (it would lock the store) |
+| Keys | each person's own key file (mode 0600), made with `admin-key`; signatures are Ed25519 and ML-DSA-44 (FIPS 204), and both must verify |
+| What is signed | the proposal's exact text: the request, the log it is for (its first key id), a random nonce and the time after which it is void (at most 7 days). A changed byte, another log, a second use or a late submission is refused |
+| Setting the roster | the first roster is signed by everyone it names, so nobody is listed with a key they do not hold. A later one needs the current roster's `need.roster`, and a signature from everyone it adds or gives new keys. A roster cannot be removed, only replaced. At most 6 people (everything must fit in one event) |
+| In the log | every approved action logs `ledger.admin-approved` with the proposal and every signature, before it acts; an action that logs its own event (register, revoke, rotation, decoy) logs it right after |
+| Joins | with a roster, a join token must be approved (`join-token --propose`, then `submit --ca ROOT.pem`, which prints the token). A token made before the roster no longer works. The host's enrolment in the log names who approved its token |
+| Checked where | where the log is read: the running server, a command that opens the store itself, and `verify-store` reach the same verdict. An admin event written into the log by hand, without approvals, does not count (a "revoked" host stays enrolled), and `verify-store` reports it |
 
 ### Agent keys sealed by a TPM
 
@@ -1175,10 +1217,18 @@ networks. That is an operational step; the protocol is ready for it.
   refused (`--max-cert-days`, default 7); a root CA's own expiry date is not
   checked (as in webpki generally), only the client's and intermediates'.
 - The admin socket is local only, and anyone who can run as the store's
-  owner can use it (as they could edit the store's files anyway). There is
-  no separate admin authentication or audit trail beyond the logged events
-  themselves (`ledger.host-registered`, `ledger.host-revoked`,
-  `ledger.key-rotated`). Linux/Unix only; elsewhere stop `mnz-ingest` first.
+  owner can use it (as they could edit the store's files anyway). Linux/Unix
+  only; elsewhere stop `mnz-ingest` first. Without a roster there is no
+  admin authentication and nobody is named. With one, the store's owner can
+  still edit files: what they cannot do is make an unapproved admin action
+  count, or hide it from `verify-store`. They can also refuse or delay any
+  action. Two-person approval is only as strong as the separation of the
+  keys: two key files on one machine are one person. Admin keys are files
+  (no HSM or TPM for them yet). Actions taken before the roster name
+  nobody, and the first roster is trusted as it is logged: an auditor
+  should confirm it with the people it names (`roster`, `admin-log`).
+  `c2sp-init` and `init` are not admin commands (they make keys before
+  there is a log to name anyone in).
 - Key rotation is manual (no 90-day schedule), and a thief who holds the
   log key before a rotation can race it with their own: witnesses that see
   both convict it (`conflicting-rotation`), one that sees only the thief's

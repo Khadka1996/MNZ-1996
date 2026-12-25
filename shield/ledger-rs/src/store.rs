@@ -36,6 +36,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
 
+use crate::admin::AdminRequest;
+use crate::approval::{AdminAction, Checked, Roster, Signed};
 use crate::bundle::{
     from_hex, hash32, to_hex, Bundle, WireAnchor, WireCheckpoint, WireConsistency, WireCosignature,
     WireEd25519, WireEvent, WireInclusion, WireKeyRotation, WireMlDsa, WireSignatures,
@@ -83,6 +85,13 @@ pub const EV_KEY_ROTATED: &str = "ledger.key-rotated";
 pub const EV_DECOY_REGISTERED: &str = "ledger.decoy-registered";
 /// An event mentions a decoy: somebody used what nobody should know.
 pub const EV_DECOY_TOUCHED: &str = "ledger.decoy-touched";
+/// Named administrators approved an action ([`crate::approval`]); the
+/// payload is the [`Signed`] proposal. An action that logs its own event
+/// logs it right after this one.
+pub const EV_ADMIN_APPROVED: &str = "ledger.admin-approved";
+/// After an approved join token, a host may join until the token's time is
+/// up, give or take this much (the token's clock started a moment later).
+const JOIN_SLACK_SECS: u64 = 60;
 /// After a touch, the same host touching the same decoy is not logged again
 /// for this long. (Its own events are, all of them.)
 const TOUCH_QUIET_SECS: u64 = 3600;
@@ -693,6 +702,83 @@ struct Tracker {
     decoys: HashMap<String, Hash>,
     /// logged key rotations and the index of the event that carries each
     rotations: Vec<(usize, WireKeyRotation)>,
+    /// the roster of named administrators in force (None: there is none)
+    #[serde(default)]
+    roster: Option<Roster>,
+    /// the log the first roster was approved for (hex)
+    #[serde(default)]
+    roster_log: Option<String>,
+    /// the nonce of every approved action: none is applied twice
+    #[serde(default)]
+    nonces: std::collections::HashSet<[u8; 16]>,
+    /// an approved action whose own event must come next: the index of its
+    /// approval, the request, and who approved it
+    #[serde(default)]
+    pending_admin: Option<(usize, AdminRequest, Vec<String>)>,
+    /// approved join tokens: until when a host may join, and who approved
+    #[serde(default, with = "crate::pairs")]
+    joins: HashMap<HostId, (u64, Vec<String>)>,
+    /// every admin action, with the people who approved it
+    #[serde(default)]
+    admin_log: Vec<AdminAction>,
+}
+
+/// What lets a ledger event count.
+enum Grant {
+    /// not an admin event
+    Free,
+    /// an admin event from before there was a roster: nobody is named
+    Unnamed,
+    /// an approval, checked
+    Approval(Checked),
+    /// the own event of the action approved just before it
+    Approved,
+    /// a host joining with an approved token, and who approved it
+    Join(Vec<String>),
+}
+
+/// Events that record an admin action.
+fn is_admin_event(typ: &str) -> bool {
+    matches!(
+        typ,
+        EV_HOST_REGISTERED | EV_HOST_REVOKED | EV_KEY_ROTATED | EV_DECOY_REGISTERED
+    )
+}
+
+/// The event an action logs itself, if any.
+fn own_event(req: &AdminRequest) -> Option<&'static str> {
+    match req {
+        AdminRequest::RegisterHost { .. } => Some(EV_HOST_REGISTERED),
+        AdminRequest::RevokeHost { .. } => Some(EV_HOST_REVOKED),
+        AdminRequest::RotateKey { .. } => Some(EV_KEY_ROTATED),
+        AdminRequest::NewDecoy { .. } => Some(EV_DECOY_REGISTERED),
+        _ => None,
+    }
+}
+
+/// Is `e` what `req` asked for?
+fn does(req: &AdminRequest, e: &Event) -> bool {
+    match req {
+        AdminRequest::RegisterHost { tenant, host, key } => {
+            serde_json::from_str::<HostRegisteredPayload>(&e.payload).is_ok_and(|p| {
+                e.event_type == EV_HOST_REGISTERED
+                    && p.tenant == *tenant
+                    && p.host == *host
+                    && matches!((hash32(&p.ed25519), hash32(key)), (Ok(x), Ok(y)) if x == y)
+            })
+        }
+        AdminRequest::RevokeHost {
+            tenant,
+            host,
+            reason,
+        } => serde_json::from_str::<HostRevokedPayload>(&e.payload).is_ok_and(|p| {
+            e.event_type == EV_HOST_REVOKED
+                && p.tenant == *tenant
+                && p.host == *host
+                && p.reason == *reason
+        }),
+        other => own_event(other) == Some(e.event_type.as_str()),
+    }
 }
 
 impl Tracker {
@@ -904,8 +990,111 @@ impl Tracker {
         }
     }
 
+    /// May ledger event `e`, at log index `index`, count? With a roster, an
+    /// admin event counts only if the people it names approved it.
+    fn authorize(&self, e: &Event, index: usize) -> Result<Grant, String> {
+        let typ = e.event_type.as_str();
+        if typ == EV_ADMIN_APPROVED {
+            let signed: Signed = serde_json::from_str(&e.payload)
+                .map_err(|err| format!("bad admin approval: {err}"))?;
+            let log = self.roster_log.as_deref().map(hash32).transpose()?;
+            let c = crate::approval::check(
+                self.roster.as_ref(),
+                log.as_ref(),
+                &self.nonces,
+                e.ingest_time,
+                &signed,
+            )
+            .map_err(|err| format!("admin approval not valid: {err}"))?;
+            return Ok(Grant::Approval(c));
+        }
+        if !is_admin_event(typ) {
+            return Ok(Grant::Free);
+        }
+        if self.roster.is_none() {
+            return Ok(Grant::Unnamed);
+        }
+        if let Some((at, req, _)) = &self.pending_admin {
+            if at.checked_add(1) == Some(index) && does(req, e) {
+                return Ok(Grant::Approved);
+            }
+        }
+        if typ == EV_HOST_REGISTERED {
+            if let Ok(p) = serde_json::from_str::<HostRegisteredPayload>(&e.payload) {
+                if let Some((until, names)) = self.joins.get(&(p.tenant, p.host)) {
+                    if e.ingest_time <= *until {
+                        return Ok(Grant::Join(names.clone()));
+                    }
+                }
+            }
+        }
+        Err(format!(
+            "{typ} was not approved: with a roster, it needs an approved request"
+        ))
+    }
+
+    /// Take a valid approval into account.
+    fn take_approval(&mut self, c: &Checked, index: usize, time: u64) -> Result<(), String> {
+        self.nonces
+            .insert(crate::approval::nonce_bytes(&c.proposal)?);
+        match &c.proposal.request {
+            AdminRequest::SetRoster { roster } => {
+                self.roster_log.get_or_insert(c.proposal.log.clone());
+                self.roster = Some(roster.clone());
+            }
+            AdminRequest::JoinToken {
+                tenant,
+                host,
+                minutes,
+            } => {
+                let until = time
+                    .saturating_add(minutes.saturating_mul(60))
+                    .saturating_add(JOIN_SLACK_SECS);
+                self.joins
+                    .insert((tenant.clone(), host.clone()), (until, c.names.clone()));
+            }
+            AdminRequest::CancelJoin { tenant, host } => {
+                self.joins.remove(&(tenant.clone(), host.clone()));
+            }
+            r if own_event(r).is_some() => {
+                self.pending_admin = Some((index, r.clone(), c.names.clone()));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Add an admin action to the list.
+    fn note_admin(&mut self, grant: Grant, e: &Event, index: usize) {
+        let (action, names) = match grant {
+            Grant::Free | Grant::Approved => return,
+            Grant::Unnamed => (
+                match e.event_type.as_str() {
+                    EV_HOST_REGISTERED => "register-host",
+                    EV_HOST_REVOKED => "revoke-host",
+                    EV_KEY_ROTATED => "rotate-key",
+                    _ => "new-decoy",
+                }
+                .to_string(),
+                Vec::new(),
+            ),
+            Grant::Approval(c) => (
+                crate::approval::op_name(&c.proposal.request).to_string(),
+                c.names,
+            ),
+            Grant::Join(names) => ("join".to_string(), names),
+        };
+        self.admin_log.push(AdminAction {
+            index: index as u64,
+            time: e.ingest_time,
+            action,
+            names,
+        });
+    }
+
     /// Apply an event the ledger wrote itself. Returns a problem if it is not
-    /// a well-formed ledger event in sequence.
+    /// a well-formed ledger event in sequence, or an admin event a roster
+    /// did not approve (such an event does not count).
     fn apply_ledger_event(&mut self, e: &Event, index: usize) -> Result<(), String> {
         let mut problem = None;
         if e.seq_no != self.ledger_seq {
@@ -915,6 +1104,10 @@ impl Tracker {
             ));
         }
         self.ledger_seq = e.seq_no.saturating_add(1);
+        let grant = self.authorize(e, index);
+        // an approved action's own event comes next, or never
+        self.pending_admin = None;
+        let grant = grant?;
         match e.event_type.as_str() {
             EV_HOST_REGISTERED => {
                 let p: HostRegisteredPayload = serde_json::from_str(&e.payload)
@@ -934,6 +1127,8 @@ impl Tracker {
                 self.keys_used.insert(pk);
                 self.last_seen.insert(key.clone(), e.ingest_time);
                 self.enrolment.insert(key.clone(), index as u64);
+                // a join token approved for it is spent
+                self.joins.remove(&key);
                 self.hosts.insert(
                     key,
                     HostKey {
@@ -984,9 +1179,15 @@ impl Tracker {
                     ));
                 }
             }
+            EV_ADMIN_APPROVED => {
+                if let Grant::Approval(c) = &grant {
+                    self.take_approval(c, index, e.ingest_time)?;
+                }
+            }
             EV_REJECTED | EV_TORN_WRITE => {}
             other => return Err(format!("unknown ledger event type '{other}'")),
         }
+        self.note_admin(grant, e, index);
         problem.map_or(Ok(()), Err)
     }
 }
@@ -1976,6 +2177,7 @@ impl Store {
         if next_path.exists() {
             return Err("a key rotation is already in progress".into());
         }
+        self.may_log(EV_KEY_ROTATED)?;
         let handover = match self.checkpoints.last() {
             Some(c) => c
                 .checkpoint
@@ -2114,6 +2316,8 @@ impl Store {
             severity: severity.into(),
             payload: payload.into(),
         };
+        // refused before it is written: a roster's approval comes first
+        self.tracker.authorize(&e, self.ledger.size())?;
         self.write_record(Record {
             event: WireEvent::from(&e),
             auth: None,
@@ -2239,6 +2443,7 @@ impl Store {
         if self.decoys.len() >= MAX_DECOYS {
             return Err(format!("there are {MAX_DECOYS} decoys already"));
         }
+        self.may_log(EV_DECOY_REGISTERED)?;
         let (d, plant) = Decoy::new(kind, label, value)?;
         let c = d.commitment()?;
         let p = serde_json::to_string(&DecoyRegisteredPayload {
@@ -2498,6 +2703,86 @@ impl Store {
         })
         .map_err(|e| e.to_string())?;
         self.append_ledger_event(EV_HOST_REVOKED, "warn", &p)
+    }
+
+    /// The id of this log: its first log key's id. Proposals name it, so an
+    /// approval for one log does nothing on another.
+    pub fn log_id(&self) -> Hash {
+        self.schedule().first()
+    }
+
+    /// The roster of named administrators in force, if one was set.
+    pub fn admin_roster(&self) -> Option<&Roster> {
+        self.tracker.roster.as_ref()
+    }
+
+    /// Every admin action the log records, oldest first, with the people
+    /// who approved it.
+    pub fn admin_actions(&self) -> &[AdminAction] {
+        &self.tracker.admin_log
+    }
+
+    /// Log an approved action, after checking it against the roster in
+    /// force. The action itself is then up to the caller
+    /// ([`crate::admin::apply`]); if it logs an event, that must be the
+    /// next one.
+    pub fn approve_admin(&mut self, signed: &Signed) -> Result<Checked, String> {
+        if self._lock.is_none() {
+            return Err("open the store for writing to apply an approved action".into());
+        }
+        let c = crate::approval::check(
+            self.tracker.roster.as_ref(),
+            Some(&self.log_id()),
+            &self.tracker.nonces,
+            now_secs(),
+            signed,
+        )?;
+        let payload = serde_json::to_string(signed).map_err(|e| e.to_string())?;
+        if payload.len() > MAX_PAYLOAD {
+            return Err(format!(
+                "the approved proposal is {} bytes; at most {MAX_PAYLOAD} fit in the log \
+                 (fewer approvals, or a smaller roster change)",
+                payload.len()
+            ));
+        }
+        self.append_ledger_event(EV_ADMIN_APPROVED, "info", &payload)?;
+        Ok(c)
+    }
+
+    /// May `tenant`/`host` join now? Without a roster, any valid token
+    /// will do; with one, its token must have been approved.
+    pub fn may_join(&self, tenant: &str, host: &str, now: u64) -> Result<(), String> {
+        if self.tracker.roster.is_none() {
+            return Ok(());
+        }
+        match self
+            .tracker
+            .joins
+            .get(&(tenant.to_string(), host.to_string()))
+        {
+            Some((until, _)) if now <= *until => Ok(()),
+            _ => Err(format!(
+                "joining {tenant}/{host} was not approved: with a roster, its join token \
+                 must be approved (join-token --propose)"
+            )),
+        }
+    }
+
+    /// Would an event of type `typ` be allowed next? For actions that
+    /// prepare files before they log it.
+    fn may_log(&self, typ: &str) -> Result<(), String> {
+        let e = Event {
+            version: 1,
+            tenant_id: LEDGER_ID.into(),
+            host_id: LEDGER_ID.into(),
+            seq_no: self.tracker.ledger_seq,
+            agent_time: 0,
+            ingest_time: 0,
+            event_type: typ.into(),
+            severity: String::new(),
+            payload: String::new(),
+        };
+        self.tracker.authorize(&e, self.ledger.size()).map(|_| ())
     }
 
     /// Is `tenant`/`host` enrolled now (registered, and not revoked since)?
@@ -3128,6 +3413,13 @@ impl Store {
             ..Default::default()
         };
         r.problems.extend(ev.admission_problems());
+        if let Some(l) = &ev.tracker.roster_log {
+            if *l != to_hex(&self.log_id()) {
+                r.problems.push(format!(
+                    "the roster in this log was approved for another log ({l})"
+                ));
+            }
+        }
         r.warnings.extend(self.torn.iter().cloned());
         r.warnings.extend(ev.decoy_notes.iter().cloned());
         r.warnings.extend(ev.owed.values().map(|a| {
@@ -6306,5 +6598,374 @@ mod tests {
         let r = Store::open(&d, false).unwrap();
         assert!(r.read_record(5).is_err());
         assert!(!r.verify().problems.is_empty());
+    }
+
+    // ------------------------- named administrators -------------------------
+
+    mod admins {
+        use super::*;
+        use crate::admin::AdminRequest;
+        use crate::approval::tests::{key, roster};
+        use crate::approval::{propose, AdminKey, Signed};
+
+        fn signed(s: &Store, keys: &[&AdminKey], req: AdminRequest) -> Signed {
+            let mut x = propose(keys[0], &s.log_id(), req, now_secs() + 3600).unwrap();
+            for k in &keys[1..] {
+                crate::approval::approve(&mut x, k).unwrap();
+            }
+            x
+        }
+
+        fn agent_key(n: u8) -> String {
+            to_hex(&agent_public_key(&[n; 32]))
+        }
+
+        fn revoke(h: &str) -> AdminRequest {
+            AdminRequest::RevokeHost {
+                tenant: "acme".into(),
+                host: h.into(),
+                reason: "retired".into(),
+            }
+        }
+
+        /// alice and bob; hosts, decoys: 1 approval; keys, storage, roster: 2
+        fn with_roster(name: &str) -> (PathBuf, Store, AdminKey, AdminKey) {
+            let d = tmpdir(name);
+            Store::init(&d).unwrap();
+            let mut s = Store::open(&d, true).unwrap();
+            let (a, b) = (key("alice", 1), key("bob", 2));
+            let mut r = roster(&[&a, &b], 2);
+            r.need.hosts = 1;
+            r.need.decoys = 1;
+            let set = signed(&s, &[&a, &b], AdminRequest::SetRoster { roster: r });
+            assert_eq!(s.approve_admin(&set).unwrap().names, vec!["alice", "bob"]);
+            (d, s, a, b)
+        }
+
+        #[test]
+        fn a_roster_names_who_acted_and_refuses_the_rest() {
+            let d = tmpdir("roster");
+            Store::init(&d).unwrap();
+            let mut s = Store::open(&d, true).unwrap();
+            // before a roster: anyone with the store, nobody named
+            s.register_host("acme", "web-1", &agent_key(1)).unwrap();
+            s.register_host("acme", "web-2", &agent_key(2)).unwrap();
+            assert!(s.admin_roster().is_none());
+            let (a, b) = (key("alice", 1), key("bob", 2));
+            let mut r = roster(&[&a, &b], 2);
+            r.need.hosts = 1;
+            let set = signed(&s, &[&a, &b], AdminRequest::SetRoster { roster: r.clone() });
+            s.approve_admin(&set).unwrap();
+            assert_eq!(s.admin_roster(), Some(&r));
+
+            // now nothing happens unapproved
+            let e = s.revoke_host("acme", "web-1", "retired").unwrap_err();
+            assert!(e.contains("not approved"), "{e}");
+            let e = s.rotate_key(None).unwrap_err();
+            assert!(e.contains("not approved"), "{e}");
+            // (and the refused rotation left nothing behind)
+            assert!(!d.join(Store::NEXT_KEYS).exists());
+            assert!(s.new_decoy(Kind::ApiKey, "x", None).is_err());
+
+            // one of them may revoke
+            s.approve_admin(&signed(&s, &[&a], revoke("web-1")))
+                .unwrap();
+            // ... exactly what was approved, and only once
+            assert!(s.revoke_host("acme", "web-2", "retired").is_err());
+            s.approve_admin(&signed(&s, &[&a], revoke("web-1")))
+                .unwrap();
+            s.revoke_host("acme", "web-1", "retired").unwrap();
+            assert!(s.revoke_host("acme", "web-2", "retired").is_err());
+
+            // a key rotation needs both
+            let one = signed(&s, &[&a], AdminRequest::RotateKey { pkcs11: None });
+            assert!(s.approve_admin(&one).unwrap_err().contains("needs 2"));
+            let both = signed(&s, &[&a, &b], AdminRequest::RotateKey { pkcs11: None });
+            s.approve_admin(&both).unwrap();
+            s.rotate_key(None).unwrap();
+            // never twice
+            assert!(s.approve_admin(&both).unwrap_err().contains("already"));
+
+            let acts = |s: &Store| -> Vec<(String, Vec<String>)> {
+                s.admin_actions()
+                    .iter()
+                    .map(|x| (x.action.clone(), x.names.clone()))
+                    .collect()
+            };
+            let names = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+            let want = vec![
+                ("register-host".to_string(), vec![]),
+                ("register-host".to_string(), vec![]),
+                ("set-roster".to_string(), names(&["alice", "bob"])),
+                ("revoke-host".to_string(), names(&["alice"])),
+                ("revoke-host".to_string(), names(&["alice"])),
+                ("rotate-key".to_string(), names(&["alice", "bob"])),
+            ];
+            assert_eq!(acts(&s), want);
+            assert!(s.verify().problems.is_empty(), "{:?}", s.verify().problems);
+            drop(s);
+
+            // the same when read again, from the saved index or from the log
+            let s = Store::open(&d, true).unwrap();
+            assert_eq!(s.admin_roster(), Some(&r));
+            assert_eq!(acts(&s), want);
+            assert!(s.verify().problems.is_empty(), "{:?}", s.verify().problems);
+            drop(s);
+            std::fs::remove_dir_all(d.join("index")).unwrap();
+            let _ = std::fs::remove_file(d.join(Store::REPLAYED));
+            let s = Store::open(&d, false).unwrap();
+            assert_eq!(acts(&s), want);
+            assert!(s.verify().problems.is_empty(), "{:?}", s.verify().problems);
+        }
+
+        #[test]
+        fn an_admin_event_written_by_hand_does_not_count() {
+            let (d, mut s, a, _) = with_roster("roster-forged");
+            s.approve_admin(&signed(
+                &s,
+                &[&a],
+                AdminRequest::RegisterHost {
+                    tenant: "acme".into(),
+                    host: "web-1".into(),
+                    key: agent_key(1),
+                },
+            ))
+            .unwrap();
+            s.register_host("acme", "web-1", &agent_key(1)).unwrap();
+            let seq = s.tracker.ledger_seq;
+            drop(s);
+            // the store owner revokes it by writing the event themselves
+            let e = Event {
+                version: 1,
+                tenant_id: LEDGER_ID.into(),
+                host_id: LEDGER_ID.into(),
+                seq_no: seq,
+                agent_time: now_secs(),
+                ingest_time: now_secs(),
+                event_type: EV_HOST_REVOKED.into(),
+                severity: "warn".into(),
+                payload: serde_json::to_string(&HostRevokedPayload {
+                    tenant: "acme".into(),
+                    host: "web-1".into(),
+                    reason: "x".into(),
+                })
+                .unwrap(),
+            };
+            let rec = Record {
+                event: WireEvent::from(&e),
+                auth: None,
+            };
+            crate::fsutil::append_line(
+                &d.join("events.jsonl"),
+                &serde_json::to_string(&rec).unwrap(),
+            )
+            .unwrap();
+            let s = Store::open(&d, false).unwrap();
+            let p = s.verify().problems;
+            assert!(p.iter().any(|x| x.contains("not approved")), "{p:?}");
+            assert!(s.is_enrolled("acme", "web-1"));
+        }
+
+        #[test]
+        fn a_host_joins_only_with_an_approved_token() {
+            let (_d, mut s, a, _) = with_roster("roster-join");
+            let now = now_secs();
+            assert!(s.may_join("acme", "web-1", now).is_err());
+            assert!(s.register_host("acme", "web-1", &agent_key(1)).is_err());
+            s.approve_admin(&signed(
+                &s,
+                &[&a],
+                AdminRequest::JoinToken {
+                    tenant: "acme".into(),
+                    host: "web-1".into(),
+                    minutes: 10,
+                },
+            ))
+            .unwrap();
+            s.may_join("acme", "web-1", now).unwrap();
+            assert!(s.may_join("acme", "web-1", now + 12 * 60).is_err());
+            assert!(s.may_join("acme", "web-2", now).is_err());
+            // a checkpoint between them changes nothing
+            s.checkpoint().unwrap();
+            s.register_host("acme", "web-1", &agent_key(1)).unwrap();
+            // once
+            assert!(s.may_join("acme", "web-1", now).is_err());
+            let last = s.admin_actions().last().unwrap().clone();
+            assert_eq!(last.action, "join");
+            assert_eq!(last.names, vec!["alice"]);
+            // a token called off cannot be used
+            for req in [
+                AdminRequest::JoinToken {
+                    tenant: "acme".into(),
+                    host: "web-2".into(),
+                    minutes: 10,
+                },
+                AdminRequest::CancelJoin {
+                    tenant: "acme".into(),
+                    host: "web-2".into(),
+                },
+            ] {
+                s.approve_admin(&signed(&s, &[&a], req)).unwrap();
+            }
+            assert!(s.may_join("acme", "web-2", now).is_err());
+            assert!(s.verify().problems.is_empty(), "{:?}", s.verify().problems);
+        }
+
+        #[test]
+        fn only_exactly_what_was_approved_happens_and_only_next() {
+            let (_d, mut s, a, _) = with_roster("roster-exact");
+            let reg = |k: u8| AdminRequest::RegisterHost {
+                tenant: "acme".into(),
+                host: "web-1".into(),
+                key: agent_key(k),
+            };
+            // another key, or another host, than the approved one
+            s.approve_admin(&signed(&s, &[&a], reg(1))).unwrap();
+            let n = s.ledger.size();
+            assert!(s.register_host("acme", "web-1", &agent_key(2)).is_err());
+            assert!(s.register_host("acme", "web-9", &agent_key(1)).is_err());
+            // refused before anything was written
+            assert_eq!(s.ledger.size(), n);
+            s.register_host("acme", "web-1", &agent_key(1)).unwrap();
+            // another reason
+            s.approve_admin(&signed(&s, &[&a], revoke("web-1")))
+                .unwrap();
+            assert!(s.revoke_host("acme", "web-1", "other").is_err());
+            // an event between the approval and the action: too late (an
+            // accepted event from a host that is not enrolled, so not a
+            // ledger event)
+            let mut other = base_event();
+            other.host_id = "db-9".into();
+            assert_eq!(
+                s.submit(
+                    &serde_json::to_string(&Submission::from_event(&other, None)).unwrap(),
+                    false,
+                )
+                .unwrap(),
+                Outcome::Accepted { gap: None }
+            );
+            assert!(s.revoke_host("acme", "web-1", "retired").is_err());
+            assert!(s.is_enrolled("acme", "web-1"));
+            // a refused decoy leaves nothing behind
+            assert!(s.new_decoy(Kind::ApiKey, "x", None).is_err());
+            assert!(s.decoys().is_empty());
+            assert!(!s.dir.join(Store::DECOYS).exists());
+            // a roster is never set without approval
+            assert!(crate::admin::apply(
+                &mut s,
+                &AdminRequest::SetRoster {
+                    roster: roster(&[&a], 1)
+                }
+            )
+            .message
+            .contains("only as an approved request"));
+            assert_eq!(s.admin_roster().unwrap().people.len(), 2);
+        }
+
+        #[test]
+        fn a_roster_written_by_hand_for_another_log_is_reported() {
+            let d = tmpdir("roster-other-log");
+            Store::init(&d).unwrap();
+            let s = Store::open(&d, true).unwrap();
+            let a = key("alice", 1);
+            let r = roster(&[&a], 1);
+            let x = propose(
+                &a,
+                &[9u8; 32],
+                AdminRequest::SetRoster { roster: r },
+                now_secs() + 60,
+            )
+            .unwrap();
+            let seq = s.tracker.ledger_seq;
+            drop(s);
+            let e = Event {
+                version: 1,
+                tenant_id: LEDGER_ID.into(),
+                host_id: LEDGER_ID.into(),
+                seq_no: seq,
+                agent_time: now_secs(),
+                ingest_time: now_secs(),
+                event_type: EV_ADMIN_APPROVED.into(),
+                severity: "info".into(),
+                payload: serde_json::to_string(&x).unwrap(),
+            };
+            crate::fsutil::append_line(
+                &d.join("events.jsonl"),
+                &serde_json::to_string(&Record {
+                    event: WireEvent::from(&e),
+                    auth: None,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            let s = Store::open(&d, false).unwrap();
+            let p = s.verify().problems;
+            assert!(p.iter().any(|x| x.contains("another log")), "{p:?}");
+        }
+
+        /// A ledger event at `time`.
+        fn ev(seq: u64, typ: &str, payload: String, time: u64) -> Event {
+            Event {
+                version: 1,
+                tenant_id: LEDGER_ID.into(),
+                host_id: LEDGER_ID.into(),
+                seq_no: seq,
+                agent_time: time,
+                ingest_time: time,
+                event_type: typ.into(),
+                severity: "info".into(),
+                payload,
+            }
+        }
+
+        #[test]
+        fn the_log_is_judged_by_the_time_and_log_it_records() {
+            let a = key("alice", 1);
+            let log = [3u8; 32];
+            let approved = |req: AdminRequest, on: &Hash| {
+                serde_json::to_string(&propose(&a, on, req, 10_000).unwrap()).unwrap()
+            };
+            let mut t = Tracker::default();
+            let set = AdminRequest::SetRoster {
+                roster: roster(&[&a], 1),
+            };
+            t.apply_ledger_event(&ev(0, EV_ADMIN_APPROVED, approved(set, &log), 100), 0)
+                .unwrap();
+            // the first roster fixed the log: approvals for another do not count
+            let other = approved(revoke("web-1"), &[4u8; 32]);
+            let e = t
+                .apply_ledger_event(&ev(1, EV_ADMIN_APPROVED, other, 100), 1)
+                .unwrap_err();
+            assert!(e.contains("another log"), "{e}");
+            // a join token for 10 minutes, then a join 12 minutes later
+            let join = AdminRequest::JoinToken {
+                tenant: "acme".into(),
+                host: "web-1".into(),
+                minutes: 10,
+            };
+            t.apply_ledger_event(&ev(2, EV_ADMIN_APPROVED, approved(join, &log), 100), 2)
+                .unwrap();
+            let reg = serde_json::to_string(&HostRegisteredPayload {
+                tenant: "acme".into(),
+                host: "web-1".into(),
+                ed25519: agent_key(1),
+            })
+            .unwrap();
+            let late = ev(3, EV_HOST_REGISTERED, reg.clone(), 100 + 12 * 60);
+            assert!(t.apply_ledger_event(&late, 3).is_err());
+            assert!(t.hosts.is_empty());
+            // in time, it counts
+            let on_time = ev(4, EV_HOST_REGISTERED, reg, 100 + 10 * 60);
+            t.apply_ledger_event(&on_time, 4).unwrap();
+            assert_eq!(t.hosts.len(), 1);
+        }
+
+        #[test]
+        fn approvals_are_for_one_log() {
+            let (_d, mut s, a, b) = with_roster("roster-log");
+            let mut other = propose(&a, &[9u8; 32], revoke("web-1"), now_secs() + 60).unwrap();
+            crate::approval::approve(&mut other, &b).unwrap();
+            assert!(s.approve_admin(&other).unwrap_err().contains("another log"));
+        }
     }
 }

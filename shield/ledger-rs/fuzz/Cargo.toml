@@ -82,3 +82,10 @@ path = "fuzz_targets/agent_sources.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "admin_approval"
+path = "fuzz_targets/admin_approval.rs"
+test = false
+doc = false
+bench = false

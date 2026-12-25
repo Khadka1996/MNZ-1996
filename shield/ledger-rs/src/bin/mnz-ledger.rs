@@ -86,6 +86,7 @@ use std::time::{Duration, Instant};
 
 use mnz1996_ledger::admin::{self, AdminPkcs11, AdminReply, AdminRequest};
 use mnz1996_ledger::alerts::{self, free_bytes, Limits, Observed, State, MAX_SEEN_PER_ROUND};
+use mnz1996_ledger::approval::{self, AdminKey, Role, Roster, Signed};
 use mnz1996_ledger::cli::Args;
 use mnz1996_ledger::decoy::Kind;
 use mnz1996_ledger::enroll;
@@ -129,6 +130,16 @@ USAGE:
   mnz-ledger c2sp-checkpoint --store DIR
   mnz-ledger c2sp-export   --store DIR --out DIR
   mnz-ledger c2sp-witness  --store DIR --url URL --witness-vkeys FILE [--timeout SECS]
+
+NAMED ADMINISTRATORS (once a roster is set, admin commands need approvals):
+  mnz-ledger admin-key     --out FILE --name NAME [--roles hosts,keys,decoys,storage,roster]
+  mnz-ledger set-roster    --store DIR --roster FILE --propose OUT --admin-key KEY
+  mnz-ledger COMMAND ...   --propose OUT --admin-key KEY [--hours N]
+                           (any admin command above: write a proposal you sign, instead of acting)
+  mnz-ledger approve       FILE --admin-key KEY
+  mnz-ledger submit        --store DIR FILE [--ca ROOT.pem]  (--ca for a join token)
+  mnz-ledger roster        --store DIR
+  mnz-ledger admin-log     --store DIR
 ";
 
 fn die(code: i32, msg: impl std::fmt::Display) -> ! {
@@ -185,6 +196,12 @@ fn main() {
             "client-cert",
             "client-key",
             "minutes",
+            "propose",
+            "admin-key",
+            "hours",
+            "roster",
+            "name",
+            "roles",
         ],
         &["require-auth"],
     )
@@ -192,6 +209,12 @@ fn main() {
     if a.command.is_empty() || a.command == "help" {
         eprint!("{USAGE}");
         exit(2);
+    }
+    // the commands that need no store: people run them on their own machines
+    match a.command.as_str() {
+        "admin-key" => return admin_key_cmd(&a),
+        "approve" => return approve_cmd(&a),
+        _ => {}
     }
     let store = a.req("store").unwrap_or_else(|e| die(2, e));
     let dir = Path::new(store);
@@ -225,6 +248,7 @@ fn main() {
         "join-token" => join_token(dir, &a),
         "cancel-join" => run_admin(
             dir,
+            &a,
             AdminRequest::CancelJoin {
                 tenant: a.req("tenant").unwrap_or_else(|e| die(2, e)).into(),
                 host: a.req("host").unwrap_or_else(|e| die(2, e)).into(),
@@ -232,6 +256,7 @@ fn main() {
         ),
         "revoke-host" => run_admin(
             dir,
+            &a,
             AdminRequest::RevokeHost {
                 tenant: a.req("tenant").unwrap_or_else(|e| die(2, e)).into(),
                 host: a.req("host").unwrap_or_else(|e| die(2, e)).into(),
@@ -255,10 +280,11 @@ fn main() {
                     "--pkcs11-module, --pkcs11-token and --pkcs11-key go together",
                 ),
             };
-            run_admin(dir, AdminRequest::RotateKey { pkcs11 })
+            run_admin(dir, &a, AdminRequest::RotateKey { pkcs11 })
         }
         "register-host" => run_admin(
             dir,
+            &a,
             AdminRequest::RegisterHost {
                 tenant: a.req("tenant").unwrap_or_else(|e| die(2, e)).into(),
                 host: a.req("host").unwrap_or_else(|e| die(2, e)).into(),
@@ -270,18 +296,18 @@ fn main() {
             a.flag("require-auth"),
             num("checkpoint-every").unwrap_or(0),
         ),
-        "checkpoint" => run_admin(dir, AdminRequest::Checkpoint {}),
+        "checkpoint" => run_admin(dir, &a, AdminRequest::Checkpoint {}),
         "archive" => {
             let keep = a
                 .u64_opt("keep")
                 .and_then(|v| v.ok_or_else(|| "--keep is required".into()))
                 .unwrap_or_else(|e| die(2, e));
-            run_admin(dir, AdminRequest::Archive { keep })
+            run_admin(dir, &a, AdminRequest::Archive { keep })
         }
         "compress-archive" => {
             // the slow part, outside the writer; it only switches files
             Store::prepare_compressed(dir).unwrap_or_else(|e| die(2, e));
-            run_admin(dir, AdminRequest::CompressArchive {})
+            run_admin(dir, &a, AdminRequest::CompressArchive {})
         }
         "prove" => {
             let s = Store::open(dir, false).unwrap_or_else(|e| die(2, e));
@@ -378,6 +404,7 @@ fn main() {
             let get = |n: &str| a.req(n).unwrap_or_else(|e| die(2, e));
             run_admin(
                 dir,
+                &a,
                 AdminRequest::NewDecoy {
                     kind: Kind::parse(get("kind")).unwrap_or_else(|e| die(2, e)),
                     label: get("label").into(),
@@ -500,6 +527,54 @@ fn main() {
                 );
             }
         }
+        "set-roster" => {
+            let f = a.req("roster").unwrap_or_else(|e| die(2, e));
+            let roster: Roster = serde_json::from_str(&read_all(f))
+                .unwrap_or_else(|e| die(2, format!("{f}: not a roster: {e}")));
+            roster
+                .check()
+                .unwrap_or_else(|e| die(2, format!("{f}: {e}")));
+            if a.get("propose").is_none() {
+                die(
+                    2,
+                    "a roster is set only with approvals: --propose FILE --admin-key KEY, \
+                     then everyone it adds approves (and, if one is in force, as many of the \
+                     current roster as it needs)",
+                );
+            }
+            run_admin(dir, &a, AdminRequest::SetRoster { roster })
+        }
+        "submit" => submit_cmd(dir, &a),
+        "roster" => {
+            let s = Store::open(dir, false).unwrap_or_else(|e| die(2, e));
+            match s.admin_roster() {
+                Some(r) => println!("{}", serde_json::to_string_pretty(r).unwrap_or_default()),
+                None => die(1, "no roster: whoever can reach the store administers it"),
+            }
+        }
+        "admin-log" => {
+            let s = Store::open(dir, false).unwrap_or_else(|e| die(2, e));
+            for x in s.admin_actions() {
+                let who = if x.names.is_empty() {
+                    "(before the roster: nobody named)".to_string()
+                } else {
+                    x.names.join(", ")
+                };
+                println!("{}\t{}\t{}\t{who}", x.index, x.time, x.action);
+            }
+            let problems: Vec<String> = s
+                .verify()
+                .problems
+                .into_iter()
+                .filter(|p| p.contains("approv") || p.contains("roster"))
+                .collect();
+            for p in &problems {
+                eprintln!("mnz-ledger: PROBLEM: {p}");
+            }
+            if !problems.is_empty() {
+                exit(1);
+            }
+        }
         other => die(2, format!("unknown command '{other}'\n\n{USAGE}")),
     }
 }
@@ -536,9 +611,152 @@ fn print_pubkey(s: &Store) {
 }
 
 /// A write command: through the running mnz-ingest's admin socket if there
-/// is one, else on the store directly.
-fn run_admin(dir: &Path, req: AdminRequest) {
+/// is one, else on the store directly. With `--propose OUT`, a proposal
+/// signed with `--admin-key` is written to OUT instead.
+fn run_admin(dir: &Path, a: &Args, req: AdminRequest) {
+    if let Some(out) = a.get("propose") {
+        return write_proposal(dir, a, out, req);
+    }
     finish(admin_reply(dir, req));
+}
+
+fn load_admin_key(a: &Args) -> AdminKey {
+    let f = a.req("admin-key").unwrap_or_else(|e| die(2, e));
+    AdminKey::load(Path::new(f)).unwrap_or_else(|e| die(2, e))
+}
+
+fn signed_json(s: &Signed) -> String {
+    serde_json::to_string_pretty(s).unwrap_or_default() + "\n"
+}
+
+fn read_signed(file: &str) -> Signed {
+    serde_json::from_str(&read_all(file))
+        .unwrap_or_else(|e| die(2, format!("{file}: not a proposal: {e}")))
+}
+
+fn write_proposal(dir: &Path, a: &Args, out: &str, req: AdminRequest) {
+    let key = load_admin_key(a);
+    let hours = a
+        .u64_opt("hours")
+        .unwrap_or_else(|e| die(2, e))
+        .unwrap_or(24);
+    if hours == 0 || hours > 168 {
+        die(
+            2,
+            "--hours must be 1..=168 (a proposal is void after at most 7 days)",
+        );
+    }
+    let log = Store::open(dir, false)
+        .unwrap_or_else(|e| die(2, e))
+        .log_id();
+    let op = approval::op_name(&req);
+    let signed =
+        approval::propose(&key, &log, req, now_secs() + hours * 3600).unwrap_or_else(|e| die(2, e));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(out)
+        .unwrap_or_else(|e| die(2, format!("{out}: {e}")));
+    f.write_all(signed_json(&signed).as_bytes())
+        .and_then(|_| f.sync_all())
+        .unwrap_or_else(|e| die(2, format!("{out}: {e}")));
+    eprintln!(
+        "proposed {op} in {out}, approved by {}, void in {hours} h.\n\
+         next: each approver runs  mnz-ledger approve {out} --admin-key THEIR-KEY\n\
+         then anyone runs          mnz-ledger submit --store {} {out}",
+        key.name,
+        dir.display()
+    );
+}
+
+/// `admin-key`: a new administrator key, and its roster entry.
+fn admin_key_cmd(a: &Args) {
+    let out = a.req("out").unwrap_or_else(|e| die(2, e));
+    let name = a.req("name").unwrap_or_else(|e| die(2, e));
+    let roles: Vec<Role> = a
+        .get("roles")
+        .map(|r| {
+            r.split(',')
+                .map(|x| {
+                    serde_json::from_value(serde_json::Value::String(x.trim().into()))
+                        .unwrap_or_else(|_| {
+                            die(
+                                2,
+                                format!(
+                                    "unknown role '{x}' (hosts, keys, decoys, storage, roster)"
+                                ),
+                            )
+                        })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let k = AdminKey::create(Path::new(out), name).unwrap_or_else(|e| die(2, e));
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&k.person(roles)).unwrap_or_default()
+    );
+    eprintln!(
+        "admin key for {name} written to {out} (secret: keep it on your own machine). \
+         Above is the entry for the roster."
+    );
+}
+
+/// `approve FILE`: add your approval to a proposal, after reading what it
+/// does.
+fn approve_cmd(a: &Args) {
+    let file = a
+        .positional
+        .first()
+        .unwrap_or_else(|| die(2, "usage: mnz-ledger approve FILE --admin-key KEY"));
+    let key = load_admin_key(a);
+    let mut signed = read_signed(file);
+    let p = approval::parse_proposal(&signed.proposal).unwrap_or_else(|e| die(2, e));
+    let before: Vec<&str> = signed.approvals.iter().map(|x| x.name.as_str()).collect();
+    eprintln!(
+        "{} approves, on log {}, until {} (Unix time):\n{}\nsigned so far by (checked when it is submitted): {}",
+        key.name,
+        p.log,
+        p.not_after,
+        serde_json::to_string_pretty(&p.request).unwrap_or_default(),
+        before.join(", ")
+    );
+    approval::approve(&mut signed, &key).unwrap_or_else(|e| die(1, e));
+    let tmp = format!("{file}.tmp");
+    std::fs::write(&tmp, signed_json(&signed))
+        .and_then(|_| std::fs::rename(&tmp, file))
+        .unwrap_or_else(|e| die(2, format!("{file}: {e}")));
+    eprintln!(
+        "approved by {} ({} signatures)",
+        key.name,
+        signed.approvals.len()
+    );
+}
+
+/// `submit FILE`: apply an approved proposal.
+fn submit_cmd(dir: &Path, a: &Args) {
+    let file = a
+        .positional
+        .first()
+        .unwrap_or_else(|| die(2, "usage: mnz-ledger submit --store DIR FILE"));
+    let signed = read_signed(file);
+    let p = approval::parse_proposal(&signed.proposal).unwrap_or_else(|e| die(2, e));
+    let req = AdminRequest::Approved {
+        proposal: signed.proposal,
+        approvals: signed.approvals,
+    };
+    match p.request {
+        AdminRequest::JoinToken { tenant, host, .. } => {
+            let ca = token_ca(a);
+            let r = admin_reply(dir, req);
+            print_token(r, &tenant, &host, ca);
+        }
+        AdminRequest::CompressArchive {} => {
+            Store::prepare_compressed(dir).unwrap_or_else(|e| die(2, e));
+            finish(admin_reply(dir, req));
+        }
+        _ => finish(admin_reply(dir, req)),
+    }
 }
 
 fn admin_reply(dir: &Path, req: AdminRequest) -> AdminReply {
@@ -560,23 +778,33 @@ fn admin_reply(dir: &Path, req: AdminRequest) -> AdminReply {
 fn join_token(dir: &Path, a: &Args) {
     let tenant = a.req("tenant").unwrap_or_else(|e| die(2, e));
     let host = a.req("host").unwrap_or_else(|e| die(2, e));
-    let ca_file = a.req("ca").unwrap_or_else(|e| die(2, e));
-    // the CA first: a bad file must not cost a token
-    let pem =
-        std::fs::read_to_string(ca_file).unwrap_or_else(|e| die(2, format!("{ca_file}: {e}")));
-    let ca = enroll::ca_pin(&pem).unwrap_or_else(|e| die(2, format!("{ca_file}: {e}")));
     let minutes = a
         .u64_opt("minutes")
         .unwrap_or_else(|e| die(2, e))
         .unwrap_or(enroll::DEFAULT_TOKEN_MINUTES);
-    let r = admin_reply(
-        dir,
-        AdminRequest::JoinToken {
-            tenant: tenant.into(),
-            host: host.into(),
-            minutes,
-        },
-    );
+    let req = AdminRequest::JoinToken {
+        tenant: tenant.into(),
+        host: host.into(),
+        minutes,
+    };
+    if a.get("propose").is_some() {
+        // the token is made when it is submitted (submit --ca)
+        return run_admin(dir, a, req);
+    }
+    let ca = token_ca(a);
+    print_token(admin_reply(dir, req), tenant, host, ca);
+}
+
+/// The CA a join token pins (the first certificate of `--ca`), read before
+/// anything is asked of the store: a bad file must not cost a token.
+fn token_ca(a: &Args) -> [u8; 32] {
+    let ca_file = a.req("ca").unwrap_or_else(|e| die(2, e));
+    let pem =
+        std::fs::read_to_string(ca_file).unwrap_or_else(|e| die(2, format!("{ca_file}: {e}")));
+    enroll::ca_pin(&pem).unwrap_or_else(|e| die(2, format!("{ca_file}: {e}")))
+}
+
+fn print_token(r: AdminReply, tenant: &str, host: &str, ca: [u8; 32]) {
     if !r.ok {
         die(1, r.message);
     }

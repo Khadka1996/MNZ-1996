@@ -27,6 +27,8 @@ pub mod agent;
 pub mod alerts;
 #[cfg(feature = "anchor")]
 pub mod anchor;
+#[cfg(feature = "tools")]
+pub mod approval;
 pub mod c2sp;
 #[cfg(feature = "tools")]
 pub mod c2sp_witness;

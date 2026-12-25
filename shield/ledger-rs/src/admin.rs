@@ -23,7 +23,7 @@ use crate::decoy::Kind;
 use crate::store::Store;
 
 /// Longest accepted request line.
-pub const MAX_REQUEST: usize = 64 * 1024;
+pub const MAX_REQUEST: usize = 256 * 1024;
 
 /// A write command for the store.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -69,6 +69,17 @@ pub enum AdminRequest {
     CancelJoin {
         tenant: String,
         host: String,
+    },
+    /// Put a roster of named administrators in force (see
+    /// [`crate::approval`]). Only ever as an approved request.
+    SetRoster {
+        roster: crate::approval::Roster,
+    },
+    /// Any of the above, approved by the people a roster names: the
+    /// proposal's exact text and their signatures over it.
+    Approved {
+        proposal: String,
+        approvals: Vec<crate::approval::Approval>,
     },
 }
 
@@ -129,8 +140,45 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Apply one command to a store opened for writing.
+/// Apply one command to a store opened for writing. With a roster in
+/// force, every command but `checkpoint` must come approved.
 pub fn apply(s: &mut Store, req: &AdminRequest) -> AdminReply {
+    match req {
+        AdminRequest::Approved {
+            proposal,
+            approvals,
+        } => {
+            let signed = crate::approval::Signed {
+                proposal: proposal.clone(),
+                approvals: approvals.clone(),
+            };
+            let c = match s.approve_admin(&signed) {
+                Ok(c) => c,
+                Err(e) => return AdminReply::fail(format!("not approved: {e}")),
+            };
+            let mut r = act(s, &c.proposal.request);
+            r.message = format!("approved by {}: {}", c.names.join(", "), r.message);
+            r
+        }
+        AdminRequest::Checkpoint {} => act(s, req),
+        AdminRequest::SetRoster { .. } => AdminReply::fail(
+            "a roster is set only as an approved request, signed by everyone it adds \
+             (set-roster --propose FILE --key KEY, then approve, then submit)"
+                .into(),
+        ),
+        _ if s.admin_roster().is_some() => {
+            let op = crate::approval::op_name(req);
+            AdminReply::fail(format!(
+                "this store has a roster: {op} needs approvals \
+                 (mnz-ledger {op} ... --propose FILE --key KEY, then approve, then submit)"
+            ))
+        }
+        _ => act(s, req),
+    }
+}
+
+/// Do what `req` asks; whether it may was decided by [`apply`].
+fn act(s: &mut Store, req: &AdminRequest) -> AdminReply {
     match req {
         AdminRequest::JoinToken {
             tenant,
@@ -243,6 +291,20 @@ pub fn apply(s: &mut Store, req: &AdminRequest) -> AdminReply {
                 Err(e) => AdminReply::fail(e),
             }
         }
+        // logged and in force with its approval
+        AdminRequest::SetRoster { roster } => AdminReply::ok(
+            format!(
+                "roster in force: {}",
+                roster
+                    .people
+                    .iter()
+                    .map(|p| p.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            None,
+        ),
+        AdminRequest::Approved { .. } => AdminReply::fail("approvals do not nest".into()),
         AdminRequest::CompressArchive {} => match s.compress_archive() {
             Ok(c) if c.files == 0 => AdminReply::ok("nothing to compress".into(), None),
             Ok(c) => AdminReply::ok(

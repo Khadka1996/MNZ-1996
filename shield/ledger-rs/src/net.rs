@@ -1357,6 +1357,9 @@ fn join_request(
     on_store(jobs, move |s| -> Result<(), String> {
         let now = unix_now();
         crate::enroll::check_token(s.dir(), &secret, &t, &h, now)?;
+        // with a roster, its token was approved (a token made before the
+        // roster was not)
+        s.may_join(&t, &h, now)?;
         // used up first: a token never works twice, even if what follows fails
         crate::enroll::use_token(s.dir(), &secret, now)?;
         s.register_host(&t, &h, &a)?;

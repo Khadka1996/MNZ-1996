@@ -293,6 +293,22 @@ reference litewitness (`shield/interop/c2sp-interop.sh`).
 | Witness cosigns with a key the client did not pin, or not with every pinned key | **Client refuses** (`NOT COSIGNED`), prints nothing |
 | Witness claims a larger tree than the client's checkpoint | **Client refuses**, reports it |
 
+### 2i. Named administrators and two-person approval
+
+| Attack | Outcome |
+|---|---|
+| Run an admin command alone, once a roster is set (over the socket or on the store directly) | **Refused**: every command but `checkpoint` needs its approvals (`two_people_run_the_store_and_the_log_names_them`, `a_roster_names_who_acted_and_refuses_the_rest`) |
+| Approve with too few people, the same person twice, someone without the role, a stranger, or a signature under another person's name | **Refused** (`an_action_needs_enough_people_with_its_role`, `approvals_are_capped_and_count_only_with_the_role`) |
+| Keep one half of the hybrid signature valid and swap the other | **Refused**: Ed25519 and ML-DSA-44 must both verify (`an_action_needs_enough_people_with_its_role`) |
+| Change a byte of an approved proposal, submit it twice, late, on another store, or with a validity of more than 7 days | **Refused** (`a_proposal_is_for_one_log_once_and_for_a_while`, `a_proposal_is_bound_to_its_store_and_its_time`, `approvals_are_for_one_log`) |
+| Approve one action, then do another (another host, key or reason), or do it after other events came in between | **Refused**, before anything is written (`only_exactly_what_was_approved_happens_and_only_next`) |
+| List someone in a roster with a key they do not hold, or set a roster alone | **Refused**: everyone a roster adds signs it; a later one also needs the current roster's approvals (`a_roster_is_signed_by_everyone_it_adds`) |
+| Set a roster that leaves a role with too few people, or send a bare `set-roster` to the socket | **Refused** (`a_roster_must_be_well_formed_and_every_action_approvable`, `only_exactly_what_was_approved_happens_and_only_next`) |
+| As the store's owner, write an admin event into the log by hand | **Does not count** (the host stays enrolled) and `verify-store` reports it (`an_admin_event_written_by_hand_does_not_count`) |
+| Write a roster made for another log into this one by hand | **Reported** by `verify-store` (`a_roster_written_by_hand_for_another_log_is_reported`), and approvals for another log do not count (`the_log_is_judged_by_the_time_and_log_it_records`) |
+| Join a host with a token made before the roster, an unapproved token, or after its approved time | **Refused**; the token made before the roster is not used up (`with_a_roster_a_host_joins_only_with_an_approved_token`, `a_host_joins_only_with_an_approved_token`, `the_log_is_judged_by_the_time_and_log_it_records`) |
+| Read the admin key file of another user | **Refused**: created 0600 and refused if others can read it (`keys_are_files_only_their_owner_reads`) |
+
 ## 3. Bugs found and fixed
 
 Every fix ships with a regression test, so it cannot silently come back.

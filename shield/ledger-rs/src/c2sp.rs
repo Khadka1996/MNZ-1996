@@ -527,9 +527,15 @@ impl MlDsa44Key {
 
     /// Sign with the empty context, as C2SP specifies.
     fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, String> {
+        self.sign_in(msg, b"")
+    }
+
+    /// Sign with context string `ctx` (at most 255 bytes, FIPS 204), which
+    /// keeps signatures made for one purpose from passing for another.
+    pub(crate) fn sign_in(&self, msg: &[u8], ctx: &[u8]) -> Result<Vec<u8>, String> {
         let sig = self
             .sk
-            .try_sign(msg, b"")
+            .try_sign(msg, ctx)
             .map_err(|e| format!("ML-DSA-44 signing failed: {e}"))?;
         Ok(sig.to_vec())
     }

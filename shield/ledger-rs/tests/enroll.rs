@@ -401,6 +401,106 @@ fn a_host_joins_once_with_a_token_and_its_events_are_accepted() {
     assert!(err.contains("already enrolled"), "{err}");
 }
 
+/// alice's admin key, and a roster of her alone (every need 1), set
+/// through the running server's admin socket.
+fn one_admin_roster(e: &Env) -> PathBuf {
+    let k = e.d.join("alice.key");
+    let o = run(
+        LEDGER,
+        &[
+            "admin-key",
+            "--out",
+            p(&k),
+            "--name",
+            "alice",
+            "--roles",
+            "hosts,keys,decoys,storage,roster",
+        ],
+        "",
+    );
+    assert!(o.status.success());
+    let entry: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let rf = e.d.join("roster.json");
+    let one = serde_json::json!({"hosts": 1, "keys": 1, "decoys": 1, "storage": 1, "roster": 1});
+    fs::write(
+        &rf,
+        serde_json::json!({"version": 1, "people": [entry], "need": one}).to_string(),
+    )
+    .unwrap();
+    let prop = e.d.join("roster.prop");
+    ok(
+        LEDGER,
+        &[
+            "set-roster",
+            "--store",
+            p(&e.store),
+            "--roster",
+            p(&rf),
+            "--propose",
+            p(&prop),
+            "--admin-key",
+            p(&k),
+        ],
+    );
+    let o = run(LEDGER, &["submit", "--store", p(&e.store), p(&prop)], "");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("applied by the running mnz-ingest"));
+    k
+}
+
+#[test]
+fn with_a_roster_a_host_joins_only_with_an_approved_token() {
+    let e = start("roster-join", 24);
+    let early = token(&e, "web-1");
+    let alice = one_admin_roster(&e);
+    let (store, root) = (
+        p(&e.store).to_string(),
+        p(&e.d.join("root.pem")).to_string(),
+    );
+    let bare = [
+        "join-token",
+        "--store",
+        &store,
+        "--tenant",
+        "acme",
+        "--host",
+        "web-2",
+        "--ca",
+        &root,
+    ];
+    assert!(fails(LEDGER, &bare).contains("needs approvals"));
+    // a token made before the roster does not work after it
+    let (_, pk) = agent(&e, "web-1");
+    let ten = Duration::from_secs(10);
+    let err = join(&early, &join_addr(&e), "localhost", &pk, ten)
+        .err()
+        .unwrap();
+    assert!(err.contains("joining acme/web-1 was not approved"), "{err}");
+    // approved, it does
+    let prop = e.d.join("join.prop");
+    let mut with = bare.to_vec();
+    with.extend(["--propose", p(&prop), "--admin-key", p(&alice)]);
+    ok(LEDGER, &with);
+    // submitting it needs the CA, and makes the token
+    assert!(fails(LEDGER, &["submit", "--store", &store, p(&prop)]).contains("--ca"));
+    let out = ok(
+        LEDGER,
+        &["submit", "--store", &store, p(&prop), "--ca", &root],
+    );
+    let t = Token::parse(out.trim()).unwrap();
+    let (state, pk) = agent(&e, "web-2");
+    let j = join(&t, &join_addr(&e), "localhost", &pk, ten).unwrap();
+    let mut c = client_for(&e, &j.ca_pem, &j.client_pem, "web2");
+    send_all(&mut c, &lines(&state, 0, 2));
+    // the log names who let it in
+    let log = ok(LEDGER, &["admin-log", "--store", &store]);
+    assert!(
+        log.lines().any(|l| l.contains("\tjoin-token\talice")),
+        "{log}"
+    );
+    assert!(log.lines().any(|l| l.contains("\tjoin\talice")), "{log}");
+}
+
 #[test]
 fn a_token_is_only_for_its_host_its_server_and_a_new_agent_key() {
     let e = start("bound", 24);

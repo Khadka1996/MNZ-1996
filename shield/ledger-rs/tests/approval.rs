@@ -1,0 +1,302 @@
+//! Named administrators and two-person approval, through the real
+//! `mnz-ledger` binary: keys made by the people themselves, proposals
+//! passed from one to the other as files, approvals checked by the store.
+#![cfg(all(feature = "tools", unix))]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const LEDGER: &str = env!("CARGO_BIN_EXE_mnz-ledger");
+
+fn tmp(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("mnz-approval-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn p(x: &Path) -> &str {
+    x.to_str().unwrap()
+}
+
+fn run(args: &[&str]) -> Output {
+    Command::new(LEDGER).args(args).output().unwrap()
+}
+
+fn ok(args: &[&str]) -> String {
+    let o = run(args);
+    assert!(
+        o.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    String::from_utf8(o.stdout).unwrap() + &String::from_utf8_lossy(&o.stderr)
+}
+
+fn fails(args: &[&str]) -> String {
+    let o = run(args);
+    assert!(!o.status.success(), "{args:?} should fail");
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+fn refs(v: &[String]) -> Vec<&str> {
+    v.iter().map(String::as_str).collect()
+}
+
+/// A key for `name` in `d`, and its roster entry.
+fn admin(d: &Path, name: &str, roles: &str) -> (PathBuf, serde_json::Value) {
+    let k = d.join(format!("{name}.key"));
+    let o = run(&[
+        "admin-key",
+        "--out",
+        p(&k),
+        "--name",
+        name,
+        "--roles",
+        roles,
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    (k, serde_json::from_slice(&o.stdout).unwrap())
+}
+
+/// The roster file: these people; hosts and decoys need one approval, the
+/// rest two.
+fn roster_file(d: &Path, people: &[&serde_json::Value]) -> PathBuf {
+    let f = d.join("roster.json");
+    let r = serde_json::json!({
+        "version": 1,
+        "people": people,
+        "need": {"hosts": 1, "keys": 2, "decoys": 1, "storage": 2, "roster": 2},
+    });
+    std::fs::write(&f, r.to_string()).unwrap();
+    f
+}
+
+#[test]
+fn two_people_run_the_store_and_the_log_names_them() {
+    let d = tmp("cli");
+    let store = d.join("store");
+    let s = p(&store);
+    ok(&["init", "--store", s]);
+    // before a roster, the store's owner does it all, unnamed
+    let k1 = mnz1996_ledger::bundle::to_hex(&mnz1996_ledger::agent_public_key(&[1; 32]));
+    let k2 = mnz1996_ledger::bundle::to_hex(&mnz1996_ledger::agent_public_key(&[2; 32]));
+    for (h, k) in [("web-1", &k1), ("web-2", &k2)] {
+        ok(&[
+            "register-host",
+            "--store",
+            s,
+            "--tenant",
+            "acme",
+            "--host",
+            h,
+            "--key",
+            k,
+        ]);
+    }
+    assert!(fails(&["roster", "--store", s]).contains("no roster"));
+
+    let (alice, ea) = admin(&d, "alice", "hosts,keys,decoys,storage,roster");
+    let (bob, eb) = admin(&d, "bob", "hosts,keys,decoys,storage,roster");
+    // the key is secret
+    assert!(fails(&["admin-key", "--out", p(&alice), "--name", "alice"]).contains("exists"));
+    let rf = roster_file(&d, &[&ea, &eb]);
+
+    // a roster is never set unapproved
+    assert!(fails(&["set-roster", "--store", s, "--roster", p(&rf)]).contains("approvals"));
+    let prop = d.join("roster.prop");
+    ok(&[
+        "set-roster",
+        "--store",
+        s,
+        "--roster",
+        p(&rf),
+        "--propose",
+        p(&prop),
+        "--admin-key",
+        p(&alice),
+    ]);
+    // bob is named, so bob signs too
+    assert!(fails(&["submit", "--store", s, p(&prop)]).contains("bob has not signed"));
+    let shown = ok(&["approve", p(&prop), "--admin-key", p(&bob)]);
+    assert!(shown.contains("set-roster"), "{shown}");
+    // never twice by the same key
+    assert!(fails(&["approve", p(&prop), "--admin-key", p(&bob)]).contains("already"));
+    assert!(ok(&["submit", "--store", s, p(&prop)]).contains("approved by alice, bob"));
+    let r: serde_json::Value = serde_json::from_str(
+        &ok(&["roster", "--store", s])
+            .lines()
+            .take_while(|l| !l.starts_with("mnz-ledger"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    assert_eq!(r["people"][1]["name"], "bob");
+
+    // from now on, nothing without approval; checkpoints need none
+    let revoke = |extra: &[&str]| -> Vec<String> {
+        let mut v: Vec<String> = [
+            "revoke-host",
+            "--store",
+            s,
+            "--tenant",
+            "acme",
+            "--host",
+            "web-1",
+            "--reason",
+            "retired",
+        ]
+        .iter()
+        .map(|x| x.to_string())
+        .collect();
+        v.extend(extra.iter().map(|x| x.to_string()));
+        v
+    };
+    let bare = revoke(&[]);
+    assert!(fails(&refs(&bare)).contains("needs approvals"));
+    ok(&["checkpoint", "--store", s]);
+    assert!(fails(&[
+        "checkpoint",
+        "--store",
+        s,
+        "--propose",
+        p(&d.join("cp")),
+        "--admin-key",
+        p(&alice)
+    ])
+    .contains("needs no approval"));
+
+    // one person may revoke a host
+    let rp = d.join("revoke.prop");
+    ok(&refs(&revoke(&[
+        "--propose",
+        p(&rp),
+        "--admin-key",
+        p(&alice),
+    ])));
+    assert!(ok(&["submit", "--store", s, p(&rp)]).contains("approved by alice: revoked acme/web-1"));
+    assert!(fails(&["submit", "--store", s, p(&rp)]).contains("applied already"));
+
+    // a key rotation takes two
+    let kp = d.join("rotate.prop");
+    ok(&[
+        "rotate-key",
+        "--store",
+        s,
+        "--propose",
+        p(&kp),
+        "--admin-key",
+        p(&bob),
+        "--hours",
+        "2",
+    ]);
+    assert!(fails(&["submit", "--store", s, p(&kp)]).contains("needs 2 approvals"));
+    ok(&["approve", p(&kp), "--admin-key", p(&alice)]);
+    ok(&["submit", "--store", s, p(&kp)]);
+
+    // a changed proposal is worth nothing
+    let fresh = d.join("revoke2.prop");
+    ok(&[
+        "revoke-host",
+        "--store",
+        s,
+        "--tenant",
+        "acme",
+        "--host",
+        "web-2",
+        "--reason",
+        "retired",
+        "--propose",
+        p(&fresh),
+        "--admin-key",
+        p(&alice),
+    ]);
+    let text = std::fs::read_to_string(&fresh).unwrap();
+    let edited = d.join("edited.prop");
+    std::fs::write(&edited, text.replace("retired", "Retired")).unwrap();
+    assert!(fails(&["submit", "--store", s, p(&edited)]).contains("does not verify"));
+
+    // the log says who did what
+    let log = ok(&["admin-log", "--store", s]);
+    let rows: Vec<Vec<&str>> = log
+        .lines()
+        .filter(|l| l.contains('\t'))
+        .map(|l| l.split('\t').collect())
+        .collect();
+    let what: Vec<(&str, &str)> = rows.iter().map(|r| (r[2], r[3])).collect();
+    assert_eq!(
+        what,
+        vec![
+            ("register-host", "(before the roster: nobody named)"),
+            ("register-host", "(before the roster: nobody named)"),
+            ("set-roster", "alice, bob"),
+            ("revoke-host", "alice"),
+            ("rotate-key", "alice, bob"),
+        ]
+    );
+    ok(&["verify-store", "--store", s]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_proposal_is_bound_to_its_store_and_its_time() {
+    let d = tmp("bound");
+    let (a, b) = (d.join("a"), d.join("b"));
+    ok(&["init", "--store", p(&a)]);
+    ok(&["init", "--store", p(&b)]);
+    let (alice, ea) = admin(&d, "alice", "hosts,keys,decoys,storage,roster");
+    let rf = roster_file(&d, &[&ea]);
+    // one person: every need must be 1
+    let mut r: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&rf).unwrap()).unwrap();
+    for k in ["keys", "storage", "roster"] {
+        r["need"][k] = 1.into();
+    }
+    std::fs::write(&rf, r.to_string()).unwrap();
+    let prop = d.join("roster.prop");
+    ok(&[
+        "set-roster",
+        "--store",
+        p(&a),
+        "--roster",
+        p(&rf),
+        "--propose",
+        p(&prop),
+        "--admin-key",
+        p(&alice),
+    ]);
+    // made for store a: worth nothing on store b
+    assert!(fails(&["submit", "--store", p(&b), p(&prop)]).contains("another log"));
+    ok(&["submit", "--store", p(&a), p(&prop)]);
+    // a void time is refused when proposing
+    assert!(fails(&[
+        "archive",
+        "--store",
+        p(&a),
+        "--keep",
+        "1",
+        "--propose",
+        p(&d.join("x")),
+        "--admin-key",
+        p(&alice),
+        "--hours",
+        "169",
+    ])
+    .contains("1..=168"));
+    // a broken roster is refused before anyone signs it
+    r["need"]["keys"] = 2.into();
+    std::fs::write(&rf, r.to_string()).unwrap();
+    assert!(fails(&[
+        "set-roster",
+        "--store",
+        p(&a),
+        "--roster",
+        p(&rf),
+        "--propose",
+        p(&d.join("y")),
+        "--admin-key",
+        p(&alice),
+    ])
+    .contains("only 1 people hold the role keys"));
+    let _ = std::fs::remove_dir_all(&d);
+}

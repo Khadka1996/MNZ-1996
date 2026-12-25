@@ -54,7 +54,7 @@ does not exist as code yet.
 | AI analyst, read-only, anti-fabrication citations (ARCHITECTURE) | ❌ |
 | Policy engine with tiers 0–3, OPA/Rego or Cedar (ARCHITECTURE) | ❌ |
 | Executor, ~10 allowlisted actions, auto-revert (ARCHITECTURE) | ❌ |
-| Human approvals with hardware keys, two-person rule | ❌ |
+| Human approvals with hardware keys, two-person rule | 🟡 **named administrators** (`mnz-ledger set-roster`, `approve`, `submit`): a roster with roles in the log, each admin action approved by as many people as its role needs, signed offline by each person (Ed25519 + ML-DSA-44), every admin event naming its people (`admin-log`); unapproved admin events do not count and `verify-store` reports them. ❌ hardware keys for administrators (their keys are files) |
 | Deception grid, 5 honeytoken types, beacons, tarpits, PoW challenges (DECEPTION) | 🟡 **honeytokens** of all five types (`mnz-ledger decoy-new`): matched where the log is kept, committed to in the log when made, every touch logged and reported; found only where their text reaches the log; ❌ beacons, tarpits, PoW challenges |
 | Behavioral fingerprinting (JA4) against IP spoofing (DECEPTION, G2) | ❌ |
 | Dashboard, Next.js, display-only | ❌ |
