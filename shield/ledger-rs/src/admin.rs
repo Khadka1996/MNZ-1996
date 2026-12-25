@@ -75,11 +75,20 @@ pub enum AdminRequest {
     SetRoster {
         roster: crate::approval::Roster,
     },
+    /// A decoy, proposed without its secrets: a salted commitment to its
+    /// kind, label and value (see [`crate::approval::DecoyOpening`]). Only
+    /// in proposals.
+    SealedDecoy {
+        commitment: String,
+    },
     /// Any of the above, approved by the people a roster names: the
-    /// proposal's exact text and their signatures over it.
+    /// proposal's exact text and their signatures over it, and for a sealed
+    /// decoy what it commits to (checked, used, never logged).
     Approved {
         proposal: String,
         approvals: Vec<crate::approval::Approval>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opening: Option<crate::approval::DecoyOpening>,
     },
 }
 
@@ -147,30 +156,59 @@ pub fn apply(s: &mut Store, req: &AdminRequest) -> AdminReply {
         AdminRequest::Approved {
             proposal,
             approvals,
+            opening,
         } => {
+            // what to do, decided before anything is logged: a sealed
+            // decoy's opening must fit its proposal
+            let todo = match crate::approval::parse_proposal(proposal) {
+                Ok(p) => match (opening, p.request) {
+                    (Some(o), r) => o.opens(&r),
+                    (None, AdminRequest::SealedDecoy { .. }) => Err(
+                        "a sealed decoy needs its opening (the proposal file decoy-new --propose wrote)"
+                            .to_string(),
+                    ),
+                    (None, r) => Ok(r),
+                },
+                Err(e) => Err(e),
+            };
+            let todo = match todo {
+                Ok(t) => t,
+                Err(e) => return AdminReply::fail(format!("not approved: {e}")),
+            };
+            let first_roster = s.admin_roster().is_none();
             let signed = crate::approval::Signed {
                 proposal: proposal.clone(),
                 approvals: approvals.clone(),
+                opening: None,
             };
             let c = match s.approve_admin(&signed) {
                 Ok(c) => c,
                 Err(e) => return AdminReply::fail(format!("not approved: {e}")),
             };
-            let mut r = act(s, &c.proposal.request);
+            if first_roster {
+                // join tokens made before the roster were approved by nobody
+                if let Err(e) = crate::enroll::drop_all_tokens(s.dir(), unix_now()) {
+                    return AdminReply::fail(format!(
+                        "the roster is in force, but the join tokens made before it could not \
+                         be removed (they do not work: joins need an approved token): {e}"
+                    ));
+                }
+            }
+            let mut r = act(s, &todo);
             r.message = format!("approved by {}: {}", c.names.join(", "), r.message);
             r
         }
         AdminRequest::Checkpoint {} => act(s, req),
         AdminRequest::SetRoster { .. } => AdminReply::fail(
             "a roster is set only as an approved request, signed by everyone it adds \
-             (set-roster --propose FILE --key KEY, then approve, then submit)"
+             (set-roster --propose FILE --admin-key KEY, then approve, then submit)"
                 .into(),
         ),
         _ if s.admin_roster().is_some() => {
             let op = crate::approval::op_name(req);
             AdminReply::fail(format!(
                 "this store has a roster: {op} needs approvals \
-                 (mnz-ledger {op} ... --propose FILE --key KEY, then approve, then submit)"
+                 (mnz-ledger {op} ... --propose FILE --admin-key KEY, then approve, then submit)"
             ))
         }
         _ => act(s, req),
@@ -305,6 +343,9 @@ fn act(s: &mut Store, req: &AdminRequest) -> AdminReply {
             None,
         ),
         AdminRequest::Approved { .. } => AdminReply::fail("approvals do not nest".into()),
+        AdminRequest::SealedDecoy { .. } => {
+            AdminReply::fail("a sealed decoy is made only from an approved proposal".into())
+        }
         AdminRequest::CompressArchive {} => match s.compress_archive() {
             Ok(c) if c.files == 0 => AdminReply::ok("nothing to compress".into(), None),
             Ok(c) => AdminReply::ok(

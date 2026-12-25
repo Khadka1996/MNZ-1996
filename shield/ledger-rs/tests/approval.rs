@@ -118,10 +118,13 @@ fn two_people_run_the_store_and_the_log_names_them() {
     ]);
     // bob is named, so bob signs too
     assert!(fails(&["submit", "--store", s, p(&prop)]).contains("bob has not signed"));
-    let shown = ok(&["approve", p(&prop), "--admin-key", p(&bob)]);
+    // not on a terminal, and not told --yes: nothing is signed
+    assert!(fails(&["approve", p(&prop), "--admin-key", p(&bob)]).contains("--yes"));
+    assert!(ok(&["show", p(&prop)]).contains("set-roster"));
+    let shown = ok(&["approve", p(&prop), "--admin-key", p(&bob), "--yes"]);
     assert!(shown.contains("set-roster"), "{shown}");
     // never twice by the same key
-    assert!(fails(&["approve", p(&prop), "--admin-key", p(&bob)]).contains("already"));
+    assert!(fails(&["approve", p(&prop), "--admin-key", p(&bob), "--yes"]).contains("already"));
     assert!(ok(&["submit", "--store", s, p(&prop)]).contains("approved by alice, bob"));
     let r: serde_json::Value = serde_json::from_str(
         &ok(&["roster", "--store", s])
@@ -191,7 +194,7 @@ fn two_people_run_the_store_and_the_log_names_them() {
         "2",
     ]);
     assert!(fails(&["submit", "--store", s, p(&kp)]).contains("needs 2 approvals"));
-    ok(&["approve", p(&kp), "--admin-key", p(&alice)]);
+    ok(&["approve", p(&kp), "--admin-key", p(&alice), "--yes"]);
     ok(&["submit", "--store", s, p(&kp)]);
 
     // a changed proposal is worth nothing
@@ -298,5 +301,103 @@ fn a_proposal_is_bound_to_its_store_and_its_time() {
         p(&alice),
     ])
     .contains("only 1 people hold the role keys"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn what_is_shown_is_what_is_signed_and_a_decoy_stays_secret() {
+    let d = tmp("show");
+    let store = d.join("store");
+    let s = p(&store);
+    ok(&["init", "--store", s]);
+    let (alice, ea) = admin(&d, "alice", "hosts,keys,decoys,storage,roster");
+    let rf = roster_file(&d, &[&ea]);
+    let mut r: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&rf).unwrap()).unwrap();
+    for k in ["keys", "storage", "roster"] {
+        r["need"][k] = 1.into();
+    }
+    std::fs::write(&rf, r.to_string()).unwrap();
+    let prop = d.join("roster.prop");
+    let pr = p(&prop);
+    ok(&[
+        "set-roster",
+        "--store",
+        s,
+        "--roster",
+        p(&rf),
+        "--propose",
+        pr,
+        "--admin-key",
+        p(&alice),
+    ]);
+    ok(&["submit", "--store", s, pr]);
+
+    // a reason that would turn the terminal's text around is shown escaped
+    let rp = d.join("revoke.prop");
+    ok(&[
+        "revoke-host",
+        "--store",
+        s,
+        "--tenant",
+        "acme",
+        "--host",
+        "web-1",
+        "--reason",
+        "ok\u{202e}gnihton",
+        "--propose",
+        p(&rp),
+        "--admin-key",
+        p(&alice),
+    ]);
+    let shown = ok(&["show", p(&rp)]);
+    assert!(
+        shown.contains("\\u{202e}") && !shown.contains('\u{202e}'),
+        "{shown}"
+    );
+    // a file naming someone with a terminal escape is refused
+    let text = std::fs::read_to_string(&rp).unwrap();
+    let bad = d.join("bad.prop");
+    std::fs::write(
+        &bad,
+        text.replace("\"name\": \"alice\"", "\"name\": \"\\u001b[2Jalice\""),
+    )
+    .unwrap();
+    assert!(fails(&["show", p(&bad)]).contains("name"));
+    let (bob, _) = admin(&d, "bob", "hosts");
+    assert!(fails(&["approve", p(&bad), "--admin-key", p(&bob), "--yes"]).contains("name"));
+
+    // a decoy: proposed sealed, its file private, its secrets never logged
+    let dp = d.join("decoy.prop");
+    ok(&[
+        "decoy-new",
+        "--store",
+        s,
+        "--kind",
+        "api-key",
+        "--label",
+        "payroll-backup",
+        "--value",
+        "AKIASECRETVALUE0001",
+        "--propose",
+        p(&dp),
+        "--admin-key",
+        p(&alice),
+    ]);
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&dp).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(ok(&["show", p(&dp)]).contains("payroll-backup"));
+    ok(&["submit", "--store", s, p(&dp)]);
+    let log = std::fs::read_to_string(store.join("events.jsonl")).unwrap();
+    assert!(!log.contains("payroll") && !log.contains("AKIASECRETVALUE0001"));
+    assert!(ok(&["decoys", "--store", s]).contains("payroll-backup"));
+    // without the decoy in it, the same proposal is refused
+    let mut sealed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&dp).unwrap()).unwrap();
+    sealed.as_object_mut().unwrap().remove("opening");
+    let bare = d.join("bare.prop");
+    std::fs::write(&bare, sealed.to_string()).unwrap();
+    assert!(ok(&["show", p(&bare)]).contains("not in this file"));
     let _ = std::fs::remove_dir_all(&d);
 }

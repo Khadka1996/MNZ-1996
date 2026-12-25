@@ -476,6 +476,17 @@ pub fn drop_tokens(dir: &Path, tenant: &str, host: &str, now: u64) -> Result<usi
     Ok(n)
 }
 
+/// Remove every unused join token; how many there were.
+pub fn drop_all_tokens(dir: &Path, now: u64) -> Result<usize, String> {
+    let mut b = load(dir)?;
+    let n = b.tokens.len();
+    if n > 0 {
+        b.tokens.clear();
+        save(dir, b, now)?;
+    }
+    Ok(n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

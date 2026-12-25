@@ -163,6 +163,81 @@ pub struct Approval {
 pub struct Signed {
     pub proposal: String,
     pub approvals: Vec<Approval>,
+    /// for a sealed decoy: what it commits to. In the file the approvers
+    /// pass around, never in the log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening: Option<DecoyOpening>,
+}
+
+/// A decoy's kind, label and value are secret: the log holds only a
+/// commitment to them. A proposal for one therefore names only a salted
+/// commitment ([`AdminRequest::SealedDecoy`]); this opening goes to the
+/// approvers in the proposal file and is checked when it is submitted.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DecoyOpening {
+    pub kind: crate::decoy::Kind,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// 32 random bytes (hex), so the commitment cannot be guessed
+    pub salt: String,
+}
+
+const DOMAIN_SEALED: &[u8] = b"mnz-1996 sealed decoy v1";
+
+impl DecoyOpening {
+    pub fn new(kind: crate::decoy::Kind, label: &str, value: Option<&str>) -> Result<Self, String> {
+        Ok(DecoyOpening {
+            kind,
+            label: label.into(),
+            value: value.map(String::from),
+            salt: to_hex(&crate::fsutil::random32()?[..]),
+        })
+    }
+
+    /// The commitment a sealed proposal names (hex).
+    pub fn commitment(&self) -> Result<String, String> {
+        use sha3::{Digest, Sha3_256};
+        let salt = from_hex(&self.salt)?;
+        if salt.len() != 32 {
+            return Err("a decoy's salt must be 32 bytes".into());
+        }
+        let mut h = Sha3_256::new();
+        let mut put = |b: &[u8]| {
+            h.update((b.len() as u64).to_be_bytes());
+            h.update(b);
+        };
+        put(DOMAIN_SEALED);
+        put(&salt);
+        put(self.kind.name().as_bytes());
+        put(self.label.as_bytes());
+        match &self.value {
+            Some(v) => {
+                put(b"v");
+                put(v.as_bytes());
+            }
+            None => put(b""),
+        }
+        Ok(to_hex(&h.finalize()))
+    }
+
+    /// Does it open `req`, a sealed decoy proposal? Then the decoy to make.
+    pub fn opens(&self, req: &AdminRequest) -> Result<AdminRequest, String> {
+        match req {
+            AdminRequest::SealedDecoy { commitment } if *commitment == self.commitment()? => {
+                Ok(AdminRequest::NewDecoy {
+                    kind: self.kind,
+                    label: self.label.clone(),
+                    value: self.value.clone(),
+                })
+            }
+            AdminRequest::SealedDecoy { .. } => {
+                Err("the decoy in this file is not the one its proposal names".into())
+            }
+            _ => Err("only a sealed decoy proposal carries a decoy".into()),
+        }
+    }
 }
 
 /// What a valid [`Signed`] proposal says, and who approved it.
@@ -197,7 +272,7 @@ pub fn role_of(req: &AdminRequest) -> Option<Role> {
         | AdminRequest::JoinToken { .. }
         | AdminRequest::CancelJoin { .. } => Some(Role::Hosts),
         AdminRequest::RotateKey { .. } => Some(Role::Keys),
-        AdminRequest::NewDecoy { .. } => Some(Role::Decoys),
+        AdminRequest::NewDecoy { .. } | AdminRequest::SealedDecoy { .. } => Some(Role::Decoys),
         AdminRequest::Archive { .. } | AdminRequest::CompressArchive {} => Some(Role::Storage),
         AdminRequest::SetRoster { .. } => Some(Role::Roster),
         AdminRequest::Checkpoint {} | AdminRequest::Approved { .. } => None,
@@ -212,7 +287,7 @@ pub fn op_name(req: &AdminRequest) -> &'static str {
         AdminRequest::JoinToken { .. } => "join-token",
         AdminRequest::CancelJoin { .. } => "cancel-join",
         AdminRequest::RotateKey { .. } => "rotate-key",
-        AdminRequest::NewDecoy { .. } => "new-decoy",
+        AdminRequest::NewDecoy { .. } | AdminRequest::SealedDecoy { .. } => "new-decoy",
         AdminRequest::Archive { .. } => "archive",
         AdminRequest::CompressArchive {} => "compress-archive",
         AdminRequest::SetRoster { .. } => "set-roster",
@@ -221,7 +296,8 @@ pub fn op_name(req: &AdminRequest) -> &'static str {
     }
 }
 
-fn check_name(name: &str) -> Result<(), String> {
+/// Is `name` a valid administrator name?
+pub fn check_name(name: &str) -> Result<(), String> {
     let ok = !name.is_empty()
         && name.len() <= 32
         && name
@@ -352,6 +428,10 @@ pub fn parse_proposal(text: &str) -> Result<Proposal, String> {
     if p.version != 1 {
         return Err(format!("unsupported proposal version {}", p.version));
     }
+    if from_hex(&p.log).map(|v| v.len()) != Ok(32) {
+        return Err("a proposal's log must be 32 bytes of hex".into());
+    }
+    nonce_bytes(&p)?;
     Ok(p)
 }
 
@@ -400,6 +480,26 @@ pub fn check(
         AdminRequest::SetRoster { roster } => {
             roster.check()?;
             Some(roster)
+        }
+        AdminRequest::NewDecoy { .. } => {
+            return Err(
+                "a decoy is proposed sealed (decoy-new --propose), so its label and value \
+                 never reach the log"
+                    .into(),
+            )
+        }
+        AdminRequest::SealedDecoy { commitment } => {
+            if from_hex(commitment).map(|v| v.len()) != Ok(32) {
+                return Err("a sealed decoy's commitment must be 32 bytes of hex".into());
+            }
+            None
+        }
+        AdminRequest::JoinToken { minutes, .. } => {
+            let max = crate::enroll::MAX_TOKEN_MINUTES;
+            if *minutes == 0 || *minutes > max {
+                return Err(format!("a join token lasts 1..={max} minutes"));
+            }
+            None
         }
         _ => None,
     };
@@ -623,6 +723,7 @@ pub fn propose(
     Ok(Signed {
         proposal: text,
         approvals: vec![first],
+        opening: None,
     })
 }
 
@@ -846,6 +947,7 @@ pub(crate) mod tests {
             AdminRequest::Approved {
                 proposal: s.proposal.clone(),
                 approvals: vec![],
+                opening: None,
             },
         ] {
             let mut p = parse_proposal(&s.proposal).unwrap();
@@ -854,6 +956,7 @@ pub(crate) mod tests {
             let bad = Signed {
                 approvals: vec![a.sign(&text).unwrap()],
                 proposal: text,
+                opening: None,
             };
             assert!(check(Some(&r), Some(&LOG), &none(), 100, &bad)
                 .unwrap_err()
@@ -943,6 +1046,71 @@ pub(crate) mod tests {
             .contains("needs 2"));
         let s = signed_by(&[&a, &b, &c], set, 200);
         check(Some(&r), Some(&LOG), &none(), 100, &s).unwrap();
+    }
+
+    #[test]
+    fn a_decoy_is_proposed_sealed_and_tokens_within_their_limits() {
+        use crate::decoy::Kind;
+        let a = key("alice", 1);
+        let r = roster(&[&a], 1);
+        let ok = |req: AdminRequest| {
+            check(
+                Some(&r),
+                Some(&LOG),
+                &none(),
+                100,
+                &signed_by(&[&a], req, 200),
+            )
+        };
+        // in clear, its label and value would be in the log
+        let plain = AdminRequest::NewDecoy {
+            kind: Kind::ApiKey,
+            label: "backup server".into(),
+            value: Some("AKIA-secret".into()),
+        };
+        assert!(ok(plain.clone()).unwrap_err().contains("sealed"));
+        let o = DecoyOpening::new(Kind::ApiKey, "backup server", Some("AKIA-secret")).unwrap();
+        let sealed = AdminRequest::SealedDecoy {
+            commitment: o.commitment().unwrap(),
+        };
+        let c = ok(sealed.clone()).unwrap();
+        assert!(!c.proposal.log.is_empty());
+        assert!(!serde_json::to_string(&sealed).unwrap().contains("backup"));
+        assert_eq!(o.opens(&sealed).unwrap(), plain);
+        // another opening, or another salt, opens nothing
+        let mut other = o.clone();
+        other.label = "front server".into();
+        assert!(other.opens(&sealed).is_err());
+        let resalted =
+            DecoyOpening::new(Kind::ApiKey, "backup server", Some("AKIA-secret")).unwrap();
+        assert!(resalted.opens(&sealed).is_err());
+        let mut no_value = o.clone();
+        no_value.value = None;
+        assert!(no_value.opens(&sealed).is_err());
+        assert!(o.opens(&revoke()).is_err());
+        assert!(ok(AdminRequest::SealedDecoy {
+            commitment: "00".into()
+        })
+        .is_err());
+        // a join token approved for longer than a token can last: refused
+        let join = |minutes| AdminRequest::JoinToken {
+            tenant: "acme".into(),
+            host: "web-1".into(),
+            minutes,
+        };
+        let max = crate::enroll::MAX_TOKEN_MINUTES;
+        assert!(ok(join(0)).unwrap_err().contains("1..="));
+        assert!(ok(join(max + 1)).unwrap_err().contains("1..="));
+        ok(join(max)).unwrap();
+        // a proposal's log and nonce are checked for form
+        let s = signed_by(&[&a], revoke(), 200);
+        for (from, to) in [
+            ("\"log\":\"", "\"log\":\"zz"),
+            ("\"nonce\":\"", "\"nonce\":\"00"),
+        ] {
+            let text = s.proposal.replacen(from, to, 1);
+            assert!(parse_proposal(&text).is_err(), "{to}");
+        }
     }
 
     #[test]

@@ -751,7 +751,9 @@ fn own_event(req: &AdminRequest) -> Option<&'static str> {
         AdminRequest::RegisterHost { .. } => Some(EV_HOST_REGISTERED),
         AdminRequest::RevokeHost { .. } => Some(EV_HOST_REVOKED),
         AdminRequest::RotateKey { .. } => Some(EV_KEY_ROTATED),
-        AdminRequest::NewDecoy { .. } => Some(EV_DECOY_REGISTERED),
+        AdminRequest::NewDecoy { .. } | AdminRequest::SealedDecoy { .. } => {
+            Some(EV_DECOY_REGISTERED)
+        }
         _ => None,
     }
 }
@@ -1148,6 +1150,8 @@ impl Tracker {
                     ));
                 }
                 self.enrolment.remove(&key);
+                // a join approved before is no longer for this host's case
+                self.joins.remove(&key);
                 self.revoked.insert(key);
             }
             EV_KEY_ROTATED => {
@@ -2737,7 +2741,12 @@ impl Store {
             now_secs(),
             signed,
         )?;
-        let payload = serde_json::to_string(signed).map_err(|e| e.to_string())?;
+        // a sealed decoy's opening holds its secrets: never logged
+        let logged = Signed {
+            opening: None,
+            ..signed.clone()
+        };
+        let payload = serde_json::to_string(&logged).map_err(|e| e.to_string())?;
         if payload.len() > MAX_PAYLOAD {
             return Err(format!(
                 "the approved proposal is {} bytes; at most {MAX_PAYLOAD} fit in the log \
@@ -6955,9 +6964,113 @@ mod tests {
             assert!(t.apply_ledger_event(&late, 3).is_err());
             assert!(t.hosts.is_empty());
             // in time, it counts
-            let on_time = ev(4, EV_HOST_REGISTERED, reg, 100 + 10 * 60);
+            let on_time = ev(4, EV_HOST_REGISTERED, reg.clone(), 100 + 10 * 60);
             t.apply_ledger_event(&on_time, 4).unwrap();
             assert_eq!(t.hosts.len(), 1);
+            // a join approved while the host was enrolled does not outlive
+            // its revocation
+            let again = AdminRequest::JoinToken {
+                tenant: "acme".into(),
+                host: "web-1".into(),
+                minutes: 60,
+            };
+            t.apply_ledger_event(&ev(5, EV_ADMIN_APPROVED, approved(again, &log), 700), 5)
+                .unwrap();
+            let rv = AdminRequest::RevokeHost {
+                tenant: "acme".into(),
+                host: "web-1".into(),
+                reason: "x".into(),
+            };
+            t.apply_ledger_event(
+                &ev(6, EV_ADMIN_APPROVED, approved(rv.clone(), &log), 700),
+                6,
+            )
+            .unwrap();
+            let p = serde_json::to_string(&HostRevokedPayload {
+                tenant: "acme".into(),
+                host: "web-1".into(),
+                reason: "x".into(),
+            })
+            .unwrap();
+            t.apply_ledger_event(&ev(7, EV_HOST_REVOKED, p, 700), 7)
+                .unwrap();
+            let back = ev(
+                8,
+                EV_HOST_REGISTERED,
+                reg.replace(&agent_key(1), &agent_key(2)),
+                700,
+            );
+            assert!(t.apply_ledger_event(&back, 8).is_err());
+        }
+
+        #[test]
+        fn a_sealed_decoy_reaches_the_log_without_its_secrets() {
+            use crate::approval::DecoyOpening;
+            let (d, mut s, a, _) = with_roster("roster-decoy");
+            let o = DecoyOpening::new(Kind::ApiKey, "payroll backup", Some("AKIA0123456789SECRET"))
+                .unwrap();
+            let sealed = |o: &DecoyOpening| AdminRequest::SealedDecoy {
+                commitment: o.commitment().unwrap(),
+            };
+            let x = signed(&s, &[&a], sealed(&o));
+            let submit = |s: &mut Store, opening: Option<DecoyOpening>| {
+                crate::admin::apply(
+                    s,
+                    &AdminRequest::Approved {
+                        proposal: x.proposal.clone(),
+                        approvals: x.approvals.clone(),
+                        opening,
+                    },
+                )
+            };
+            let n = s.ledger.size();
+            // without it, or with another one: refused, nothing logged
+            assert!(submit(&mut s, None).message.contains("needs its opening"));
+            let mut wrong = o.clone();
+            wrong.label = "other".into();
+            assert!(submit(&mut s, Some(wrong)).message.contains("not the one"));
+            assert_eq!(s.ledger.size(), n);
+            // with it: made, and the log holds neither label nor value
+            let r = submit(&mut s, Some(o.clone()));
+            assert!(r.ok, "{}", r.message);
+            assert_eq!(s.decoys().len(), 1);
+            let log = std::fs::read_to_string(d.join("events.jsonl")).unwrap();
+            assert!(!log.contains("payroll") && !log.contains("AKIA0123456789SECRET"));
+            assert!(s.verify().problems.is_empty(), "{:?}", s.verify().problems);
+            assert_eq!(s.admin_actions().last().unwrap().action, "new-decoy");
+            // whoever calls the store with an opening: it is not logged
+            let o2 = DecoyOpening::new(Kind::ApiKey, "hr archive", None).unwrap();
+            let mut y = signed(&s, &[&a], sealed(&o2));
+            y.opening = Some(o2);
+            s.approve_admin(&y).unwrap();
+            let log = std::fs::read_to_string(d.join("events.jsonl")).unwrap();
+            assert!(!log.contains("hr archive") && !log.contains("opening"));
+        }
+
+        #[test]
+        fn the_first_roster_removes_join_tokens_made_before_it() {
+            let d = tmpdir("roster-tokens");
+            Store::init(&d).unwrap();
+            let mut s = Store::open(&d, true).unwrap();
+            crate::enroll::new_token(&d, "acme", "web-1", 60, now_secs()).unwrap();
+            let (a, b) = (key("alice", 1), key("bob", 2));
+            let set = signed(
+                &s,
+                &[&a, &b],
+                AdminRequest::SetRoster {
+                    roster: roster(&[&a, &b], 1),
+                },
+            );
+            let r = crate::admin::apply(
+                &mut s,
+                &AdminRequest::Approved {
+                    proposal: set.proposal,
+                    approvals: set.approvals,
+                    opening: None,
+                },
+            );
+            assert!(r.ok, "{}", r.message);
+            assert_eq!(crate::enroll::drop_all_tokens(&d, now_secs()).unwrap(), 0);
         }
 
         #[test]

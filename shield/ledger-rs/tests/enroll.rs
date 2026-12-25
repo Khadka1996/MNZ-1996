@@ -452,6 +452,8 @@ fn one_admin_roster(e: &Env) -> PathBuf {
 fn with_a_roster_a_host_joins_only_with_an_approved_token() {
     let e = start("roster-join", 24);
     let early = token(&e, "web-1");
+    let tokens = e.store.join("join-tokens.json");
+    let saved = fs::read(&tokens).unwrap();
     let alice = one_admin_roster(&e);
     let (store, root) = (
         p(&e.store).to_string(),
@@ -469,9 +471,15 @@ fn with_a_roster_a_host_joins_only_with_an_approved_token() {
         &root,
     ];
     assert!(fails(LEDGER, &bare).contains("needs approvals"));
-    // a token made before the roster does not work after it
+    // a token made before the roster is gone with it
     let (_, pk) = agent(&e, "web-1");
     let ten = Duration::from_secs(10);
+    let err = join(&early, &join_addr(&e), "localhost", &pk, ten)
+        .err()
+        .unwrap();
+    assert!(err.contains("unknown or already used"), "{err}");
+    // and brought back (from a backup, say), it is still not approved
+    fs::write(&tokens, &saved).unwrap();
     let err = join(&early, &join_addr(&e), "localhost", &pk, ten)
         .err()
         .unwrap();

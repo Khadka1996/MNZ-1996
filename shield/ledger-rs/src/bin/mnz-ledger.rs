@@ -86,7 +86,7 @@ use std::time::{Duration, Instant};
 
 use mnz1996_ledger::admin::{self, AdminPkcs11, AdminReply, AdminRequest};
 use mnz1996_ledger::alerts::{self, free_bytes, Limits, Observed, State, MAX_SEEN_PER_ROUND};
-use mnz1996_ledger::approval::{self, AdminKey, Role, Roster, Signed};
+use mnz1996_ledger::approval::{self, AdminKey, DecoyOpening, Role, Roster, Signed};
 use mnz1996_ledger::cli::Args;
 use mnz1996_ledger::decoy::Kind;
 use mnz1996_ledger::enroll;
@@ -136,7 +136,8 @@ NAMED ADMINISTRATORS (once a roster is set, admin commands need approvals):
   mnz-ledger set-roster    --store DIR --roster FILE --propose OUT --admin-key KEY
   mnz-ledger COMMAND ...   --propose OUT --admin-key KEY [--hours N]
                            (any admin command above: write a proposal you sign, instead of acting)
-  mnz-ledger approve       FILE --admin-key KEY
+  mnz-ledger show          FILE                   (what a proposal asks for)
+  mnz-ledger approve       FILE --admin-key KEY [--yes]  (asks on a terminal; --yes otherwise)
   mnz-ledger submit        --store DIR FILE [--ca ROOT.pem]  (--ca for a join token)
   mnz-ledger roster        --store DIR
   mnz-ledger admin-log     --store DIR
@@ -203,7 +204,7 @@ fn main() {
             "name",
             "roles",
         ],
-        &["require-auth"],
+        &["require-auth", "yes"],
     )
     .unwrap_or_else(|e| die(2, format!("{e}\n\n{USAGE}")));
     if a.command.is_empty() || a.command == "help" {
@@ -214,6 +215,7 @@ fn main() {
     match a.command.as_str() {
         "admin-key" => return admin_key_cmd(&a),
         "approve" => return approve_cmd(&a),
+        "show" => return show_cmd(&a),
         _ => {}
     }
     let store = a.req("store").unwrap_or_else(|e| die(2, e));
@@ -402,15 +404,31 @@ fn main() {
         }
         "decoy-new" => {
             let get = |n: &str| a.req(n).unwrap_or_else(|e| die(2, e));
-            run_admin(
-                dir,
-                &a,
-                AdminRequest::NewDecoy {
-                    kind: Kind::parse(get("kind")).unwrap_or_else(|e| die(2, e)),
-                    label: get("label").into(),
-                    value: a.get("value").map(String::from),
-                },
-            )
+            let kind = Kind::parse(get("kind")).unwrap_or_else(|e| die(2, e));
+            let (label, value) = (get("label"), a.get("value"));
+            if let Some(out) = a.get("propose") {
+                // sealed: the proposal names a commitment; the decoy itself
+                // goes to the approvers in the file, never to the log
+                let o = DecoyOpening::new(kind, label, value).unwrap_or_else(|e| die(2, e));
+                let c = o.commitment().unwrap_or_else(|e| die(2, e));
+                write_proposal(
+                    dir,
+                    &a,
+                    out,
+                    AdminRequest::SealedDecoy { commitment: c },
+                    Some(o),
+                );
+            } else {
+                run_admin(
+                    dir,
+                    &a,
+                    AdminRequest::NewDecoy {
+                        kind,
+                        label: label.into(),
+                        value: value.map(String::from),
+                    },
+                )
+            }
         }
         "decoys" => {
             let s = Store::open(dir, false).unwrap_or_else(|e| die(2, e));
@@ -615,7 +633,7 @@ fn print_pubkey(s: &Store) {
 /// signed with `--admin-key` is written to OUT instead.
 fn run_admin(dir: &Path, a: &Args, req: AdminRequest) {
     if let Some(out) = a.get("propose") {
-        return write_proposal(dir, a, out, req);
+        return write_proposal(dir, a, out, req, None);
     }
     finish(admin_reply(dir, req));
 }
@@ -634,7 +652,25 @@ fn read_signed(file: &str) -> Signed {
         .unwrap_or_else(|e| die(2, format!("{file}: not a proposal: {e}")))
 }
 
-fn write_proposal(dir: &Path, a: &Args, out: &str, req: AdminRequest) {
+/// Create `path` (never replacing a file), mode 0600: a sealed decoy's
+/// file holds its secrets.
+fn write_private(path: &str, text: &str) -> std::io::Result<()> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(path)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()
+}
+
+fn write_proposal(
+    dir: &Path,
+    a: &Args,
+    out: &str,
+    req: AdminRequest,
+    opening: Option<DecoyOpening>,
+) {
     let key = load_admin_key(a);
     let hours = a
         .u64_opt("hours")
@@ -650,16 +686,16 @@ fn write_proposal(dir: &Path, a: &Args, out: &str, req: AdminRequest) {
         .unwrap_or_else(|e| die(2, e))
         .log_id();
     let op = approval::op_name(&req);
-    let signed =
+    let mut signed =
         approval::propose(&key, &log, req, now_secs() + hours * 3600).unwrap_or_else(|e| die(2, e));
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(out)
-        .unwrap_or_else(|e| die(2, format!("{out}: {e}")));
-    f.write_all(signed_json(&signed).as_bytes())
-        .and_then(|_| f.sync_all())
-        .unwrap_or_else(|e| die(2, format!("{out}: {e}")));
+    if opening.is_some() {
+        eprintln!(
+            "{out} holds the decoy's label and value: give it only to the approvers, and delete \
+             it once submitted (the log never holds them)"
+        );
+    }
+    signed.opening = opening;
+    write_private(out, &signed_json(&signed)).unwrap_or_else(|e| die(2, format!("{out}: {e}")));
     eprintln!(
         "proposed {op} in {out}, approved by {}, void in {hours} h.\n\
          next: each approver runs  mnz-ledger approve {out} --admin-key THEIR-KEY\n\
@@ -702,28 +738,100 @@ fn admin_key_cmd(a: &Args) {
     );
 }
 
-/// `approve FILE`: add your approval to a proposal, after reading what it
-/// does.
-fn approve_cmd(a: &Args) {
+/// `text` with control and bidirectional-format characters written as
+/// `\u{..}`, so a file cannot rewrite the terminal it is shown on.
+fn shown(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            let bidi = matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+            if (c.is_control() && c != '\n') || bidi {
+                format!("\\u{{{:x}}}", c as u32)
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// What a proposal file asks for, as `show` and `approve` print it.
+/// Refused if it is malformed, names someone invalid, or carries a decoy
+/// that is not the one its proposal names.
+fn describe(signed: &Signed) -> Result<String, String> {
+    let p = approval::parse_proposal(&signed.proposal)?;
+    for x in &signed.approvals {
+        approval::check_name(&x.name)?;
+    }
+    let mut out = format!(
+        "{} on log {}, void after {} (Unix time):\n{}\n",
+        approval::op_name(&p.request),
+        p.log,
+        p.not_after,
+        serde_json::to_string_pretty(&p.request).map_err(|e| e.to_string())?
+    );
+    match &signed.opening {
+        Some(o) => {
+            o.opens(&p.request)?;
+            out += &format!(
+                "the decoy (secret, never logged):\n{}\n",
+                serde_json::to_string_pretty(o).map_err(|e| e.to_string())?
+            );
+        }
+        None if matches!(p.request, AdminRequest::SealedDecoy { .. }) => {
+            out += "the decoy itself is not in this file: do not approve what you cannot see\n";
+        }
+        None => {}
+    }
+    let names: Vec<&str> = signed.approvals.iter().map(|x| x.name.as_str()).collect();
+    out += &format!(
+        "signed so far by (checked when it is submitted): {}",
+        names.join(", ")
+    );
+    Ok(shown(&out))
+}
+
+/// `show FILE`: what a proposal asks for, changing nothing.
+fn show_cmd(a: &Args) {
     let file = a
         .positional
         .first()
-        .unwrap_or_else(|| die(2, "usage: mnz-ledger approve FILE --admin-key KEY"));
+        .unwrap_or_else(|| die(2, "usage: mnz-ledger show FILE"));
+    let d = describe(&read_signed(file)).unwrap_or_else(|e| die(1, format!("{file}: {e}")));
+    println!("{d}");
+}
+
+/// `approve FILE`: add your approval to a proposal, after reading what it
+/// does: on a terminal it asks, otherwise `--yes` says you read it (`show`).
+fn approve_cmd(a: &Args) {
+    use std::io::IsTerminal;
+    let file = a
+        .positional
+        .first()
+        .unwrap_or_else(|| die(2, "usage: mnz-ledger approve FILE --admin-key KEY [--yes]"));
     let key = load_admin_key(a);
     let mut signed = read_signed(file);
-    let p = approval::parse_proposal(&signed.proposal).unwrap_or_else(|e| die(2, e));
-    let before: Vec<&str> = signed.approvals.iter().map(|x| x.name.as_str()).collect();
-    eprintln!(
-        "{} approves, on log {}, until {} (Unix time):\n{}\nsigned so far by (checked when it is submitted): {}",
-        key.name,
-        p.log,
-        p.not_after,
-        serde_json::to_string_pretty(&p.request).unwrap_or_default(),
-        before.join(", ")
-    );
+    let d = describe(&signed).unwrap_or_else(|e| die(1, format!("{file}: {e}")));
+    eprintln!("{} is asked to approve {d}", key.name);
+    if !a.flag("yes") {
+        if !std::io::stdin().is_terminal() {
+            die(
+                2,
+                "not asked on a terminal: read it (mnz-ledger show FILE), then approve with --yes",
+            );
+        }
+        eprint!("approve exactly this? type yes: ");
+        let mut answer = String::new();
+        std::io::stdin()
+            .read_line(&mut answer)
+            .unwrap_or_else(|e| die(2, e));
+        if answer.trim() != "yes" {
+            die(1, "not approved");
+        }
+    }
+    // the text signed is the text shown
     approval::approve(&mut signed, &key).unwrap_or_else(|e| die(1, e));
     let tmp = format!("{file}.tmp");
-    std::fs::write(&tmp, signed_json(&signed))
+    let _ = std::fs::remove_file(&tmp);
+    write_private(&tmp, &signed_json(&signed))
         .and_then(|_| std::fs::rename(&tmp, file))
         .unwrap_or_else(|e| die(2, format!("{file}: {e}")));
     eprintln!(
@@ -744,6 +852,7 @@ fn submit_cmd(dir: &Path, a: &Args) {
     let req = AdminRequest::Approved {
         proposal: signed.proposal,
         approvals: signed.approvals,
+        opening: signed.opening,
     };
     match p.request {
         AdminRequest::JoinToken { tenant, host, .. } => {

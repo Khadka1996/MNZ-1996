@@ -934,13 +934,15 @@ mnz-ledger admin-key --out alice.key --name alice --roles hosts,keys,decoys,stor
 
 # the roster itself: proposed by one, signed by everyone it names, then submitted
 mnz-ledger set-roster --store log/ --roster roster.json --propose roster.prop --admin-key alice.key
-mnz-ledger approve roster.prop --admin-key bob.key        # bob reads what he signs, then signs
+mnz-ledger show roster.prop                               # what it asks for (changes nothing)
+mnz-ledger approve roster.prop --admin-key bob.key        # asks bob on a terminal (--yes otherwise)
 mnz-ledger submit --store log/ roster.prop
 
 # from now on: any admin command with --propose writes a signed proposal instead of acting
 mnz-ledger rotate-key --store log/ --propose rotate.prop --admin-key alice.key [--hours 24]
 mnz-ledger approve rotate.prop --admin-key bob.key
 mnz-ledger submit --store log/ rotate.prop                # through mnz-ingest if it runs
+# (a join token: submit --ca pki/ca.pem prints the token)
 
 mnz-ledger roster --store log/                            # who administers it now
 mnz-ledger admin-log --store log/                         # every admin action and who approved it
@@ -954,7 +956,9 @@ mnz-ledger admin-log --store log/                         # every admin action a
 | What is signed | the proposal's exact text: the request, the log it is for (its first key id), a random nonce and the time after which it is void (at most 7 days). A changed byte, another log, a second use or a late submission is refused |
 | Setting the roster | the first roster is signed by everyone it names, so nobody is listed with a key they do not hold. A later one needs the current roster's `need.roster`, and a signature from everyone it adds or gives new keys. A roster cannot be removed, only replaced. At most 6 people (everything must fit in one event) |
 | In the log | every approved action logs `ledger.admin-approved` with the proposal and every signature, before it acts; an action that logs its own event (register, revoke, rotation, decoy) logs it right after |
-| Joins | with a roster, a join token must be approved (`join-token --propose`, then `submit --ca ROOT.pem`, which prints the token). A token made before the roster no longer works. The host's enrolment in the log names who approved its token |
+| Decoys | proposed sealed: the proposal names only a salted commitment to the decoy's kind, label and value. The decoy itself is in the proposal file (mode 0600) for the approvers to read, is checked against the commitment when submitted, and never reaches the log |
+| Approving | `show` and `approve` print what a proposal asks for, with control and text-direction characters escaped; a file naming someone invalid is refused. `approve` asks on a terminal, and otherwise needs `--yes`; it signs the text it showed |
+| Joins | with a roster, a join token must be approved (`join-token --propose`, then `submit --ca ROOT.pem`, which prints the token), for no longer than a token can last. The first roster removes the tokens made before it, and a revocation ends an approval given for the host. The host's enrolment in the log names who approved its token |
 | Checked where | where the log is read: the running server, a command that opens the store itself, and `verify-store` reach the same verdict. An admin event written into the log by hand, without approvals, does not count (a "revoked" host stays enrolled), and `verify-store` reports it |
 
 ### Agent keys sealed by a TPM
@@ -1228,7 +1232,9 @@ networks. That is an operational step; the protocol is ready for it.
   nobody, and the first roster is trusted as it is logged: an auditor
   should confirm it with the people it names (`roster`, `admin-log`).
   `c2sp-init` and `init` are not admin commands (they make keys before
-  there is a log to name anyone in).
+  there is a log to name anyone in). An approval of `rotate-key` or
+  `new-decoy` approves the action, not the key or decoy the store then
+  makes: those are made after the approval, by the store.
 - Key rotation is manual (no 90-day schedule), and a thief who holds the
   log key before a rotation can race it with their own: witnesses that see
   both convict it (`conflicting-rotation`), one that sees only the thief's
