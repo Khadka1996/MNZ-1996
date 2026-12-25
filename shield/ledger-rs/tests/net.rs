@@ -1437,6 +1437,53 @@ fn a_host_over_its_quota_hears_what_became_of_the_lines_before() {
     let _ = fs::remove_dir_all(&e.d);
 }
 
+/// How many `ledger.rejected` records the store holds.
+fn rejections_in(store: &Path) -> usize {
+    fs::read_to_string(store.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .filter(|l| l.contains("\"ledger.rejected\""))
+        .count()
+}
+
+#[test]
+fn lines_sent_ahead_add_no_more_rejections_than_a_connection_may_have() {
+    // each rejected line costs a record in the log: a connection is closed
+    // after --max-rejects of them, and the junk it sent ahead of its answers
+    // adds no more
+    let e = start(
+        "pipeline-rejects",
+        IngestConfig {
+            max_rejects: 5,
+            ..Default::default()
+        },
+    );
+    let tls = client_config(&e.ca, &e.good.0, &e.good.1).unwrap();
+    let tcp = TcpStream::connect(e.addr).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let conn = rustls::ClientConnection::new(tls, "localhost".try_into().unwrap()).unwrap();
+    let mut s = BufReader::new(rustls::StreamOwned::new(conn, tcp));
+    let junk = "x\n".repeat(2000);
+    s.get_mut().write_all(junk.as_bytes()).unwrap();
+    s.get_mut().flush().unwrap();
+    let mut rest = String::new();
+    let _ = std::io::Read::read_to_string(&mut s, &mut rest);
+    let answered = rest.lines().filter(|l| l.contains("rejected")).count();
+    assert_eq!(answered, 5, "{rest}");
+    // the writer may still be on lines it was sent: wait until it is idle
+    let mut last = usize::MAX;
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(100));
+        let n = rejections_in(&e.store);
+        if n == last {
+            break;
+        }
+        last = n;
+    }
+    assert_eq!(rejections_in(&e.store), 5);
+    let _ = fs::remove_dir_all(&e.d);
+}
+
 #[test]
 fn after_a_line_that_was_not_stored_the_server_hangs_up() {
     // the lines a client sent after it are not stored either: it must send

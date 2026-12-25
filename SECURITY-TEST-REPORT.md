@@ -145,7 +145,9 @@ Run by `shield/ledger-rs/tests/net.rs` and `demo-network.sh` (both in CI).
 | Connection cut while 64 lines are in flight | **Every line stored once, in order**; the ones stored before the cut are "already logged" when sent again, none refused as out of order |
 | A line not stored (disk nearly full, failed batch) while later lines of the same connection are already on their way | **None of the later ones is stored**, so the line sent again is never behind a stored one (no false replay alarm); the server hangs up, and every connection with a line in a failed batch is marked (unit tests with a real failed write) |
 | Many lines sent ahead to use more than the daily amount | **Refused** at the first line over it: lines are charged when read, before any is stored; the lines before it are still answered |
-| Many lines sent ahead to fill the server's memory | **Bounded**: a connection reads at most 256 KiB ahead before it answers |
+| Many lines sent ahead to fill the server's memory | **Bounded**: a connection reads at most 256 KiB or 256 lines ahead before it answers, and its lines share one copy of its certificate (`a_connection_reads_ahead_only_so_far`) |
+| Thousands of junk lines sent ahead, each to cost a rejection record | **Bounded** at `--max-rejects` records per connection: the writer stores no more of its lines once it has that many (`lines_sent_ahead_add_no_more_rejections_than_a_connection_may_have`) |
+| Lines sent ahead, then the connection dropped, to escape the daily amount | **Charged**: lines a connection leaves are not stored if not stored yet, and those that were are charged what the log grew by (`lines_a_connection_leaves_are_not_stored_but_charged`) |
 | Flooding one connection | **Throttled** to the configured rate (sender slowed, nothing dropped) |
 | Many junk lines | **Connection closed** after `--max-rejects` rejections |
 | Over-long line (2 MiB) | **Connection closed**, nothing buffered |
