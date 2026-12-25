@@ -14,6 +14,7 @@ use mnz1996_ledger::agent::Agent;
 use mnz1996_ledger::bundle::to_hex;
 use mnz1996_ledger::net::{client_config, serve, Client, IngestConfig, Pipeline, TlsFiles};
 use mnz1996_ledger::store::Store;
+use mnz1996_ledger::witness::{ObserveError, Witness};
 mod common;
 use common::{proxy, switch};
 
@@ -1672,4 +1673,328 @@ fn mnz_send_waits_longer_each_time_and_starts_over_after_an_answer() {
     assert!(said.contains(", rejected 0"), "{said}");
     assert_eq!(seqs_of(&e.store, "web-2"), (0..500).collect::<Vec<_>>());
     let _ = fs::remove_dir_all(&e.d);
+}
+
+/// Start `mnz-ingest ARGS`: it, the address it said it listens on (the
+/// first line with `marker`, up to the next space), and what it says after.
+fn ingest_with(args: &[&str], marker: &str) -> (KillOnDrop, String, Arc<Mutex<String>>) {
+    let mut child = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_mnz-ingest"))
+            .args(args)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut err = BufReader::new(child.0.stderr.take().unwrap());
+    let mut said = String::new();
+    let addr = loop {
+        let mut l = String::new();
+        assert!(
+            err.read_line(&mut l).unwrap() > 0,
+            "mnz-ingest {args:?}: {said}"
+        );
+        said.push_str(&l);
+        if let Some(rest) = l.split(marker).nth(1) {
+            break rest.split(' ').next().unwrap().to_string();
+        }
+    };
+    let said = Arc::new(Mutex::new(said));
+    {
+        let said = said.clone();
+        std::thread::spawn(move || {
+            for l in err.lines().map_while(Result::ok) {
+                said.lock().unwrap().push_str(&format!("{l}\n"));
+            }
+        });
+    }
+    (child, addr, said)
+}
+
+/// mnz-send to `addr` as `cert`, `lines` in; its exit code and what it said.
+fn send_lines(
+    ca: &Path,
+    cert: &(PathBuf, PathBuf),
+    addr: &str,
+    lines: &[String],
+    give_up: &str,
+) -> (Option<i32>, String) {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_mnz-send"));
+    c.args(["--connect", addr, "--server-name", "localhost"])
+        .args(["--ca", ca.to_str().unwrap()])
+        .args(["--cert", cert.0.to_str().unwrap()])
+        .args(["--key", cert.1.to_str().unwrap()])
+        .args(["--give-up-after", give_up])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped());
+    let input: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    run_with(c, &input)
+}
+
+/// What a standby test needs: a CA and certificates for the server, its
+/// standby, the server as the standby's client, and host web-2.
+#[derive(Clone)]
+struct Pairing {
+    d: PathBuf,
+    ca: PathBuf,
+    server: (PathBuf, PathBuf),
+    standby: (PathBuf, PathBuf),
+    primary: (PathBuf, PathBuf),
+    host: (PathBuf, PathBuf),
+}
+
+fn pairing(name: &str) -> Pairing {
+    let d = dir(name);
+    let ca = new_ca();
+    let ca_path = d.join("ca.pem");
+    fs::write(&ca_path, &ca.pem).unwrap();
+    Pairing {
+        server: leaf(&ca, &d, "server", "localhost", false, false),
+        standby: leaf(&ca, &d, "standby", "standby.mnz", false, false),
+        primary: leaf(&ca, &d, "primary", "primary.mnz", true, false),
+        host: leaf(&ca, &d, "web2", "web-2.acme.mnz", true, false),
+        ca: ca_path,
+        d,
+    }
+}
+
+impl Pairing {
+    fn standby_at(&self, store: &Path, listen: &str) -> (KillOnDrop, String, Arc<Mutex<String>>) {
+        let p = |x: &Path| x.to_str().unwrap().to_string();
+        ingest_with(
+            &[
+                "standby",
+                "--store",
+                &p(store),
+                "--listen",
+                listen,
+                "--ca",
+                &p(&self.ca),
+                "--cert",
+                &p(&self.standby.0),
+                "--key",
+                &p(&self.standby.1),
+                "--primary",
+                "primary.mnz",
+            ],
+            ", on ",
+        )
+    }
+
+    fn serve(
+        &self,
+        store: &Path,
+        standby: Option<&str>,
+    ) -> (KillOnDrop, String, Arc<Mutex<String>>) {
+        let p = |x: &Path| x.to_str().unwrap().to_string();
+        let mut args = vec![
+            "serve".to_string(),
+            "--store".into(),
+            p(store),
+            "--listen".into(),
+            "127.0.0.1:0".into(),
+            "--ca".into(),
+            p(&self.ca),
+            "--cert".into(),
+            p(&self.server.0),
+            "--key".into(),
+            p(&self.server.1),
+            "--allow-unregistered".into(),
+            "--checkpoint-every".into(),
+            "50".into(),
+        ];
+        if let Some(addr) = standby {
+            args.extend([
+                "--standby".into(),
+                addr.into(),
+                "--standby-name".into(),
+                "standby.mnz".into(),
+                "--standby-cert".into(),
+                p(&self.primary.0),
+                "--standby-key".into(),
+                p(&self.primary.1),
+            ]);
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        ingest_with(&args, "listening on ")
+    }
+}
+
+fn init_store(store: &Path) {
+    let o = Command::new(env!("CARGO_BIN_EXE_mnz-ledger"))
+        .args(["init", "--store", store.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// A witness cosigns the checkpoints of `store` after number `after`, each
+/// from the tree size it held (`held`). Returns the last number.
+fn witness_follows(store: &Path, w: &mut Witness, after: u64, held: &mut Option<u64>) -> u64 {
+    let s = Store::open(store, false).unwrap();
+    let todo: Vec<(u64, u64)> = s
+        .checkpoints()
+        .iter()
+        .map(|c| (c.checkpoint.counter, c.checkpoint.size))
+        .filter(|(c, _)| *c > after)
+        .collect();
+    let mut last = after;
+    for (c, size) in todo {
+        let b = s.prove(Some(c), None, *held).unwrap();
+        match w.observe(&b) {
+            Ok(_) => {}
+            Err(ObserveError::Rejected(r)) => panic!("checkpoint {c}: refused: {r}"),
+            Err(ObserveError::Misbehaviour(_)) => panic!("checkpoint {c}: the log is convicted"),
+        }
+        (*held, last) = (Some(size), c);
+    }
+    last
+}
+
+#[test]
+fn the_standby_takes_over_with_every_answered_event_and_no_second_checkpoint() {
+    let t = pairing("failover");
+    let (primary, standby) = (t.d.join("primary"), t.d.join("standby"));
+    init_store(&primary);
+    let (sb, sb_addr, _) = t.standby_at(&standby, "127.0.0.1:0");
+    let (server, addr, said) = t.serve(&primary, Some(&sb_addr));
+    let lines = plain_lines(300);
+    let (code, msg) = send_lines(&t.ca, &t.host, &addr, &lines[..200], "20");
+    assert_eq!(code, Some(0), "{msg}\n{}", said.lock().unwrap());
+    assert!(msg.contains("accepted 200"), "{msg}");
+    // a witness follows the server
+    let wdir = t.d.join("witness");
+    Witness::init(&wdir, &Store::open(&primary, false).unwrap().key_id()).unwrap();
+    let mut w = Witness::open(&wdir).unwrap();
+    let mut held = None;
+    let last = witness_follows(&primary, &mut w, 0, &mut held);
+    assert!(last >= 1, "{last}");
+    // the server is lost; every checkpoint it signed is on the standby
+    drop(server);
+    drop(sb);
+    let cps = |d: &Path| fs::read(d.join("checkpoints.jsonl")).unwrap();
+    assert!(!cps(&primary).is_empty());
+    assert_eq!(cps(&standby), cps(&primary));
+    let o = Command::new(env!("CARGO_BIN_EXE_mnz-ingest"))
+        .args(["promote", "--store", standby.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        o.status.success() && out.contains("promoted"),
+        "{out}{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(!standby.join("standby").exists());
+    // it goes on where the server stopped
+    let (_new, addr, said) = t.serve(&standby, None);
+    let (code, msg) = send_lines(&t.ca, &t.host, &addr, &lines[200..], "20");
+    assert_eq!(code, Some(0), "{msg}\n{}", said.lock().unwrap());
+    assert!(msg.contains("accepted 100"), "{msg}");
+    assert_eq!(seqs_of(&standby, "web-2"), (0..300).collect::<Vec<_>>());
+    // the witness follows the standby on from there: no fork, no number
+    // signed twice
+    // (the promotion's checkpoint, then at least one over the 100 events)
+    assert!(witness_follows(&standby, &mut w, last, &mut held) >= last + 2);
+    let s = Store::open(&standby, false).unwrap();
+    let r = s.verify();
+    assert!(r.problems.is_empty(), "{:?}", r.problems);
+    let counters: Vec<u64> = s
+        .checkpoints()
+        .iter()
+        .map(|c| c.checkpoint.counter)
+        .collect();
+    assert_eq!(counters, (1..=counters.len() as u64).collect::<Vec<_>>());
+    let mut promoted = 0;
+    s.events_from(0, |_, e| {
+        promoted += usize::from(e.event_type == "ledger.promoted")
+    })
+    .unwrap();
+    assert_eq!(promoted, 1);
+    let _ = fs::remove_dir_all(&t.d);
+}
+
+#[test]
+fn a_server_without_its_standby_takes_nothing_until_it_is_back() {
+    let t = pairing("standby-away");
+    let (primary, standby) = (t.d.join("primary"), t.d.join("standby"));
+    init_store(&primary);
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let sb_addr = free.local_addr().unwrap().to_string();
+    drop(free);
+    let (_server, addr, said) = t.serve(&primary, Some(&sb_addr));
+    let lines = plain_lines(3);
+    let (code, msg) = send_lines(&t.ca, &t.host, &addr, &lines, "3");
+    assert_ne!(code, Some(0), "{msg}");
+    assert!(msg.contains("standby"), "{msg}");
+    assert!(
+        !primary.join("events.jsonl").exists() || seqs_of(&primary, "web-2").is_empty(),
+        "nothing was taken"
+    );
+    assert!(
+        !primary.join("checkpoints.jsonl").exists()
+            || fs::read(primary.join("checkpoints.jsonl"))
+                .unwrap()
+                .is_empty()
+    );
+    // the standby comes; the server copies to it and takes events again
+    let (_sb, _, _) = t.standby_at(&standby, &sb_addr);
+    let (code, msg) = send_lines(&t.ca, &t.host, &addr, &lines, "30");
+    assert_eq!(code, Some(0), "{msg}\n{}", said.lock().unwrap());
+    assert_eq!(seqs_of(&standby, "web-2"), [0, 1, 2]);
+    let said = said.lock().unwrap();
+    assert_eq!(said.matches("STANDBY COPY FAILED").count(), 1, "{said}");
+    assert!(said.contains("copied again"), "{said}");
+    let _ = fs::remove_dir_all(&t.d);
+}
+
+#[test]
+fn only_the_named_server_may_copy_to_a_standby() {
+    let t = pairing("standby-stranger");
+    let (primary, standby) = (t.d.join("primary"), t.d.join("standby"));
+    init_store(&primary);
+    let (_sb, sb_addr, sb_said) = t.standby_at(&standby, "127.0.0.1:0");
+    // a server showing the standby a host's certificate, not primary.mnz
+    let stranger = Pairing {
+        primary: t.host.clone(),
+        ..t.clone()
+    };
+    let (_server, addr, _) = stranger.serve(&primary, Some(&sb_addr));
+    let (code, msg) = send_lines(&t.ca, &t.host, &addr, &plain_lines(1), "3");
+    assert_ne!(code, Some(0), "{msg}");
+    assert!(!standby.join("keys.json").exists(), "nothing copied");
+    let said = sb_said.lock().unwrap();
+    assert!(said.contains("is not the primary"), "{said}");
+    let _ = fs::remove_dir_all(&t.d);
+}
+
+#[test]
+fn a_copy_that_does_not_verify_is_not_promoted() {
+    let t = pairing("standby-bad-copy");
+    let copy = t.d.join("copy");
+    init_store(&copy);
+    let mut s = Store::open(&copy, true).unwrap();
+    for l in plain_lines(3) {
+        s.submit(&l, false).unwrap();
+    }
+    s.checkpoint().unwrap();
+    drop(s);
+    let ev = copy.join("events.jsonl");
+    let text = fs::read_to_string(&ev).unwrap().replace("line 1", "line 9");
+    fs::write(&ev, text).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_mnz-ingest"))
+        .args(["promote", "--store", copy.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{err}");
+    assert!(err.contains("does not verify"), "{err}");
+    assert!(!fs::read_to_string(&ev).unwrap().contains("ledger.promoted"));
+    // and a folder that never had a copy
+    let o = Command::new(env!("CARGO_BIN_EXE_mnz-ingest"))
+        .args(["promote", "--store", t.d.join("empty").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("holds no copy"));
+    let _ = fs::remove_dir_all(&t.d);
 }

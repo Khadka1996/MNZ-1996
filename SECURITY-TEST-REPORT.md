@@ -318,6 +318,20 @@ reference litewitness (`shield/interop/c2sp-interop.sh`).
 | Get a signature from a script that runs `approve` unattended | **Refused** without a terminal unless `--yes` is given (`two_people_run_the_store_and_the_log_names_them`) |
 | Read the admin key file of another user | **Refused**: created 0600 and refused if others can read it (`keys_are_files_only_their_owner_reads`) |
 
+### 2j. The standby copy and taking over
+
+| Attack or failure | Outcome |
+|---|---|
+| The server is lost after answering | **Nothing answered is lost**: an answer is sent only once the standby has it on disk; promoted, the standby has all 200 events and goes on, and a witness that followed the server follows it without seeing a fork (`the_standby_takes_over_with_every_answered_event_and_no_second_checkpoint`) |
+| Get the promoted standby to sign a second checkpoint with a number the old server used (a fork to witnesses) | **Cannot happen**: a checkpoint is on the standby before it is in the server's files; one the standby could not take is not written at all (`a_checkpoint_is_written_here_only_once_the_hook_has_it`, `nothing_is_answered_or_signed_before_the_standby_has_it`) |
+| Take the standby away, then send events, admin commands or joins | **Refused**, nothing done; tried again at most once a second; taken again once it is back (`a_server_without_its_standby_takes_nothing_until_it_is_back`, `nothing_is_answered_or_signed_before_the_standby_has_it`) |
+| The standby goes while a batch is stored | **Answered "error"**: stored on the server, sent again, then "already logged" once the standby has it |
+| Cut a copy part way, or crash the standby while it applies one | **All or nothing**: a journal applied whole, also when the standby starts again (`a_copy_cut_short_changes_nothing`, `a_whole_journal_is_applied_when_the_standby_starts_and_a_part_is_not`) |
+| Change or add files on the standby | **Put right** on the next connection, which compares SHA-256 (`a_standby_that_differs_is_put_right`) |
+| Make the standby write outside its folder, over its lock, its journal or the index (`../`, absolute paths, `lock`, `index/`, `standby/`) | **Refused**, nothing written (`the_standby_writes_only_inside_its_folder_and_only_what_is_copied`) |
+| Copy to the standby with a certificate that is not the server's | **Refused** after the handshake: only the name given to `--primary`, from the CA |
+| Promote while the standby still runs, or a copy that does not verify | **Refused** (`a_standby_in_use_cannot_be_opened_twice`; `promote` verifies the store first) |
+
 ## 3. Bugs found and fixed
 
 Every fix ships with a regression test, so it cannot silently come back.
@@ -407,7 +421,7 @@ today. It is adopted as the acceptance checklist for the ingest API
   because they have no code. The agent, store, ingest and witness are MVPs
   with the limits listed in `shield/ledger-rs/README.md` (ML-DSA half and agent
   keys in files, gossip peers configured by hand, manual
-  log-key rotation, CRL only (no OCSP), one ingest process). A compromised host *before* events reach the log, colluding
+  log-key rotation, CRL only (no OCSP), one standby promoted by hand). A compromised host *before* events reach the log, colluding
   insiders, and kernel-level attackers are outside what the ledger alone can
   stop (THREAT-MODEL.md, "Residual loopholes").
 - Known, reviewed: duplicate crate versions (two RustCrypto generations, from

@@ -197,7 +197,7 @@ fn the_store_is_described_in_prometheus_text() {
         .unwrap()
         .as_secs();
     let seen = m[&format!("mnz_host_last_seen_timestamp_seconds{host}")];
-    assert!(now - seen < 600, "{seen}");
+    assert!(now.abs_diff(seen) < 600, "{seen}");
     // no checkpoint yet: none to describe
     assert_eq!(m["mnz_checkpoints_total"], 0);
     assert!(!m.contains_key("mnz_checkpoint_size"));
@@ -206,7 +206,8 @@ fn the_store_is_described_in_prometheus_text() {
     assert_eq!(m["mnz_checkpoints_total"], 1);
     // the checkpoint is logged too, after the events it covers
     assert_eq!(m["mnz_checkpoint_size"], start + logged);
-    assert!(now - m["mnz_checkpoint_timestamp_seconds"] < 600);
+    // signed after `now` was read, maybe in the next second
+    assert!(now.abs_diff(m["mnz_checkpoint_timestamp_seconds"]) < 600);
 
     // a revoked host is counted as such, and no longer as registered
     ok(

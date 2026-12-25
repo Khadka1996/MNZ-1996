@@ -78,6 +78,8 @@ pub const EV_REJECTED: &str = "ledger.rejected";
 /// events are refused until it is enrolled again with a new key.
 pub const EV_HOST_REVOKED: &str = "ledger.host-revoked";
 pub const EV_TORN_WRITE: &str = "ledger.recovered-torn-write";
+/// A standby's copy of the store took over from its primary.
+pub const EV_PROMOTED: &str = "ledger.promoted";
 /// The log key handed over to a successor; the payload is a
 /// [`WireKeyRotation`] signed by both keys.
 pub const EV_KEY_ROTATED: &str = "ledger.key-rotated";
@@ -1188,7 +1190,7 @@ impl Tracker {
                     self.take_approval(c, index, e.ingest_time)?;
                 }
             }
-            EV_REJECTED | EV_TORN_WRITE => {}
+            EV_REJECTED | EV_TORN_WRITE | EV_PROMOTED => {}
             other => return Err(format!("unknown ledger event type '{other}'")),
         }
         self.note_admin(grant, e, index);
@@ -1314,8 +1316,14 @@ pub struct StoreReport {
     pub checkpoints: usize,
 }
 
+/// Called with the lines a new checkpoint adds to the store's files (file
+/// name, line with its newline) before they are written; an error and the
+/// checkpoint is not written. See [`Store::set_before_publishing`].
+pub type BeforePublishing = Box<dyn FnMut(&[(&str, &[u8])]) -> Result<(), String> + Send>;
+
 pub struct Store {
     dir: PathBuf,
+    before_publishing: Option<BeforePublishing>,
     /// `None` when opened for reading: the secret files are left alone
     signer: Option<HybridCheckpointSigner>,
     public: PublicKeys,
@@ -1559,7 +1567,9 @@ impl Store {
             Some(l) => l,
             None => Lock::acquire(&self.dir)?,
         };
+        let hook = self.before_publishing.take();
         *self = Self::open_with(&self.dir.clone(), Some(lock), true)?;
+        self.before_publishing = hook;
         Ok(())
     }
 
@@ -1684,6 +1694,7 @@ impl Store {
             saved_at: 0,
             save_every: Self::SAVE_EVERY,
             _lock: lock,
+            before_publishing: None,
         };
         for (i, l) in cp_lines.iter().enumerate() {
             s.checkpoints
@@ -2838,6 +2849,24 @@ impl Store {
         &self.checkpoints
     }
 
+    /// Have `f` see each new checkpoint before it is written here (a
+    /// standby copy gets it first, see [`crate::standby`]): if `f` fails,
+    /// the checkpoint is not written.
+    pub fn set_before_publishing(&mut self, f: Option<BeforePublishing>) {
+        self.before_publishing = f;
+    }
+
+    /// This store, a standby's copy, takes over from its primary: log that
+    /// (`ledger.promoted`) and sign a checkpoint over it.
+    pub fn take_over(&mut self) -> Result<StoredCheckpoint, String> {
+        let p = serde_json::json!({
+            "events": self.ledger.size(),
+            "last_checkpoint": self.checkpoints.last().map(|c| c.checkpoint.counter),
+        });
+        self.append_ledger_event(EV_PROMOTED, "warn", &p.to_string())?;
+        self.checkpoint()
+    }
+
     /// Sign a new checkpoint over everything logged so far. The counter is
     /// one more than the last, the time never goes backwards, and the new
     /// checkpoint must pass `check_progression` against the previous one.
@@ -2900,6 +2929,19 @@ impl Store {
         };
         let sc = StoredCheckpoint::from_hybrid(&signed);
         let line = serde_json::to_string(&sc).map_err(|e| e.to_string())?;
+        let c2_line = match &c2 {
+            Some(c2) => Some(serde_json::to_string(c2).map_err(|e| e.to_string())?),
+            None => None,
+        };
+        if let Some(f) = self.before_publishing.as_mut() {
+            let with_nl = |l: &str| [l.as_bytes(), b"\n"].concat();
+            let (a, b) = (with_nl(&line), c2_line.as_deref().map(with_nl));
+            let mut lines = vec![(Self::CHECKPOINTS, a.as_slice())];
+            if let Some(b) = &b {
+                lines.push((Self::C2SP_CHECKPOINTS, b.as_slice()));
+            }
+            f(&lines).map_err(|e| format!("checkpoint {counter} not signed: {e}"))?;
+        }
         append_line(&self.dir.join(Self::CHECKPOINTS), &line)?;
         if let Ok(n) = usize::try_from(sc.checkpoint.size) {
             if n == self.ledger.size() {
@@ -2907,8 +2949,7 @@ impl Store {
             }
         }
         self.checkpoints.push(sc.clone());
-        if let Some(c2) = c2 {
-            let line = serde_json::to_string(&c2).map_err(|e| e.to_string())?;
+        if let (Some(c2), Some(line)) = (c2, c2_line) {
             append_line(&self.dir.join(Self::C2SP_CHECKPOINTS), &line)?;
             self.c2sp_checkpoints.push(c2);
         }

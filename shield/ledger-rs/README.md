@@ -848,6 +848,47 @@ mnz-agent run --state agent.json --file /var/log/auth.log --follow \
 mTLS protects the transport and who may connect. It does not replace the
 agent's event signatures, which are still checked on every event.
 
+### A standby, and taking over when the server is lost
+
+`mnz-ingest serve --standby` keeps a copy of the store on a second machine
+(`mnz-ingest standby`) and answers nothing before the copy has it. If the
+server is lost, the standby takes over with every event that was answered.
+
+```bash
+# on the standby machine: an empty folder, its own server certificate
+mnz-ingest standby --store copy/ --listen 0.0.0.0:7444 \
+  --ca pki/ca.pem --cert pki/standby.pem --key pki/standby-key.pem --primary primary.mnz
+
+# the server: a client certificate for primary.mnz, from the same CA
+mnz-ingest serve --store log/ --listen 0.0.0.0:7443 \
+  --ca pki/ca.pem --cert pki/server.pem --key pki/server-key.pem \
+  --standby standby.example:7444 --standby-name standby.example \
+  --standby-cert pki/primary.pem --standby-key pki/primary-key.pem
+
+# the server is lost: stop the standby, then
+mnz-ingest promote --store copy/        # logs ledger.promoted, signs a checkpoint
+mnz-ingest serve --store copy/ ...      # senders send again what was not answered
+```
+
+| Property | How |
+|---|---|
+| What an answer means | "accepted", an admin command done, a join or a renewal are answered only once the standby has them on disk. Each batch of events waits for one round trip to the standby and its disk sync, so put it close |
+| Checkpoints | a new checkpoint is on the standby before it is in the server's own files, so nothing can see a checkpoint the standby lacks, and the promoted standby never signs a second, different checkpoint with the same number (witnesses would call that a fork) |
+| While the copy fails | the server takes no events, refuses admin commands and joins, and signs nothing; senders keep their events. It tries again each second, and says so in its log once when the copy fails and once when it works again |
+| What is copied | every file of the store but the lock files, temporary files, the saved index (rebuilt when the standby is promoted) and the admin socket: the keys too, with their file modes. Events and checkpoints are sent as additions (whole lines only); other files whole when they change. What other programs write to the store (cosignatures, anchors) is copied within a second |
+| A copy cut short | the standby writes each copy to a journal first and applies it whole, also after a crash; one cut short changes nothing |
+| A new connection | the standby lists its files with their SHA-256 and what differs is sent again. This reads the whole store on both machines, once per connection |
+| Who may copy | only a client certificate from the CA with the name given to `--primary`, over TLS 1.3; the standby writes only plain paths inside its folder |
+| Taking over | `promote` finishes a copy received whole, verifies the store, logs `ledger.promoted` and signs a checkpoint. Tested with the real programs: 200 events, the server killed, the standby promoted, 100 more events: all 300 there once, checkpoints numbered without a gap, the server's checkpoints exactly the standby's, and a witness that cosigned the server's checkpoints cosigns the standby's after them (no fork, no number signed twice) |
+
+Limits: one standby; promoting it is a command, not automatic (nothing here
+decides that the server is gone); the old server must never be started
+again with its standby: make it a standby of the new one, from an empty
+folder. Something done on the server just as the standby went away unseen
+(nothing had been sent since) is done there but answered as not done: an
+event is then "already logged" when sent again, a join token is used up. A
+key in a PKCS#11 token must be in a token the standby can use too.
+
 ### Joining a host: one command, certificates renewed on their own
 
 Instead of making each host's certificate by hand, `mnz-ingest` can issue
@@ -1243,7 +1284,7 @@ networks. That is an operational step; the protocol is ready for it.
   key should also require witness cosignatures (or re-pin after a rotation):
   a bundle checked alone cannot see a rival chain made with a stolen
   retired key; the witnesses can.
-- One ingest process per store; no high availability yet.
+- One standby per store, promoted by hand (see above); no automatic failover.
 - Keys in files (the default, the ML-DSA half, and agent keys) are mode
   0600, not hardware-protected. The seed buffers this code holds are wiped
   with `zeroize`, but intermediate copies (JSON parsing, inside the crypto

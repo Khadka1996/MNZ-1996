@@ -66,6 +66,8 @@ mod seen;
 pub mod sources;
 mod spill;
 #[cfg(feature = "tools")]
+pub mod standby;
+#[cfg(feature = "tools")]
 pub mod store;
 #[cfg(any(feature = "tools", kani))]
 mod timed;

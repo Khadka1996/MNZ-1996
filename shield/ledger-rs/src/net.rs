@@ -550,6 +550,55 @@ pub struct IngestConfig {
     /// refuse client certificates still valid this long from now (None =
     /// accept any lifetime)
     pub max_cert_validity: Option<Duration>,
+    /// keep a standby copy there (see [`crate::standby`])
+    pub standby: Option<StandbyTarget>,
+}
+
+/// Where the standby copy goes, and how to reach it: over mutual TLS, to a
+/// server certificate for `name` from `ca`, with the primary's own `cert`.
+#[derive(Clone, Debug)]
+pub struct StandbyTarget {
+    pub addr: String,
+    pub name: String,
+    pub ca: PathBuf,
+    pub cert: PathBuf,
+    pub key: PathBuf,
+}
+
+/// How long the primary waits on its standby (to connect: a tenth of it).
+const STANDBY_TIMEOUT: Duration = Duration::from_secs(30);
+
+impl StandbyTarget {
+    /// Connections to the standby. The files are read again for each, so
+    /// renewed ones are taken up.
+    pub fn connect(&self) -> crate::standby::Connect {
+        let t = self.clone();
+        Box::new(move || {
+            let cfg = client_config(&t.ca, &t.cert, &t.key)?;
+            let name = ServerName::try_from(t.name.clone())
+                .map_err(|e| format!("--standby-name {}: {e}", t.name))?;
+            let addr = t
+                .addr
+                .to_socket_addrs()
+                .map_err(|e| format!("{}: {e}", t.addr))?
+                .next()
+                .ok_or_else(|| format!("{}: no address", t.addr))?;
+            let tcp = TcpStream::connect_timeout(&addr, STANDBY_TIMEOUT / 10)
+                .map_err(|e| format!("{}: {e}", t.addr))?;
+            let io = |e: std::io::Error| format!("{}: {e}", t.addr);
+            tcp.set_read_timeout(Some(STANDBY_TIMEOUT)).map_err(io)?;
+            tcp.set_write_timeout(Some(STANDBY_TIMEOUT)).map_err(io)?;
+            let _ = tcp.set_nodelay(true);
+            let conn = ClientConnection::new(cfg, name).map_err(|e| e.to_string())?;
+            let mut s = StreamOwned::new(conn, tcp);
+            while s.conn.is_handshaking() {
+                s.conn
+                    .complete_io(&mut s.sock)
+                    .map_err(|e| format!("{}: handshake: {e}", t.addr))?;
+            }
+            Ok(Box::new(s) as Box<dyn crate::standby::Conn>)
+        })
+    }
 }
 
 impl Default for IngestConfig {
@@ -569,6 +618,7 @@ impl Default for IngestConfig {
             reload_interval: Duration::from_secs(5),
             cert_recheck: Duration::from_secs(60),
             max_cert_validity: Some(Duration::from_secs(7 * 24 * 3600)),
+            standby: None,
         }
     }
 }
@@ -588,6 +638,10 @@ impl IngestConfig {
         "reload-interval",
         "cert-recheck",
         "max-cert-days",
+        "standby",
+        "standby-name",
+        "standby-cert",
+        "standby-key",
     ];
     /// The switches that set the config.
     pub const SWITCHES: &'static [&'static str] = &["allow-unregistered"];
@@ -629,6 +683,24 @@ impl IngestConfig {
                         .ok_or("--max-cert-days is too large")?,
                 )),
             },
+            standby: match a.get("standby") {
+                Some(addr) => Some(StandbyTarget {
+                    addr: addr.into(),
+                    name: a.req("standby-name")?.into(),
+                    ca: a.req("ca")?.into(),
+                    cert: a.req("standby-cert")?.into(),
+                    key: a.req("standby-key")?.into(),
+                }),
+                None if ["standby-name", "standby-cert", "standby-key"]
+                    .iter()
+                    .any(|n| a.get(n).is_some()) =>
+                {
+                    return Err(
+                        "--standby-name, --standby-cert and --standby-key go with --standby".into(),
+                    )
+                }
+                None => None,
+            },
             ..d
         })
     }
@@ -668,19 +740,80 @@ enum Work {
     Call(StoreCall),
 }
 
-type StoreCall = Box<dyn FnOnce(&mut Store) + Send>;
+/// Something to do with the store; given a way to copy it to the standby.
+type StoreCall = Box<dyn FnOnce(&mut Store, &dyn Fn() -> Result<(), String>) + Send>;
 
-/// Run `f` on the store in the writer, and wait for its answer.
+/// Run `f` on the store in the writer, and wait for its answer. With a
+/// standby, only once the standby has what came before, and its answer only
+/// once the standby has what it did.
 fn on_store<T: Send + 'static>(
     jobs: &mpsc::Sender<Work>,
     f: impl FnOnce(&mut Store) -> T + Send + 'static,
 ) -> Result<T, String> {
     let (tx, rx) = mpsc::channel();
-    jobs.send(Work::Call(Box::new(move |s: &mut Store| {
-        let _ = tx.send(f(s));
-    })))
+    jobs.send(Work::Call(Box::new(
+        move |s: &mut Store, copy: &dyn Fn() -> Result<(), String>| {
+            let r = copy().map(|_| f(s)).and_then(|v| copy().map(|_| v));
+            let _ = tx.send(r);
+        },
+    )))
     .map_err(|_| "ledger writer stopped")?;
-    rx.recv().map_err(|_| "ledger writer stopped".to_string())
+    rx.recv().map_err(|_| "ledger writer stopped".to_string())?
+}
+
+/// The standby copy, as the writer keeps it. While it fails, the writer
+/// takes nothing and signs nothing; it tries again at most every
+/// [`COPY_RETRY`].
+struct Copy {
+    mirror: crate::standby::Mirror,
+    /// since when, and why, copying fails
+    down: Option<(Instant, String)>,
+    /// for the log
+    notes: Vec<String>,
+}
+
+const COPY_RETRY: Duration = Duration::from_secs(1);
+
+impl Copy {
+    fn new(mirror: crate::standby::Mirror) -> Arc<Mutex<Copy>> {
+        Arc::new(Mutex::new(Copy {
+            mirror,
+            down: None,
+            notes: Vec::new(),
+        }))
+    }
+
+    /// Copy what changed, and `extra` (see [`crate::standby::Mirror::sync_with`]).
+    fn sync_with(&mut self, extra: &[(&str, &[u8])]) -> Result<(), String> {
+        if let Some((at, e)) = &self.down {
+            if at.elapsed() < COPY_RETRY {
+                return Err(e.clone());
+            }
+        }
+        match self.mirror.sync_with(extra) {
+            Ok(_) => {
+                if self.down.take().is_some() {
+                    self.notes
+                        .push("STANDBY: copied again; taking events again".into());
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let e = format!("not copied to the standby: {e}");
+                if self.down.is_none() {
+                    self.notes.push(format!(
+                        "STANDBY COPY FAILED, taking no events and signing nothing until it works again: {e}"
+                    ));
+                }
+                self.down = Some((Instant::now(), e.clone()));
+                Err(e)
+            }
+        }
+    }
+}
+
+fn lock_copy(c: &Mutex<Copy>) -> MutexGuard<'_, Copy> {
+    c.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Whether the writer should sign a checkpoint now: `since` events arrived
@@ -709,12 +842,46 @@ type Pending = Vec<(
 /// checkpoints on count or time. The events waiting when it looks are
 /// written as one batch and made durable with one sync; only then are their
 /// senders told what became of them.
-fn writer(mut store: Store, jobs: mpsc::Receiver<Work>, cfg: IngestConfig, log: impl Fn(&str)) {
+fn writer(
+    mut store: Store,
+    jobs: mpsc::Receiver<Work>,
+    cfg: IngestConfig,
+    mirror: Option<crate::standby::Mirror>,
+    log: impl Fn(&str),
+) {
     for m in store.decoy_notes() {
         log(&format!("WARNING: {m}"));
     }
     for a in store.take_alerts() {
         log(&a);
+    }
+    let copy = mirror.map(Copy::new);
+    if let Some(c) = &copy {
+        // a checkpoint is on the standby before it is here
+        let c = c.clone();
+        store.set_before_publishing(Some(Box::new(move |lines| lock_copy(&c).sync_with(lines))));
+    }
+    let sync = || {
+        copy.as_ref()
+            .map_or(Ok(()), |c| lock_copy(c).sync_with(&[]))
+    };
+    // while copying fails: why (tried again at most every COPY_RETRY)
+    let fenced = || {
+        copy.as_ref()
+            .filter(|c| lock_copy(c).down.is_some())
+            .and_then(|_| sync().err())
+    };
+    let notes = || {
+        copy.as_ref()
+            .map_or(Vec::new(), |c| std::mem::take(&mut lock_copy(c).notes))
+    };
+    if copy.is_some() {
+        if sync().is_ok() {
+            log("standby: copy up to date");
+        }
+        for n in notes() {
+            log(&n);
+        }
     }
     let mut disk_low = false;
     let mut since = 0u64;
@@ -723,6 +890,12 @@ fn writer(mut store: Store, jobs: mpsc::Receiver<Work>, cfg: IngestConfig, log: 
         Duration::from_secs(3600)
     } else {
         cfg.checkpoint_interval.min(Duration::from_secs(1))
+    };
+    // what other programs add (cosignatures, anchors) is copied too
+    let tick = if copy.is_some() {
+        tick.min(COPY_RETRY)
+    } else {
+        tick
     };
     loop {
         let first = jobs.recv_timeout(tick);
@@ -734,13 +907,34 @@ fn writer(mut store: Store, jobs: mpsc::Receiver<Work>, cfg: IngestConfig, log: 
                 Err(_) => break,
             }
         }
+        let idle = work.is_empty();
         let mut pending = Pending::new();
         for w in work {
             match w {
                 Work::Admin(req, reply) => {
                     // the events before it are on disk first
-                    since += commit(&mut store, &mut pending, &log);
-                    let r = crate::admin::apply(&mut store, &req);
+                    since += commit(&mut store, &mut pending, &sync, &log);
+                    let r = match fenced() {
+                        Some(e) => crate::admin::AdminReply {
+                            ok: false,
+                            message: format!("refused: {e}"),
+                            output: None,
+                        },
+                        None => {
+                            let r = crate::admin::apply(&mut store, &req);
+                            match sync() {
+                                Ok(()) => r,
+                                Err(e) => crate::admin::AdminReply {
+                                    ok: false,
+                                    message: format!(
+                                        "{}\ndone here, but {e}: it is copied once the standby works again",
+                                        r.message
+                                    ),
+                                    output: r.output,
+                                },
+                            }
+                        }
+                    };
                     log(&format!(
                         "admin {}: {}",
                         if r.ok { "done" } else { "REFUSED" },
@@ -749,8 +943,8 @@ fn writer(mut store: Store, jobs: mpsc::Receiver<Work>, cfg: IngestConfig, log: 
                     let _ = reply.send(r);
                 }
                 Work::Call(f) => {
-                    since += commit(&mut store, &mut pending, &log);
-                    f(&mut store);
+                    since += commit(&mut store, &mut pending, &sync, &log);
+                    f(&mut store, &sync);
                 }
                 Work::Event(j) => {
                     if pending.is_empty() && store.begin_batch().is_err() {
@@ -786,6 +980,8 @@ fn writer(mut store: Store, jobs: mpsc::Receiver<Work>, cfg: IngestConfig, log: 
                             "{} lines on this connection were rejected (--max-rejects)",
                             cfg.max_rejects
                         ))
+                    } else if let Some(e) = fenced() {
+                        Err(format!("{e}; send again later"))
                     } else if low {
                         Err("the server's disk is nearly full".to_string())
                     } else {
@@ -806,7 +1002,7 @@ fn writer(mut store: Store, jobs: mpsc::Receiver<Work>, cfg: IngestConfig, log: 
                 }
             }
         }
-        since += commit(&mut store, &mut pending, &log);
+        since += commit(&mut store, &mut pending, &sync, &log);
         if checkpoint_due(&cfg, since, last_cp.elapsed(), closing) {
             match store.checkpoint() {
                 Ok(c) => log(&format!(
@@ -818,6 +1014,12 @@ fn writer(mut store: Store, jobs: mpsc::Receiver<Work>, cfg: IngestConfig, log: 
             since = 0;
             last_cp = Instant::now();
         }
+        if idle {
+            let _ = sync();
+        }
+        for n in notes() {
+            log(&n);
+        }
         if closing {
             return;
         }
@@ -828,19 +1030,34 @@ fn writer(mut store: Store, jobs: mpsc::Receiver<Work>, cfg: IngestConfig, log: 
 /// nothing of it is kept and every sender is told to send again (an
 /// "error" answer); the store is opened again from its files. Returns how
 /// many events were accepted.
-fn commit(store: &mut Store, pending: &mut Pending, log: &impl Fn(&str)) -> u64 {
+fn commit(
+    store: &mut Store,
+    pending: &mut Pending,
+    copy: &dyn Fn() -> Result<(), String>,
+    log: &impl Fn(&str),
+) -> u64 {
     if pending.is_empty() {
         return 0;
     }
     let done = store.commit_batch();
+    // the standby has them before anyone is told
+    let copied = match &done {
+        Ok(()) => copy(),
+        Err(_) => Ok(()),
+    };
     let mut accepted = 0;
     for (reply, out, grown, conn) in pending.drain(..) {
-        let (out, grown) = match &done {
-            Ok(()) => (out, grown),
-            Err(e) => {
+        let (out, grown) = match (&done, &copied) {
+            (Ok(()), Ok(())) => (out, grown),
+            (Err(e), _) => {
                 conn.failed.store(true, Ordering::SeqCst);
                 (Err(e.clone()), 0)
             }
+            (Ok(()), Err(e)) if out.is_ok() => {
+                conn.failed.store(true, Ordering::SeqCst);
+                (Err(format!("stored here, but {e}: send again")), grown)
+            }
+            (Ok(()), Err(_)) => (out, grown),
         };
         match &out {
             Ok(Outcome::Accepted { .. }) => accepted += 1,
@@ -848,7 +1065,8 @@ fn commit(store: &mut Store, pending: &mut Pending, log: &impl Fn(&str)) -> u64 
                 if done.is_ok()
                     && !e.contains("disk is nearly full")
                     && !e.contains("an earlier line on this connection")
-                    && !e.contains("--max-rejects") =>
+                    && !e.contains("--max-rejects")
+                    && !e.contains("to the standby") =>
             {
                 log(&format!("STORAGE ERROR: {e}"))
             }
@@ -1770,9 +1988,19 @@ pub fn serve_with(
         std::thread::spawn(move || admin_loop(admin, jobs, move |m| log(m)));
     }
     {
+        let mirror = cfg
+            .standby
+            .as_ref()
+            .map(|t| crate::standby::Mirror::new(store.dir(), t.connect()));
+        if let Some(t) = &cfg.standby {
+            log(&format!(
+                "copying to the standby {} ({}) before answering",
+                t.addr, t.name
+            ));
+        }
         let cfg = cfg.clone();
         let log = log.clone();
-        std::thread::spawn(move || writer(store, jrx, cfg, move |m| log(m)));
+        std::thread::spawn(move || writer(store, jrx, cfg, mirror, move |m| log(m)));
     }
     // last: whoever waits for this may use the admin socket too
     if let Some(r) = ready {
@@ -1852,6 +2080,82 @@ fn admin_loop(
             }
         });
     }
+}
+
+/// Serve as the standby of `primary` (see [`crate::standby`]): over TLS 1.3,
+/// to a client certificate from the CA for that name. A new connection
+/// from it takes over from the one before (a primary started again).
+/// The TLS files are read again for each connection. Runs until the
+/// listener fails; sends the bound address on `ready`.
+pub fn serve_standby(
+    standby: crate::standby::Standby,
+    listen: &str,
+    files: &TlsFiles,
+    primary: &str,
+    ready: Option<mpsc::Sender<SocketAddr>>,
+    log: impl Fn(&str) + Send + Sync + 'static,
+) -> Result<(), String> {
+    load_server_tls(files)?;
+    let listener = TcpListener::bind(listen).map_err(|e| format!("{listen}: {e}"))?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    log(&format!(
+        "standby of {primary} in {}, on {addr} (TLS 1.3, client certificates required)",
+        standby.dir().display()
+    ));
+    if let Some(r) = ready {
+        let _ = r.send(addr);
+    }
+    let log: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(log);
+    let standby = Arc::new(Mutex::new(standby));
+    // the connection being served, cut when another one is
+    let current: Arc<Mutex<Option<TcpStream>>> = Arc::default();
+    for stream in listener.incoming() {
+        let Ok(tcp) = stream else { continue };
+        let Ok(peer) = tcp.peer_addr() else { continue };
+        let (files, primary, log) = (files.clone(), primary.to_string(), log.clone());
+        let (standby, current) = (standby.clone(), current.clone());
+        std::thread::spawn(move || {
+            let said = |m: &str| log(&format!("{peer}: {m}"));
+            let r = (|| -> Result<(), String> {
+                let tls = load_server_tls(&files)?;
+                tcp.set_read_timeout(Some(Duration::from_secs(10)))
+                    .map_err(|e| e.to_string())?;
+                let handle = tcp.try_clone().map_err(|e| e.to_string())?;
+                let conn = ServerConnection::new(tls.config.clone()).map_err(|e| e.to_string())?;
+                let mut s = StreamOwned::new(conn, tcp);
+                while s.conn.is_handshaking() {
+                    s.conn
+                        .complete_io(&mut s.sock)
+                        .map_err(|e| format!("handshake: {e}"))?;
+                }
+                let names = match s.conn.peer_certificates().and_then(|c| c.first()) {
+                    Some(leaf) => cert_names(leaf)?,
+                    None => return Err("no client certificate".into()),
+                };
+                if !names.split(',').any(|n| n == primary) {
+                    return Err(format!("{names} is not the primary ({primary}): refused"));
+                }
+                if let Some(old) = current
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .replace(handle)
+                {
+                    let _ = old.shutdown(std::net::Shutdown::Both);
+                }
+                // the primary sends when its store changes, however long
+                // that takes
+                s.sock.set_read_timeout(None).map_err(|e| e.to_string())?;
+                said(&format!("connected: {names}"));
+                let mut sb = standby.lock().unwrap_or_else(PoisonError::into_inner);
+                sb.serve(&mut s)
+            })();
+            match r {
+                Ok(()) => said("closed"),
+                Err(e) => said(&e),
+            }
+        });
+    }
+    Ok(())
 }
 
 // --------------------------------- client ---------------------------------
@@ -2747,7 +3051,7 @@ mod tests {
         let first = job(0, 10, &b);
         let big = job(1, 60_000, &a);
         let st = Store::open(&d, true).unwrap();
-        let w = std::thread::spawn(move || writer(st, rx, cfg, |_: &str| {}));
+        let w = std::thread::spawn(move || writer(st, rx, cfg, None, |_: &str| {}));
         assert_eq!(first.recv().unwrap().0.result, "error");
         assert_eq!(big.recv().unwrap().0.result, "error");
         assert!(
@@ -2820,7 +3124,7 @@ mod tests {
     ) -> Vec<String> {
         let (tx, rx) = mpsc::channel();
         let st = Store::open(d, true).unwrap();
-        let w = std::thread::spawn(move || writer(st, rx, cfg, |_: &str| {}));
+        let w = std::thread::spawn(move || writer(st, rx, cfg, None, |_: &str| {}));
         let mut out = Vec::new();
         for (line, conn) in todo {
             let (rtx, rrx) = mpsc::channel();
@@ -2868,6 +3172,197 @@ mod tests {
         })
         .unwrap();
         assert_eq!(rejected, 3, "two of a's, one of b's");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A test standby's ends of the connections to it, and how many were
+    /// asked for.
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct Links {
+        open: Vec<std::os::unix::net::UnixStream>,
+        tries: usize,
+    }
+
+    #[cfg(unix)]
+    type Ends = Arc<Mutex<Links>>;
+
+    /// Connections to a standby in `dir`, while `on`; the standby's ends
+    /// of them in `ends`.
+    #[cfg(unix)]
+    fn standby_link(dir: &Path, on: &Arc<AtomicBool>, ends: &Ends) -> crate::standby::Connect {
+        let sb = Arc::new(Mutex::new(crate::standby::Standby::open(dir).unwrap()));
+        let (on, ends) = (on.clone(), ends.clone());
+        Box::new(move || {
+            ends.lock().unwrap().tries += 1;
+            if !on.load(Ordering::SeqCst) {
+                return Err("the standby is away".into());
+            }
+            let (a, mut b) = std::os::unix::net::UnixStream::pair().map_err(|e| e.to_string())?;
+            ends.lock().unwrap().open.push(b.try_clone().unwrap());
+            let sb = sb.clone();
+            std::thread::spawn(move || {
+                let _ = sb.lock().unwrap().serve(&mut b);
+            });
+            Ok(Box::new(a) as Box<dyn crate::standby::Conn>)
+        })
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn nothing_is_answered_or_signed_before_the_standby_has_it() {
+        let d = crate::fsutil::test_dir("net-standby");
+        let (primary, standby) = (d.join("primary"), d.join("standby"));
+        Store::init(&primary).unwrap();
+        let on = Arc::new(AtomicBool::new(false));
+        let ends = Ends::default();
+        let mirror = crate::standby::Mirror::new(&primary, standby_link(&standby, &on, &ends));
+        // the standby goes away, its connections with it
+        let away = || {
+            on.store(false, Ordering::SeqCst);
+            for c in ends.lock().unwrap().open.drain(..) {
+                let _ = c.shutdown(std::net::Shutdown::Both);
+            }
+        };
+        let back = || {
+            on.store(true, Ordering::SeqCst);
+            std::thread::sleep(COPY_RETRY + Duration::from_millis(300));
+        };
+        let far = rcgen::date_time_ymd(2100, 1, 1);
+        let peer = Arc::new(chain_valid_until(far, far).1.remove(0));
+        let cfg = IngestConfig {
+            require_auth: false,
+            checkpoint_every: 0,
+            checkpoint_interval: Duration::ZERO,
+            ..IngestConfig::default()
+        };
+        let logged: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (tx, rx) = mpsc::channel();
+        let st = Store::open(&primary, true).unwrap();
+        let w = {
+            let logged = logged.clone();
+            std::thread::spawn(move || {
+                writer(st, rx, cfg, Some(mirror), move |m: &str| {
+                    logged.lock().unwrap().push(m.to_string())
+                })
+            })
+        };
+        let event = |seq: u64| {
+            let (rtx, rrx) = mpsc::channel();
+            let line = format!(
+                "{{\"version\":1,\"tenant_id\":\"acme\",\"host_id\":\"web-1\",\"seq_no\":{seq},\
+                 \"agent_time\":1,\"type\":\"log.line\",\"severity\":\"info\",\"payload\":\"x\"}}"
+            );
+            tx.send(Work::Event(Job {
+                line,
+                peer: peer.clone(),
+                reply: rtx,
+                conn: Arc::default(),
+            }))
+            .unwrap();
+            rrx.recv().unwrap().0
+        };
+        let admin_checkpoint = || {
+            let (rtx, rrx) = mpsc::channel();
+            tx.send(Work::Admin(crate::admin::AdminRequest::Checkpoint {}, rtx))
+                .unwrap();
+            rrx.recv().unwrap()
+        };
+        let read = |dir: &Path, f: &str| std::fs::read(dir.join(f)).unwrap_or_default();
+        // the standby is away: nothing is taken, nothing signed
+        let r = event(0);
+        assert_eq!(r.result, "error");
+        assert!(r.reason.unwrap().contains("standby"));
+        assert!(!String::from_utf8_lossy(&read(&primary, "events.jsonl")).contains("web-1"));
+        let a = admin_checkpoint();
+        assert!(!a.ok, "{}", a.message);
+        assert!(read(&primary, "checkpoints.jsonl").is_empty());
+        let token = || {
+            let (rtx, rrx) = mpsc::channel();
+            let req = crate::admin::AdminRequest::JoinToken {
+                tenant: "acme".into(),
+                host: "web-9".into(),
+                minutes: 10,
+            };
+            tx.send(Work::Admin(req, rtx)).unwrap();
+            rrx.recv().unwrap()
+        };
+        let tokens = |d: &Path| d.join(crate::enroll::TOKENS_FILE).exists();
+        let a = token();
+        assert!(!a.ok && a.message.starts_with("refused"), "{}", a.message);
+        assert!(!tokens(&primary), "not done");
+        // tried again at most once a second, however much arrives
+        let tries = ends.lock().unwrap().tries;
+        for n in 0..20 {
+            assert_eq!(event(n).result, "error");
+        }
+        assert!(ends.lock().unwrap().tries <= tries + 1);
+        // back: once it has caught up, events are answered, and each is on
+        // the standby when it is
+        back();
+        assert_eq!(event(0).result, "accepted");
+        assert!(String::from_utf8_lossy(&read(&standby, "events.jsonl")).contains("web-1"));
+        let a = admin_checkpoint();
+        assert!(a.ok, "{}", a.message);
+        assert!(!read(&standby, "checkpoints.jsonl").is_empty());
+        assert_eq!(
+            read(&standby, "checkpoints.jsonl"),
+            read(&primary, "checkpoints.jsonl")
+        );
+        // gone while a checkpoint is signed: it is not written here
+        let had = read(&primary, "checkpoints.jsonl");
+        away();
+        let a = admin_checkpoint();
+        assert!(!a.ok, "{}", a.message);
+        assert_eq!(read(&primary, "checkpoints.jsonl"), had);
+        // gone unseen, then an admin command: done here, not answered so
+        back();
+        away();
+        let a = token();
+        assert!(!a.ok && a.message.contains("done here"), "{}", a.message);
+        assert!(tokens(&primary) && !tokens(&standby));
+        // gone while a batch is stored: stored here, but not answered so
+        back();
+        away();
+        let r = event(1);
+        assert_eq!(r.result, "error");
+        assert!(r.reason.unwrap().contains("stored here"));
+        let seq1 = "\"seq_no\":1,";
+        assert!(String::from_utf8_lossy(&read(&primary, "events.jsonl")).contains(seq1));
+        assert!(!String::from_utf8_lossy(&read(&standby, "events.jsonl")).contains(seq1));
+        back();
+        assert_eq!(event(1).result, "already_logged");
+        assert!(String::from_utf8_lossy(&read(&standby, "events.jsonl")).contains(seq1));
+        // what other programs write in the store is copied too
+        std::fs::write(primary.join("cosigs.jsonl"), b"{}\n").unwrap();
+        std::thread::sleep(COPY_RETRY * 2);
+        assert_eq!(read(&standby, "cosigs.jsonl"), b"{}\n");
+        // other work on the store (a join): answered once the standby has it
+        let wrote = |name: &'static str| {
+            on_store(&tx, move |s: &mut Store| {
+                std::fs::write(s.dir().join(name), b"{}").unwrap()
+            })
+        };
+        wrote("joined.json").unwrap();
+        assert!(standby.join("joined.json").exists());
+        // gone unseen (nothing to copy, so nothing was sent): done here, but
+        // not answered as done
+        away();
+        assert!(wrote("unanswered.json").is_err());
+        assert!(primary.join("unanswered.json").exists());
+        assert!(!standby.join("unanswered.json").exists());
+        // known to be gone: not done at all
+        assert!(wrote("refused.json").is_err());
+        assert!(!primary.join("refused.json").exists(), "not done");
+        // tried again while it is away, but said once
+        std::thread::sleep(COPY_RETRY * 3);
+        drop(tx);
+        w.join().unwrap();
+        let logged = logged.lock().unwrap();
+        let count = |what: &str| logged.iter().filter(|l| l.contains(what)).count();
+        // once each time it goes, and comes back
+        assert_eq!(count("STANDBY COPY FAILED"), 5, "{logged:?}");
+        assert_eq!(count("copied again"), 4, "{logged:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
