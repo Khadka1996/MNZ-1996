@@ -46,6 +46,8 @@ pub const NONCE_LEN: usize = 24;
 const DOMAIN_AAD: &[u8] = b"MNZ-1996/sealed-record/v1\0";
 const KEY_EXT: &str = "key";
 const TOMBSTONE_EXT: &str = "erased";
+/// a key file being made
+const PART_EXT: &str = "key.tmp";
 
 /// Encrypt `msg` with XChaCha20-Poly1305 (`aad` authenticated, not
 /// encrypted). Returns the ciphertext and its 16-byte tag.
@@ -161,6 +163,11 @@ impl Vault {
 
     /// Key `id`, if the vault has it.
     fn load(&self, id: &str) -> Result<Option<Zeroizing<[u8; 32]>>, String> {
+        // erased, perhaps by another process: a copy held here goes too
+        if self.is_erased(id) {
+            self.cache().remove(id);
+            return Ok(None);
+        }
         if let Some(k) = self.cache().get(id) {
             return Ok(Some(k.clone()));
         }
@@ -226,7 +233,14 @@ impl Vault {
             key: to_hex(&k[..]),
         };
         let text = Zeroizing::new(serde_json::to_string(&f).map_err(|e| e.to_string())?);
-        create_secret(&self.file(&id, KEY_EXT), text.as_bytes())?;
+        // whole or not at all: written aside, then linked into place (never
+        // over another file); what a crash left aside holds a key: wiped
+        let (path, part) = (self.file(&id, KEY_EXT), self.file(&id, PART_EXT));
+        wipe(&part)?;
+        create_secret(&part, text.as_bytes())?;
+        fs::hard_link(&part, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+        fs::remove_file(&part).map_err(|e| format!("{}: {e}", part.display()))?;
+        sync_parent(&path);
         self.cache().insert(id.clone(), k.clone());
         Ok((id, k))
     }
@@ -302,6 +316,9 @@ impl Vault {
                 continue;
             }
             match ext {
+                // erased: what is left of its file (written over, a crash
+                // before it went) is no key
+                KEY_EXT if self.is_erased(id) => {}
                 KEY_EXT => {
                     let path = ent.path();
                     let text = read_secret(&path)?;
@@ -529,6 +546,51 @@ mod tests {
         let mut env = envelope(&signed).unwrap();
         env.epoch = Some(1);
         assert!(v.open(&with(&env)).is_err());
+    }
+
+    #[test]
+    fn a_key_erased_by_another_reader_or_half_written_is_not_used() {
+        let d = test_dir("sealed-stale");
+        let (a, b) = (Vault::new(&d), Vault::new(&d));
+        let e = ev("web-1", 7, T, "x");
+        let s = stored(&e, a.seal(&e, None).unwrap());
+        assert!(matches!(b.open(&s).unwrap(), Opened::Open { .. }));
+        // erased through another reader (another process): this one, which
+        // holds the key, opens nothing any more
+        let id = envelope(&s.payload).unwrap().key;
+        a.erase(std::slice::from_ref(&id)).unwrap();
+        assert_eq!(
+            b.open(&s).unwrap(),
+            Opened::NoKey {
+                key: id.clone(),
+                erased: true
+            }
+        );
+        // a key file cut short by a crash while it was made is not the key:
+        // the one made next replaces it
+        let e2 = ev("web-1", 8, T + DAY, "y");
+        let id2 = key_id("acme", "web-1", (T + DAY) / DAY);
+        let part = d.join(VAULT).join(format!("{id2}.key.tmp"));
+        fs::write(&part, b"{\"tenant\":\"acme\",\"ho").unwrap();
+        let side = d.join("side");
+        fs::hard_link(&part, &side).unwrap();
+        let s2 = stored(&e2, a.seal(&e2, None).unwrap());
+        assert!(matches!(
+            Vault::new(&d).open(&s2).unwrap(),
+            Opened::Open { .. }
+        ));
+        assert!(!part.exists());
+        assert!(fs::read(&side).unwrap().iter().all(|&x| x == 0));
+        // a key written over but not yet removed (its tombstone made): the
+        // vault's list skips it, and erasing again finishes it
+        let key = d.join(VAULT).join(format!("{id2}.key"));
+        fs::write(d.join(VAULT).join(format!("{id2}.erased")), b"").unwrap();
+        fs::write(&key, [0u8; 10]).unwrap();
+        let (keys, erased) = a.keys().unwrap();
+        assert!(keys.iter().all(|k| k.id != id2));
+        assert!(erased.contains(&id2));
+        a.erase(std::slice::from_ref(&id2)).unwrap();
+        assert!(!key.exists());
     }
 
     #[test]

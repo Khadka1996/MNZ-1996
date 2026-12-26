@@ -351,6 +351,9 @@ reference litewitness (`shield/interop/c2sp-interop.sh`).
 | Seal again under an erased key (the clock set back) | **Refused**, nothing written (`an_erased_day_cannot_be_read_and_the_log_still_proves_it`) |
 | Send an erased event again | **Refused** as a replay: nothing can tell it is the same |
 | Lose a key without erasing it, or leave a tombstone the log has no erasure for | **Reported** by `verify-store`; readers stop at the event (`a_sealed_event_changed_or_its_key_lost_is_found`) |
+| Touch a honeytoken in an event of a store that seals | **Found** as before: decoys are matched against the opened payload; after the day is erased, the log's alert still counts it (`a_decoy_in_a_sealed_event_is_still_found`) |
+| Erase a key while another process (a long-running `export-otlp`) holds it in memory | **Not used again**: a key is checked against its tombstone before it is used (`a_key_erased_by_another_reader_or_half_written_is_not_used`) |
+| Crash while a key file is made, or after it was written over but before it was removed | **Recovered**: a key is made aside and linked into place, a part left over is written over; a written-over file next to its tombstone is skipped and removed when the store is opened to write (same test; `an_erasure_cut_short_is_finished_on_opening`) |
 | Crash between logging an erasure and destroying the key | **Finished** when the store is opened to write; reported until then (`an_erasure_cut_short_is_finished_on_opening`) |
 | Log an erasure that names another host's key, or a day not before its date | **Refused** when the log is read (`an_erasure_must_name_keys_of_its_host_and_days`) |
 | Wycheproof XChaCha20-Poly1305 (315 cases: changed tags and texts, wrong nonce sizes) | **All as published**: valid ones seal to the exact bytes and open, invalid ones do not open (`wycheproof_xchacha20_poly1305`) |

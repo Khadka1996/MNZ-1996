@@ -2853,16 +2853,29 @@ impl Store {
                 })
                 .events += 1;
         };
-        self.for_each_event(|i, e| {
+        // events whose key is erased: their payload is gone, so a touch in
+        // one is known only from the alert the log holds for it
+        let mut erased = std::collections::BTreeSet::new();
+        self.events_opened(0, usize::MAX, |i, e, p| {
             if e.tenant_id == LEDGER_ID {
                 if e.event_type == EV_DECOY_TOUCHED {
                     if let Ok(p) = serde_json::from_str::<DecoyTouchedPayload>(&e.payload) {
-                        if !self.decoys.iter().any(|(_, d)| d.id == p.decoy) {
-                            let name = format!("{} (not watched any more)", p.decoy);
-                            add(&p.decoy, name, &p.tenant, &p.host, p.event);
+                        match self.decoys.iter().find(|(_, d)| d.id == p.decoy) {
+                            None => {
+                                let name = format!("{} (not watched any more)", p.decoy);
+                                add(&p.decoy, name, &p.tenant, &p.host, p.event);
+                            }
+                            Some((_, d)) if erased.contains(&p.event) => {
+                                add(&d.id, d.to_string(), &p.tenant, &p.host, p.event);
+                            }
+                            Some(_) => {}
                         }
                     }
                 }
+                return;
+            }
+            if let Payload::Erased { .. } = p {
+                erased.insert(i);
                 return;
             }
             let forms = decoy::forms(&e.payload);
@@ -3238,13 +3251,9 @@ impl Store {
     /// Destroy the keys whose erasure is logged and that are still there
     /// (a crash came between).
     fn finish_erasures(&mut self) -> Result<(), String> {
-        let (keys, _) = self.vault.keys()?;
-        let left: Vec<String> = keys
-            .into_iter()
-            .map(|k| k.id)
-            .filter(|id| self.tracker.erased.contains_key(id))
-            .collect();
-        self.vault.erase(&left)
+        // from the log's list, without reading what is left of the files
+        let ids: Vec<String> = self.tracker.erased.keys().cloned().collect();
+        self.vault.erase(&ids)
     }
 
     /// For tests: log events at time `t` from now on.
@@ -8026,6 +8035,68 @@ mod tests {
                 .iter()
                 .all(|w| !w.contains("still there")));
             assert!(holds(&d, "secret").is_empty());
+            drop(s);
+            // a crash after the key file was written over, before it went:
+            // zeros where the key was, its tombstone beside it
+            let mut s = Store::open(&d, true).unwrap();
+            s.set_clock(20_001 * DAY);
+            s.submit(&plain(1, "secret two"), false).unwrap();
+            let (keys, _) = s.vault.keys().unwrap();
+            let id = keys[0].id.clone();
+            let p = ErasedPayload {
+                tenant: "t".into(),
+                host: "h".into(),
+                before: date_of(20_002),
+                keys: vec![ErasedKey {
+                    id: id.clone(),
+                    day: 20_001,
+                }],
+            };
+            s.append_ledger_event(EV_ERASED, "warn", &serde_json::to_string(&p).unwrap())
+                .unwrap();
+            drop(s);
+            let vault = d.join(crate::sealed::VAULT);
+            let key = vault.join(format!("{id}.key"));
+            let len = std::fs::metadata(&key).unwrap().len() as usize;
+            std::fs::write(&key, vec![0u8; len]).unwrap();
+            std::fs::write(vault.join(format!("{id}.erased")), b"").unwrap();
+            let s = Store::open(&d, true).unwrap();
+            assert!(!key.exists());
+            assert!(s.verify().problems.is_empty(), "{:?}", s.verify());
+        }
+
+        #[test]
+        fn a_decoy_in_a_sealed_event_is_still_found() {
+            let d = tmpdir("sealed-decoy");
+            Store::init(&d).unwrap();
+            let mut s = Store::open(&d, true).unwrap();
+            let s0 = [5u8; 32];
+            s.register_host("acme", "web-1", &to_hex(&agent_public_key(&s0)))
+                .unwrap();
+            s.seal_records().unwrap();
+            let (decoy, _) = s
+                .new_decoy(Kind::ApiKey, "wiki", Some("bait-000001"))
+                .unwrap();
+            let day = 20_000u64;
+            s.set_clock(day * DAY + 100);
+            let l = signed_line(&s0, 0, 0, "log.line", "GET /?k=bait-000001");
+            // the event goes here; the log's alert about it after it
+            let at = s.size() as usize;
+            assert_eq!(s.submit(&l, true).unwrap(), Outcome::Accepted { gap: None });
+            assert_eq!(s.take_alerts().len(), 1);
+            let touched = |s: &Store| {
+                s.decoy_touches()
+                    .unwrap()
+                    .iter()
+                    .map(|t| (t.decoy.clone(), t.host_id.clone(), t.events, t.first))
+                    .collect::<Vec<_>>()
+            };
+            let want = vec![(decoy.to_string(), "web-1".to_string(), 1, at)];
+            assert_eq!(touched(&s), want);
+            // its key erased, the touch is still known from the log's alert
+            s.set_clock((day + 1) * DAY + 100);
+            s.erase("acme", "web-1", &date_of(day + 1)).unwrap();
+            assert_eq!(touched(&s), want);
         }
 
         #[test]
