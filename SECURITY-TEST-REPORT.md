@@ -378,6 +378,16 @@ reference litewitness (`shield/interop/c2sp-interop.sh`).
 | Store a cosignature whose ML-DSA half another key signed, or change it in the store | **Refused** by `add-cosig`; **reported** by `verify-store` (`a_hybrid_cosignature_is_checked_whole`) |
 | Use an agent's ML-DSA signature as a witness's, or the other way round | **Fails**: own domain tags and context strings (`frozen_hybrid_vectors_still_hold`, `a_witness_countersigns_with_ml_dsa_44_beside_ed25519`) |
 | A change to the signed bytes, a tag or a context string | **Caught** by frozen vectors (`shield/testvectors/mnz-hybrid`, checksum in CI) |
+| An approved hybrid host registration, then the same host registered with the ML-DSA-44 half dropped or replaced | **Refused**: an approval covers both halves of the key, and an Ed25519-only approval does not cover an added ML-DSA-44 half (`an_approved_registration_covers_both_halves_of_a_hybrid_key`) |
+| A witness's hybrid cosignature stored first with its ML-DSA-44 half stripped | **The whole cosignature is still stored** beside it; bundles count the witness once (`a_bare_copy_does_not_keep_out_the_whole_hybrid_cosignature`) |
+
+### 2m. A copied agent state after the next key change
+
+| Attack or failure | Outcome |
+|---|---|
+| Copy the agent's state file, let the real agent change its key, then sign with the copy | **Refused**: each new seed mixes in 32 fresh random bytes, so the copy's next key differs from the real one; its announcement and every later event are refused (`a_copied_state_signs_nothing_after_the_next_key`) |
+| Sign with the copy before the real agent's next key change | **Accepted** as the current epoch, as before: a known limit; `revoke-host` ends it |
+| A step that ignores the fresh bytes or the old seed | **Caught**: the step depends on both (`a_fresh_ratchet_step_depends_on_its_randomness`); 4 mutants caught |
 
 ## 3. Bugs found and fixed
 
@@ -436,6 +446,8 @@ Every fix ships with a regression test, so it cannot silently come back.
 | 49 | Medium | **`approve` printed what a file said unescaped:** names and text with terminal escapes or text-direction characters could make the screen show something other than what was signed. Everything shown is escaped and invalid names are refused | Automated security review of the feature | Fixed |
 | 50 | Low | **`approve` signed without asking:** it now asks on a terminal and otherwise needs `--yes`; `show` prints a proposal without signing | Automated security review of the feature | Fixed |
 | 51 | Medium | **Error messages were not escaped:** a refused proposal's error repeated the bad name or file name as it was, terminal escapes included, and zero-width and other invisible characters were not escaped at all. A list of characters to escape would always miss some: `mnz-ledger` (what `show` and `approve` print, and every error) and the OTLP configuration errors now show only visible ASCII as it is and write everything else as `\u{..}` | Automated security review of the fixes | Fixed |
+| 52 | Medium | **Approvals checked only the Ed25519 half of a host key:** with a roster, an approved registration of an `ED25519+MLDSA44` key could never be logged, and an approval of an Ed25519-only key also let the host be registered with an ML-DSA-44 half nobody approved. Both halves are now compared | Automated security review of the commit, then a test | Fixed |
+| 53 | Low | **A stripped cosignature kept the whole one out:** the store kept one cosignature per witness and checkpoint, so a copy of a hybrid cosignature without its ML-DSA-44 half, added first, kept out the full one, and a verifier that pins the witness's ML-DSA-44 key could not count it. Only `mnz-ledger add-cosig` (the operator) adds cosignatures. A cosignature is now a duplicate only with the same ML-DSA-44 half | Automated security review of the commit, then a test | Fixed |
 
 ## 4. OWASP-style API checklist (shieldfy/API-Security-Checklist)
 

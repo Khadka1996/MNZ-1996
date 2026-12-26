@@ -665,10 +665,16 @@ mnz-agent run --state s.json --syslog-udp 127.0.0.1:5514 --syslog-tcp 127.0.0.1:
   cut, never the JSON around them.
 
 - **Forward-secure epoch keys:** every N events (`--epoch-events`, default
-  1000) the seed is ratcheted (`SHA3(SHIELD-v1-RATCHET ‖ seed)`), the old seed
-  is overwritten, and the new public key is announced in an `agent.key`
-  event signed by the old key. Stealing today's seed does not let an attacker
-  sign as an earlier epoch.
+  1000) the seed is ratcheted with 32 fresh random bytes
+  (`SHA3(SHIELD-v1-RATCHET-FRESH ‖ seed ‖ fresh)`), the old seed is
+  overwritten, and the new public key is announced in an `agent.key` event
+  signed by the old key. Stealing today's seed does not let an attacker sign
+  as an earlier epoch. Because the next seed is not derived from the current
+  one alone, a copied state file does not follow the agent's next key: once
+  the real agent announces it, the copy's own announcement and everything
+  signed after it are refused (`a_copied_state_signs_nothing_after_the_next_key`).
+  Until that announcement the copy signs as the current epoch, so revoke a
+  host whose seed may have been copied.
 - **Persist, then send:** sequence number and file offset are saved
   (atomic rename) before an event is emitted, so a crash can only produce a
   visible gap, never a silent duplicate.
@@ -1373,6 +1379,8 @@ networks. That is an operational step; the protocol is ready for it.
   with `zeroize`, but intermediate copies (JSON parsing, inside the crypto
   libraries) are not guaranteed to be. Copies of an overwritten seed can also
   survive on disk blocks or in backups; forward security assumes they do not.
+  A stolen agent seed stays useful only until the agent's next key change
+  (or `revoke-host`), not for later epochs.
   Agent seeds can be sealed by a TPM (`--tpm`, see above), tested against
   swtpm only.
 - **Gossip:** `mnz-gossip` moves heads and proofs over mutual TLS, but

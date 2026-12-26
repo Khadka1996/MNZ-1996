@@ -1610,6 +1610,17 @@ pub fn ratchet_seed(seed: &[u8; 32]) -> [u8; 32] {
     sha3(&[DOMAIN_RATCHET, seed])
 }
 
+const DOMAIN_RATCHET_FRESH: &[u8] = b"SHIELD-v1-RATCHET-FRESH";
+
+/// The step to the next epoch's seed with 32 fresh random bytes mixed in
+/// (what `mnz-agent` does). One-way like [`ratchet_seed`]: the new seed
+/// tells nothing of the old one. And unlike it, the old seed alone does not
+/// give the new one, so a copy of an agent's state stops working at the
+/// agent's next key.
+pub fn ratchet_seed_fresh(seed: &[u8; 32], fresh: &[u8; 32]) -> [u8; 32] {
+    sha3(&[DOMAIN_RATCHET_FRESH, seed, fresh])
+}
+
 /// The Ed25519 public key for an epoch seed.
 pub fn agent_public_key(seed: &[u8; 32]) -> [u8; 32] {
     SigningKey::from_bytes(seed).verifying_key().to_bytes()
@@ -1731,6 +1742,17 @@ mod tests {
     /// building blocks in field order. An independent reader recovers every
     /// field, for every combination of text lengths 0 to 2 in the five
     /// event fields (243) and algorithm names of 0 to 40 bytes.
+    #[test]
+    fn a_fresh_ratchet_step_depends_on_its_randomness() {
+        let s = [3u8; 32];
+        let a = ratchet_seed_fresh(&s, &[1; 32]);
+        assert_eq!(a, ratchet_seed_fresh(&s, &[1; 32]));
+        assert_ne!(a, ratchet_seed_fresh(&s, &[2; 32]));
+        assert_ne!(a, ratchet_seed_fresh(&[4; 32], &[1; 32]));
+        assert_ne!(a, ratchet_seed(&s));
+        assert_ne!(a, s);
+    }
+
     #[test]
     fn a_witness_countersigns_with_ml_dsa_44_beside_ed25519() {
         let led = led_of((0..5).map(|i| ev(i, "t", "info", "p")).collect());

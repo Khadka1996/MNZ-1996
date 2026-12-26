@@ -3,10 +3,13 @@
 //! The agent turns log lines into signed [`Submission`]s:
 //!
 //! * **forward-secure epoch keys**: every `epoch_events` events the seed is
-//!   ratcheted (`ratchet_seed`) and the old seed is overwritten on disk. The
-//!   new public key is announced in an `agent.key` event signed by the old
-//!   key, so the ledger follows the chain from the enrolled key. Someone who
-//!   steals the current seed cannot sign as an earlier epoch;
+//!   ratcheted (`ratchet_seed_fresh`) and the old seed is overwritten on
+//!   disk. The new public key is announced in an `agent.key` event signed by
+//!   the old key, so the ledger follows the chain from the enrolled key.
+//!   Someone who steals the current seed cannot sign as an earlier epoch;
+//!   and since fresh randomness goes into every new seed, nor as a later
+//!   one once the agent has moved on (a copied state file stops working at
+//!   the agent's next key);
 //! * **persist, then send**: the state (next sequence number, file offset) is
 //!   saved before an event is emitted. A crash can lose at most the event in
 //!   flight, and the loss shows up in the ledger as a sequence gap; it can
@@ -35,7 +38,7 @@ use crate::fsutil::{atomic_write, create_secret, now_secs, random32, read_secret
 use crate::store::{AgentKeyPayload, Submission, WireAuth, MAX_PAYLOAD};
 use crate::tpm::{self, Sealed};
 use crate::{
-    agent_mldsa44_public_key, agent_public_key, agent_sign, agent_sign_mldsa44, ratchet_seed,
+    agent_mldsa44_public_key, agent_public_key, agent_sign, agent_sign_mldsa44, ratchet_seed_fresh,
     Event, AGENT_KEY_EVENT,
 };
 
@@ -168,7 +171,7 @@ impl Agent {
 
     /// [`Agent::init`] for an agent that signs with ML-DSA-44 too, from its
     /// first event (sealed by the TPM if `tpm` says so, as in
-    /// [`Agent::init_sealed`]). Returns the key to enrol, `ED25519+MLDSA44`.
+    /// [`Agent::init_sealed`]). Returns `ED25519+MLDSA44`, what to enrol.
     pub fn init_hybrid(
         path: &Path,
         tenant: &str,
@@ -430,7 +433,8 @@ impl Agent {
     /// Move to the next epoch key. Returns the announcement (signed by the
     /// old key). The old seed is gone from memory and disk afterwards.
     pub fn rotate(&mut self) -> Result<String, String> {
-        let next = Zeroizing::new(ratchet_seed(&self.seed));
+        // fresh randomness: a copy of this state cannot follow to the next key
+        let next = Zeroizing::new(ratchet_seed_fresh(&self.seed, &*random32()?));
         let next_epoch = self.epoch.checked_add(1).ok_or("epoch exhausted")?;
         let payload = serde_json::to_string(&AgentKeyPayload {
             epoch: next_epoch,
@@ -649,6 +653,47 @@ mod tests {
     fn mldsa_of(line: &str) -> Option<String> {
         let v: serde_json::Value = serde_json::from_str(line).unwrap();
         v["auth"]["mldsa44"].as_str().map(String::from)
+    }
+
+    /// Someone copies an agent's state file (a backup, a disk image). Once
+    /// the real agent has moved to its next key, the copy signs nothing:
+    /// fresh randomness goes into every new seed, so the copy's next key is
+    /// another one.
+    #[test]
+    fn a_copied_state_signs_nothing_after_the_next_key() {
+        let base = crate::fsutil::test_dir("agent-copied");
+        let (st, store) = (base.join("agent.json"), base.join("store"));
+        let pk = Agent::init(&st, "acme", "web-1").unwrap();
+        Store::init(&store).unwrap();
+        let mut s = Store::open(&store, true).unwrap();
+        s.register_host("acme", "web-1", &to_hex(&pk)).unwrap();
+        let mut a = Agent::open(&st).unwrap();
+        ship(&mut s, a.event("log.line", "info", "a", 1, 2).unwrap());
+        ship(&mut s, a.event("log.line", "info", "b", 1, 2).unwrap());
+        // the copy, taken before the third event moves the agent to epoch 1
+        let stolen = base.join("stolen.json");
+        std::fs::copy(&st, &stolen).unwrap();
+        let l = ship(&mut s, a.event("log.line", "info", "c", 1, 2).unwrap());
+        assert_eq!((l.len(), a.epoch), (2, 1));
+        // the thief's copy makes the same step: its own announcement and
+        // event (numbers already taken), then a number still free
+        let mut t = Agent::open(&stolen).unwrap();
+        for l in t.event("log.line", "info", "forged", 1, 2).unwrap() {
+            let o = s.submit(&l, true).unwrap();
+            assert!(!matches!(o, Outcome::Accepted { .. }), "{o:?}");
+        }
+        assert_eq!(t.epoch, 1);
+        assert_ne!(t.public_key(), a.public_key());
+        let l = t.event("log.line", "info", "forged", 1, 2).unwrap();
+        match s.submit(&l[0], true).unwrap() {
+            Outcome::Rejected(r) => assert!(r.contains("does not verify"), "{r}"),
+            other => panic!("a copied seed still signs: {other:?}"),
+        }
+        // and the real agent goes on
+        ship(&mut s, a.event("log.line", "info", "d", 1, 2).unwrap());
+        s.checkpoint().unwrap();
+        assert!(s.verify().problems.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

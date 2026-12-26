@@ -1,0 +1,5 @@
+# Findings gitleaks reports that are not secrets, one fingerprint each.
+# Commit 78ff599: doc comments ("the key to pin, `ED25519+MLDSA44`") that
+# the generic-api-key rule reads as a key. The wording was changed after.
+78ff599a75648c94b9c04fe580a47da00595182f:shield/ledger-rs/src/agent.rs:generic-api-key:171
+78ff599a75648c94b9c04fe580a47da00595182f:shield/ledger-rs/src/bundle.rs:generic-api-key:1865

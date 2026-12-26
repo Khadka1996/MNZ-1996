@@ -808,6 +808,12 @@ fn own_event(req: &AdminRequest) -> Option<&'static str> {
     }
 }
 
+/// The key a host registration logged, as [`host_key`] reads it.
+fn logged_key(p: &HostRegisteredPayload) -> Result<([u8; 32], Option<String>), String> {
+    let ml = p.mldsa44.as_deref().map(mldsa44_hex).transpose()?;
+    Ok((hash32(&p.ed25519)?, ml))
+}
+
 /// Is `e` what `req` asked for?
 fn does(req: &AdminRequest, e: &Event) -> bool {
     match req {
@@ -816,7 +822,7 @@ fn does(req: &AdminRequest, e: &Event) -> bool {
                 e.event_type == EV_HOST_REGISTERED
                     && p.tenant == *tenant
                     && p.host == *host
-                    && matches!((hash32(&p.ed25519), hash32(key)), (Ok(x), Ok(y)) if x == y)
+                    && logged_key(&p).is_ok_and(|k| host_key(key) == Ok(k))
             })
         }
         AdminRequest::RevokeHost {
@@ -1357,6 +1363,17 @@ fn mldsa44_hex(hex: &str) -> Result<String, String> {
     crate::approval::mldsa44_key(hex)
         .map(|k| to_hex(&k))
         .map_err(|e| format!("ML-DSA-44 key: {e}"))
+}
+
+/// An agent key as `mnz-agent pubkey` prints it, `ED25519HEX` or
+/// `ED25519HEX+MLDSA44HEX`: the Ed25519 key and the ML-DSA-44 half in
+/// lowercase hex.
+fn host_key(key: &str) -> Result<([u8; 32], Option<String>), String> {
+    let (ed, ml) = match key.split_once('+') {
+        Some((ed, ml)) => (ed, Some(mldsa44_hex(ml)?)),
+        None => (key, None),
+    };
+    Ok((hash32(ed)?, ml))
 }
 
 fn parse_key_payload(payload: &str, current_epoch: u64) -> Result<[u8; 32], String> {
@@ -3050,11 +3067,7 @@ impl Store {
     pub fn register_host(&mut self, tenant: &str, host: &str, key: &str) -> Result<(), String> {
         check_id("tenant", tenant)?;
         check_id("host", host)?;
-        let (ed25519_hex, mldsa44) = match key.split_once('+') {
-            Some((ed, ml)) => (ed, Some(mldsa44_hex(ml)?)),
-            None => (key, None),
-        };
-        let pk = hash32(ed25519_hex)?;
+        let (pk, mldsa44) = host_key(key)?;
         parse_key_payload(
             &serde_json::json!({ "epoch": 1, "ed25519": to_hex(&pk) }).to_string(),
             0,
@@ -3772,10 +3785,23 @@ impl Store {
         if !c.cosignature.verifies(&cp) {
             return Err("witness cosignature does not verify for that checkpoint".into());
         }
-        let key = c.cosignature.witness_key.to_ascii_lowercase();
-        if self.cosigs.iter().any(|x| {
-            x.counter == c.counter && x.cosignature.witness_key.to_ascii_lowercase() == key
-        }) {
+        // the same signer is the same Ed25519 key with the same ML-DSA-44
+        // half (or none): a copy with its ML-DSA half stripped, stored
+        // first, does not keep the whole cosignature out
+        let signer = |w: &WireCosignature| {
+            (
+                w.witness_key.to_ascii_lowercase(),
+                w.mldsa44
+                    .as_ref()
+                    .map(|m| m.public_key.to_ascii_lowercase()),
+            )
+        };
+        let key = signer(&c.cosignature);
+        if self
+            .cosigs
+            .iter()
+            .any(|x| x.counter == c.counter && signer(&x.cosignature) == key)
+        {
             return Ok(false);
         }
         let line = serde_json::to_string(&c).map_err(|e| e.to_string())?;
@@ -7483,6 +7509,39 @@ mod tests {
         }
 
         #[test]
+        fn an_approved_registration_covers_both_halves_of_a_hybrid_key() {
+            let (_d, mut s, a, _) = with_roster("roster-hybrid");
+            let ml = |n: u8| to_hex(&crate::agent_mldsa44_public_key(&[n; 32]));
+            let reg = |host: &str, key: &str| AdminRequest::RegisterHost {
+                tenant: "acme".into(),
+                host: host.into(),
+                key: key.into(),
+            };
+            let ed = agent_key(1);
+            let both = format!("{ed}+{}", ml(1));
+            s.approve_admin(&signed(&s, &[&a], reg("web-1", &both)))
+                .unwrap();
+            let n = s.ledger.size();
+            // its ML-DSA-44 half dropped or replaced: not what was approved
+            assert!(s.register_host("acme", "web-1", &ed).is_err());
+            assert!(s
+                .register_host("acme", "web-1", &format!("{ed}+{}", ml(2)))
+                .is_err());
+            assert_eq!(s.ledger.size(), n);
+            s.register_host("acme", "web-1", &both.to_uppercase())
+                .unwrap();
+            // an Ed25519-only approval does not cover an added ML-DSA-44 half
+            let ed = agent_key(2);
+            s.approve_admin(&signed(&s, &[&a], reg("web-2", &ed)))
+                .unwrap();
+            assert!(s
+                .register_host("acme", "web-2", &format!("{ed}+{}", ml(2)))
+                .is_err());
+            s.register_host("acme", "web-2", &ed).unwrap();
+            assert!(s.verify().problems.is_empty(), "{:?}", s.verify().problems);
+        }
+
+        #[test]
         fn a_roster_written_by_hand_for_another_log_is_reported() {
             let d = tmpdir("roster-other-log");
             Store::init(&d).unwrap();
@@ -7911,6 +7970,40 @@ mod tests {
             let _ = std::fs::remove_file(d.join(Store::REPLAYED));
             let r = Store::open(&d, false).unwrap().verify();
             assert!(r.problems.is_empty(), "{r:?}");
+        }
+
+        #[test]
+        fn a_bare_copy_does_not_keep_out_the_whole_hybrid_cosignature() {
+            let d = tmpdir("hybrid-cosig-bare");
+            Store::init(&d).unwrap();
+            let mut s = Store::open(&d, true).unwrap();
+            let k = [5u8; 32];
+            s.register_host("acme", "web-1", &to_hex(&agent_public_key(&k)))
+                .unwrap();
+            s.submit(&line(&k, None, 0, 0, "x", "a"), true).unwrap();
+            s.checkpoint().unwrap();
+            let cp = s.checkpoints()[0].checkpoint.to_checkpoint().unwrap();
+            let w = [1u8; 32];
+            let whole = StoredCosig {
+                counter: 1,
+                cosignature: WireCosignature {
+                    witness_key: to_hex(&agent_public_key(&w)),
+                    signature: to_hex(&crate::witness_sign(&w, &cp)),
+                    mldsa44: Some(crate::bundle::WireMlDsa {
+                        public_key: to_hex(&crate::witness_mldsa44_public_key(&w)),
+                        signature: to_hex(&crate::witness_sign_mldsa44(&w, &cp).unwrap()),
+                    }),
+                },
+            };
+            // its ML-DSA half stripped and stored first
+            let mut bare = whole.clone();
+            bare.cosignature.mldsa44 = None;
+            assert!(s.add_cosig(bare.clone()).unwrap());
+            assert!(s.add_cosig(whole.clone()).unwrap());
+            assert!(!s.add_cosig(whole).unwrap());
+            assert!(!s.add_cosig(bare).unwrap());
+            assert_eq!(s.cosigs.len(), 2);
+            assert!(s.verify().problems.is_empty());
         }
 
         #[test]

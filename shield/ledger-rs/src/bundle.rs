@@ -1862,7 +1862,7 @@ mod tests {
     }
 
     /// A hybrid cosignature from witness `seed` (ML-DSA seed `ml`); returns
-    /// the key to pin, `ED25519+MLDSA44`.
+    /// `ED25519+MLDSA44`, what to pin.
     fn cosign_hybrid(b: &mut Bundle, seed: u8, ml: u8) -> String {
         let ed = cosign(b, seed);
         let cp = b.checkpoint.to_checkpoint().unwrap();

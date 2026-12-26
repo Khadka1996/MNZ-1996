@@ -16,8 +16,8 @@ use fips204::{ml_dsa_44, ml_dsa_65};
 use mnz1996_ledger::bundle::to_hex;
 use mnz1996_ledger::keys::parse_seed;
 use mnz1996_ledger::{
-    agent_public_key, agent_sign, ratchet_seed, Checkpoint, Event, HybridCheckpointSigner,
-    ALG_HYBRID_ED25519_MLDSA65,
+    agent_public_key, agent_sign, ratchet_seed, ratchet_seed_fresh, Checkpoint, Event,
+    HybridCheckpointSigner, ALG_HYBRID_ED25519_MLDSA65,
 };
 
 /// An ordinary secret, for the class whose secret never changes.
@@ -98,9 +98,11 @@ fn own_seed_to_hex(runner: &mut CtRunner, rng: &mut BenchRng) {
     fixed_vs_random(runner, rng, 200_000, [0; 32], |s| s, |s| to_hex(s));
 }
 
-/// The agent's step to its next key.
+/// The agent's step to its next key (its fresh bytes are not the secret
+/// here: the old seed is).
 fn own_ratchet(runner: &mut CtRunner, rng: &mut BenchRng) {
-    fixed_vs_random(runner, rng, 200_000, [0; 32], |s| s, ratchet_seed);
+    let step = |s: &[u8; 32]| ratchet_seed_fresh(s, &[7; 32]);
+    fixed_vs_random(runner, rng, 200_000, [0; 32], |s| s, step);
 }
 
 // ----------------------------- signing keys -----------------------------
