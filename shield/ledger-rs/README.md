@@ -350,17 +350,20 @@ A trust policy (`deny_unknown_fields`, like the bundle):
 
 Only `log_keys` is required (for a hybrid log, both halves). Rather than
 write one by hand, make it from the log keys you were given (what
-`mnz-ledger init` printed) and the witnesses you require:
+`mnz-ledger init` or `mnz-ledger pubkey` printed) and the witnesses you
+require:
 
 ```bash
 mnz-verify trust --log-keys log-keys.json --witness W1 --witness W2 --witness W3 \
   --threshold 2 --require-inclusion > trust.json
 ```
 
-It checks the keys' sizes and key ID, and refuses a log's keys from after a
-key rotation (pin the first ones: `mnz-verify` follows the rotations from
-them), a witness given twice, and a threshold that is not from 1 to the
-number of witnesses. Add `previous` and `tsa` (from `mnz-anchor pin`) by
+It checks the keys' sizes and key ID, and refuses a witness given twice and a
+threshold that is not from 1 to the number of witnesses. After a key
+rotation, pin the current keys (re-pin) or older ones (`mnz-verify` follows
+the rotations from them); with older keys, require witnesses, which catch a
+rival rotation signed with a stolen retired key. Without a witness it warns:
+such a policy cannot catch a log rewritten and signed with its own key. Add `previous` and `tsa` (from `mnz-anchor pin`) by
 hand, or with `verify`'s `--trusted-previous` and `--trusted-tsa-roots`.
 
 The report names what was established, each one separately:

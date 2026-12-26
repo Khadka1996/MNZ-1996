@@ -434,12 +434,13 @@ An auditor's policy decides what counts, so a wrong one fails open. `mnz-verify 
 
 | Mistake or attack | Outcome |
 |---|---|
-| The log's keys from after a key rotation (`key_id` is not `first_key_id`) | **Refused**: pin the first keys, from which `mnz-verify` follows the rotations |
+| The log's current keys after a key rotation (re-pinning) | **Accepted**: re-pinning keeps a stolen retired key from showing a rival chain to an auditor who requires no witnesses |
+| A policy with no witness | **Made, with a warning** that it cannot catch a log rewritten and signed with its own key, nor a rival rotation from a stolen retired key |
 | A `key_id` that is not the one of the keys, an Ed25519 key that is not 32 bytes, an ML-DSA-65 key of the wrong size or missing, not JSON | **Refused** |
 | A witness given twice (in another case, or once with its ML-DSA-44 half), a witness key of the wrong size or not hex | **Refused** |
 | Several witnesses and no threshold, a threshold of 0 or above the number of witnesses, a threshold without witnesses | **Refused** |
 | The policy made, used on a real log with its witness | **Verified**; requiring a second witness that never saw the log, **not verified** (`a_policy_from_trust_verifies_a_real_log_with_its_witness`) |
-| A check that is dropped or loosened | **Caught**: 13 mutants caught |
+| A check that is dropped or loosened | **Caught**: 14 mutants caught |
 
 ## 3. Bugs found and fixed
 
@@ -507,6 +508,7 @@ Every fix ships with a regression test, so it cannot silently come back.
 | 58 | Low | **The evidence window used the TSA certificate's expiry only:** a CRL issued after an intermediate above it expired (which may leave the intermediate off) still counted as evidence. The window now ends when the first certificate of the chain expires | Automated security review of the commit, then a test | Fixed |
 | 59 | Medium | **`fetch --fetch-crls` could be sent to any address:** before it was pushed, it took CRL addresses from every certificate in the token. That set is not signed, so anyone between a plain-HTTP TSA and the log could add a certificate naming an internal address, and `fetch` would request it. Addresses now come only from the certificates the token verified with (the signer's and its path's intermediates) | Automated security review of the change, then a test | Fixed |
 | 60 | Medium | **`fetch` with CRLs could pass over missing or bad evidence:** found after the first push of `fetch`. A plain `fetch` had stored an anchor without CRLs; a later `fetch --fetch-crls` or `--crl` saw it, said "already anchored" and exited 0, so no evidence was stored, and a given CRL that revokes the TSA went unchecked. With CRLs asked for, an anchor now counts only if it verifies with them, required | Automated security review of the pushed commit, then a test | Fixed |
+| 61 | Medium | **`mnz-verify trust` refused the safer pin after a key rotation:** before release, it refused a rotated log's current keys and told the auditor to pin the first keys instead. KEY-MANAGEMENT.md advises the opposite for an auditor without witnesses (re-pin, so a stolen retired key cannot show a rival chain). The current keys are now accepted, and a policy without witnesses comes with a warning of what it cannot catch | Automated security review of the pushed commit, then a test | Fixed |
 
 ## 4. OWASP-style API checklist (shieldfy/API-Security-Checklist)
 

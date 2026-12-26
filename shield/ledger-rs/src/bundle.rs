@@ -1228,11 +1228,12 @@ pub fn sample_trust_policy() -> TrustPolicy {
 /// An auditor's trust policy, made from the log keys they were given and
 /// the witnesses they chose, so that nobody writes one by hand.
 ///
-/// `log_keys` is the JSON `mnz-ledger init` printed (or `mnz-ledger
-/// pubkey` before any key rotation): its `log_keys` are pinned. After a
-/// rotation `mnz-verify` follows the log from its first keys, so the keys
-/// of a rotated log (`key_id` other than `first_key_id`) are refused. A
-/// `key_id` given must be the one of the keys. Each witness is an Ed25519
+/// `log_keys` is the JSON `mnz-ledger init` or `mnz-ledger pubkey`
+/// printed: its `log_keys` are pinned, and a `key_id` given must be the one
+/// of those keys. After a key rotation either may be pinned: `mnz-verify`
+/// follows the rotations from older keys, and pinning the current ones
+/// (re-pinning) keeps a stolen retired key from showing a rival chain to an
+/// auditor who requires no witnesses (KEY-MANAGEMENT.md). Each witness is an Ed25519
 /// key (hex), or `ED25519+MLDSA44` for one that signs with both; at least
 /// `threshold` of them must have cosigned (1..=n; with one witness, 1 when
 /// not given).
@@ -1265,16 +1266,6 @@ pub fn trust_policy_for(
         ));
     }
     let id = |name: &str| v.get(name).and_then(|k| k.as_str()).map(str::to_lowercase);
-    if let (Some(now), Some(first)) = (id("key_id"), id("first_key_id")) {
-        if now != first {
-            return Err(
-                "these are the log's keys after a key rotation: pin its first keys, \
-                        the JSON `mnz-ledger init` printed (mnz-verify follows the rotations \
-                        from them)"
-                    .into(),
-            );
-        }
-    }
     if let Some(now) = id("key_id") {
         if now != to_hex(&crate::key_id(ALG_HYBRID_ED25519_MLDSA65, &ed, &ml)) {
             return Err("the key ID given is not the one of these keys".into());
@@ -2207,18 +2198,23 @@ mod tests {
     }
 
     #[test]
-    fn a_policy_is_not_made_from_wrong_or_rotated_keys() {
+    fn a_policy_is_not_made_from_wrong_keys() {
         let id = sample_key_id();
         let other = "ab".repeat(32);
         let bad = |j: &str, want: &str| {
             let e = trust_policy_for(j, &[], None, false).unwrap_err();
             assert!(e.contains(want), "{want}: {e}");
         };
-        // after a rotation: the current keys are not the ones to pin
-        bad(
-            &init_json(Some(other.clone()), Some(id.clone())),
-            "first keys",
-        );
+        // after a rotation the current keys may be pinned (re-pinning, as
+        // KEY-MANAGEMENT.md advises): they are the keys the key ID names
+        let t = trust_policy_for(
+            &init_json(Some(id.clone()), Some(other.clone())),
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(t.log_keys, sample_trust_policy().log_keys);
         // a key ID that is not the keys'
         bad(&init_json(Some(other.clone()), Some(other)), "key ID");
         let mut p = sample_trust_policy().log_keys;

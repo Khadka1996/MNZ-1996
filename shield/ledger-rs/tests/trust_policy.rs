@@ -106,9 +106,19 @@ fn a_policy_from_trust_verifies_a_real_log_with_its_witness() {
         std::fs::write(&f, policy).unwrap();
         run(VERIFY, &["verify", s(&bundle), "--trust", s(&f)], None)
     };
+    // no witness: a valid policy, with a warning of what it cannot catch
+    let o = trust(&[]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("no witness"));
+    assert!(verify(&o.stdout).status.success());
     // the witness that cosigned, an inclusion proof required: verified
     let o = trust(&["--witness", wkey, "--require-inclusion"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        o.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
     let p: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(p["require_inclusion"], true);
     assert_eq!(p["witnesses"]["keys"][0], wkey);

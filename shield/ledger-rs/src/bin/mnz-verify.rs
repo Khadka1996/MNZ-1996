@@ -212,7 +212,17 @@ fn trust(args: &[OsString]) {
     let text = read_input(OsStr::new(&path))
         .unwrap_or_else(|e| usage(&format!("cannot read {path}: {e}")));
     match mnz1996_ledger::bundle::trust_policy_for(&text, &witnesses, threshold, inclusion) {
-        Ok(p) => println!("{}", p.to_json()),
+        Ok(p) => {
+            if p.witnesses.is_none() {
+                eprintln!(
+                    "mnz-verify trust: warning: no witness required. Without one, this policy \
+                     cannot catch a log rewritten and signed with its own key, nor (if these are \
+                     keys from before a rotation) a rival rotation signed with a stolen retired \
+                     key. Add --witness, or re-pin after each rotation (KEY-MANAGEMENT.md)."
+                );
+            }
+            println!("{}", p.to_json());
+        }
         Err(e) => usage(&e),
     }
 }
