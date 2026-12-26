@@ -1233,6 +1233,33 @@ for another checkpoint, an unpinned TSA, a certificate without the
 timeStamping usage or for TLS only, an expired TSA certificate, and a
 non-TSTInfo content are all refused.
 
+#### Revoked TSA certificates (CRLs)
+
+A TSA certificate can be revoked, for example after its key leaked. Give
+the CRL of the certificate's issuer (fetched from the CRL distribution
+point in the TSA's certificate) with the reply, or later:
+
+```bash
+mnz-anchor add --store log/ --tsa-root tsa-root.pem --crl issuer.crl r.tsr
+mnz-anchor add-crl --store log/ --tsa-root tsa-root.pem --counter 7 issuer.crl
+mnz-anchor pin --tsa-root tsa-root.pem --require-crl   # {"roots": [...], "require_crl": true}
+```
+
+The CRL (PEM or DER) is checked with the token and stored beside it, and
+bundles carry it. An auditor may add CRLs it fetched itself (`"crls"` in
+its pinned `tsa`).
+
+| Case | Result |
+|---|---|
+| A CRL from the issuer lists the TSA certificate | the token is refused, required or not, also beside a clean list. Conservative: RFC 3161 keeps tokens made before a revocation valid unless the key was compromised, which a CRL does not reliably say |
+| `require_crl`, and a CRL from the issuer, issued from the stamp until the certificate expired, does not list it | counted |
+| `require_crl`, and no such CRL: none, only older ones, only ones issued after the certificate expired (a CA may leave expired certificates off), or only another issuer's | not counted |
+| A CRL in the issuer's name with a bad signature, or not a CRL | the token is refused |
+| Another issuer's CRL | says nothing; ignored |
+
+OCSP is not used; a CRL older than its next update is still read (what
+counts is when it was issued, not whether it is current).
+
 ### C2SP interop: signed notes, cosignatures, tiles
 
 Besides its own format, a log can publish in the open transparency-log

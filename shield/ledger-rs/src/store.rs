@@ -357,6 +357,9 @@ pub struct StoredCosig {
 pub struct StoredAnchor {
     pub counter: u64,
     pub token: String,
+    /// CRLs (DER, hex) kept with it as revocation evidence
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crls: Vec<String>,
 }
 
 /// `keys.json`. Version 1: both halves are seeds. Version 2: the Ed25519
@@ -3244,6 +3247,11 @@ impl Store {
         )
     }
 
+    /// Every timestamp anchor stored, in the order added.
+    pub fn anchors(&self) -> &[StoredAnchor] {
+        &self.anchors
+    }
+
     pub fn checkpoints(&self) -> &[StoredCheckpoint] {
         &self.checkpoints
     }
@@ -3759,6 +3767,7 @@ impl Store {
                 .filter(|a| a.counter == sc.checkpoint.counter)
                 .map(|a| WireAnchor {
                     token: a.token.clone(),
+                    crls: a.crls.clone(),
                 })
                 .collect(),
         })
@@ -3822,9 +3831,15 @@ impl Store {
             return Err(format!("no checkpoint with counter {}", a.counter));
         }
         let token = to_hex(&from_hex(&a.token)?);
+        let crls = a
+            .crls
+            .iter()
+            .map(|c| from_hex(c).map(|c| to_hex(&c)))
+            .collect::<Result<Vec<_>, _>>()?;
         let a = StoredAnchor {
             counter: a.counter,
             token,
+            crls,
         };
         if self.anchors.contains(&a) {
             return Ok(false);
@@ -4941,6 +4956,7 @@ mod tests {
         let a = |counter: u64, token: &str| StoredAnchor {
             counter,
             token: token.into(),
+            crls: Vec::new(),
         };
         // no checkpoint 3 (two others exist): refused, nothing stored
         let e = s.add_anchor(a(3, "3000")).unwrap_err();

@@ -450,6 +450,10 @@ impl TrustPolicy {
 #[serde(deny_unknown_fields)]
 pub struct WireAnchor {
     pub token: String,
+    /// CRLs (DER, hex) from the TSA certificate's issuer: evidence that it
+    /// was not revoked when stamped (see `anchor::verify_token_with_crls`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crls: Vec<String>,
 }
 
 /// TSA root certificates (DER, hex) an auditor trusts for anchors.
@@ -457,6 +461,14 @@ pub struct WireAnchor {
 #[serde(deny_unknown_fields)]
 pub struct WireTrustedTsa {
     pub roots: Vec<String>,
+    /// count an anchor only with a CRL from the TSA certificate's issuer,
+    /// issued from its stamp until the certificate expired, that does not
+    /// list it
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_crl: bool,
+    /// CRLs (DER, hex) the auditor got itself, applied beside a bundle's
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crls: Vec<String>,
 }
 
 /// A checkpoint may claim a time at most this much later than the TSA's
@@ -895,7 +907,22 @@ fn check_anchors(b: &Bundle, t: &TrustPolicy, cp: &Checkpoint, r: &mut VerifyRep
         };
         let mut earliest: Option<u64> = None;
         for a in &b.anchors {
-            match from_hex(&a.token).and_then(|t| crate::anchor::verify_token(&t, cp, &roots)) {
+            let checked = (|| {
+                let crls = a
+                    .crls
+                    .iter()
+                    .chain(&pinned.crls)
+                    .map(|h| from_hex(h))
+                    .collect::<Result<Vec<_>, _>>()?;
+                crate::anchor::verify_token_with_crls(
+                    &from_hex(&a.token)?,
+                    cp,
+                    &roots,
+                    &crls,
+                    pinned.require_crl,
+                )
+            })();
+            match checked {
                 Ok(s) => {
                     r.notes
                         .push(format!("anchored by {} at {}", s.tsa, s.gen_time));
@@ -1395,6 +1422,7 @@ mod tests {
         let mut p = pol();
         p.tsa = Some(WireTrustedTsa {
             roots: vec!["00".into()],
+            ..WireTrustedTsa::default()
         });
         assert!(!verify_bundle(&b, &p).overall_ok, "no anchor");
         // a malformed recorded head fails closed
@@ -1425,9 +1453,13 @@ mod tests {
         for roots in [vec!["00".to_string()], vec![]] {
             let mut b = sample_bundle(false);
             let mut p = pol();
-            p.tsa = Some(WireTrustedTsa { roots });
+            p.tsa = Some(WireTrustedTsa {
+                roots,
+                ..WireTrustedTsa::default()
+            });
             b.anchors = vec![WireAnchor {
                 token: "3000".into(),
+                crls: Vec::new(),
             }];
             let r = verify_bundle(&b, &p);
             assert!(!r.overall_ok && r.anchor_ok == Some(false), "{r:?}");
@@ -1442,7 +1474,10 @@ mod tests {
         }
         // anchors without a pinned TSA are only noted
         let mut b = sample_bundle(false);
-        b.anchors = vec![WireAnchor { token: "00".into() }];
+        b.anchors = vec![WireAnchor {
+            token: "00".into(),
+            crls: Vec::new(),
+        }];
         let r = v(&b);
         assert!(r.overall_ok && r.anchor_ok.is_none(), "{r:?}");
         assert!(r.notes.iter().any(|n| n.contains("no TSA root pinned")));

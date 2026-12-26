@@ -9,7 +9,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use mnz1996_ledger::anchor::{imprint, pem_certs, request, token_from_response, verify_token};
+use mnz1996_ledger::anchor::{
+    imprint, pem_certs, request, token_from_response, verify_token, verify_token_with_crls, MAX_CRL,
+};
 use mnz1996_ledger::{Checkpoint, ALG_HYBRID_ED25519_MLDSA65};
 
 fn openssl(dir: &Path, args: &[&str]) {
@@ -74,6 +76,8 @@ impl Tsa {
         };
         let run = |v: Vec<String>| openssl(&dir, &v.iter().map(String::as_str).collect::<Vec<_>>());
         run(newkey("ca-key.pem"));
+        // a "-twin" has its own key and folder, and the same CA name
+        let root = format!("/CN=Test TSA Root {}", name.trim_end_matches("-twin"));
         openssl(
             &dir,
             &[
@@ -83,7 +87,7 @@ impl Tsa {
                 "-key",
                 "ca-key.pem",
                 "-subj",
-                "/CN=Test TSA Root",
+                &root,
                 "-days",
                 "30",
                 "-out",
@@ -259,6 +263,55 @@ impl Tsa {
     fn roots(&self) -> Vec<Vec<u8>> {
         pem_certs(&self.root_pem).unwrap()
     }
+
+    /// A CRL from this TSA's root CA, as DER and the PEM file it is in: the
+    /// TSA certificate revoked (from now on) or not, issued now or at
+    /// `last_update`.
+    fn crl(&self, revoke: bool, last_update: Option<&str>) -> (Vec<u8>, PathBuf) {
+        let d = self.dir.display();
+        if !self.dir.join("index.txt").exists() {
+            fs::write(
+                self.dir.join("ca.cnf"),
+                format!(
+                    "[ca]\ndefault_ca = c\n[c]\ndatabase = {d}/index.txt\n\
+                     crlnumber = {d}/crlnumber\ndefault_md = sha256\ndefault_crl_days = 30\n\
+                     certificate = {d}/ca.pem\nprivate_key = {d}/ca-key.pem\n"
+                ),
+            )
+            .unwrap();
+            fs::write(self.dir.join("index.txt"), "").unwrap();
+            fs::write(self.dir.join("crlnumber"), "01\n").unwrap();
+        }
+        if revoke {
+            openssl(
+                &self.dir,
+                &[
+                    "ca",
+                    "-config",
+                    "ca.cnf",
+                    "-revoke",
+                    "tsa.pem",
+                    "-crl_reason",
+                    "keyCompromise",
+                ],
+            );
+        }
+        let n = fs::read_to_string(self.dir.join("crlnumber")).unwrap();
+        let pem = format!("crl-{}.pem", n.trim());
+        let mut a = vec!["ca", "-config", "ca.cnf", "-gencrl", "-out", &pem];
+        if let Some(t) = last_update {
+            a.extend(["-crl_lastupdate", t, "-crl_nextupdate", "29991231000000Z"]);
+        }
+        openssl(&self.dir, &a);
+        openssl(
+            &self.dir,
+            &["crl", "-in", &pem, "-outform", "DER", "-out", "crl.der"],
+        );
+        (
+            fs::read(self.dir.join("crl.der")).unwrap(),
+            self.dir.join(pem),
+        )
+    }
 }
 
 impl Drop for Tsa {
@@ -268,6 +321,65 @@ impl Drop for Tsa {
 }
 
 const TS_EKU: &str = "extendedKeyUsage=critical,timeStamping";
+
+/// CRLs from the TSA certificate's issuer: one that lists it refuses the
+/// token, and when one is required, it must be issued from the stamp until
+/// the certificate expired.
+#[test]
+fn revocation_lists_refuse_a_revoked_tsa_and_can_be_required() {
+    let tsa = Tsa::new("crl", "ec", TS_EKU, false);
+    let other = Tsa::new("crl-other", "ec", TS_EKU, false);
+    let c = cp(1);
+    let token = token_from_response(&tsa.stamp(&request(&c).unwrap(), true)).unwrap();
+    let roots = tsa.roots();
+    let check = |crls: &[Vec<u8>], req: bool| verify_token_with_crls(&token, &c, &roots, crls, req);
+    // nothing given, nothing required: as before
+    assert!(check(&[], false).is_ok());
+    let need = |r: Result<_, String>| {
+        let e = r.unwrap_err();
+        assert!(e.contains("no CRL"), "{e}");
+    };
+    need(check(&[], true));
+    // issued after the stamp, the TSA not listed: evidence it was not revoked
+    let (clean, _) = tsa.crl(false, None);
+    check(std::slice::from_ref(&clean), true).unwrap();
+    // one issued before the stamp is no evidence for it
+    let (old, _) = tsa.crl(false, Some("20200101000000Z"));
+    need(check(std::slice::from_ref(&old), true));
+    assert!(check(std::slice::from_ref(&old), false).is_ok());
+    // nor one issued after the certificate expired: a CA may leave an
+    // expired certificate off its lists, revoked or not
+    let (late, _) = tsa.crl(false, Some("20990101000000Z"));
+    need(check(std::slice::from_ref(&late), true));
+    assert!(check(std::slice::from_ref(&late), false).is_ok());
+    // another CA's list says nothing of this TSA
+    let (foreign, _) = other.crl(false, None);
+    need(check(std::slice::from_ref(&foreign), true));
+    assert!(check(std::slice::from_ref(&foreign), false).is_ok());
+    // a list in this CA's name not signed by its key is refused
+    let twin = Tsa::new("crl-twin", "ec", TS_EKU, false);
+    let (same_name, _) = twin.crl(false, None);
+    assert!(check(std::slice::from_ref(&same_name), false).is_err());
+    // this CA's list with its signature changed, or no CRL at all: refused
+    let mut forged = clean.clone();
+    let n = forged.len();
+    forged[n - 3] ^= 1;
+    assert!(check(&[forged], false).is_err());
+    assert!(check(&[vec![0x30, 0x00]], false).is_err());
+    let e = check(&[vec![0x30; MAX_CRL + 1]], false).unwrap_err();
+    assert!(e.contains("larger"), "{e}");
+    // revoked: refused, required or not, and beside a clean list too
+    let (revoked, _) = tsa.crl(true, None);
+    for (crls, req) in [
+        (vec![revoked.clone()], false),
+        (vec![revoked.clone()], true),
+        (vec![clean.clone(), revoked.clone()], true),
+        (vec![revoked.clone(), clean.clone()], false),
+    ] {
+        let e = check(&crls, req).unwrap_err();
+        assert!(e.contains("revoked"), "{e}");
+    }
+}
 
 #[test]
 fn tokens_from_a_real_tsa_verify() {
@@ -795,6 +907,7 @@ fn a_log_clock_ahead_of_the_tsa_is_caught() {
             key_rotations: Vec::new(),
             anchors: vec![WireAnchor {
                 token: to_hex(&token_from_response(&reply).unwrap()),
+                crls: Vec::new(),
             }],
         }
     };
@@ -805,6 +918,7 @@ fn a_log_clock_ahead_of_the_tsa_is_caught() {
         },
         tsa: Some(WireTrustedTsa {
             roots: tsa.roots().iter().map(|r| to_hex(r)).collect(),
+            ..WireTrustedTsa::default()
         }),
         ..TrustPolicy::default()
     };
@@ -823,4 +937,153 @@ fn a_log_clock_ahead_of_the_tsa_is_caught() {
             .any(|n| n.contains("the log's clock is wrong")),
         "{r:?}"
     );
+}
+
+/// CRL evidence through the tools: stored with an anchor, carried in the
+/// bundle, required by the auditor's pin.
+#[test]
+fn anchors_carry_revocation_evidence_an_auditor_can_require() {
+    let tsa = Tsa::new("crl-e2e", "ec", TS_EKU, false);
+    let d = tsa.dir.join("log");
+    let store = d.to_str().unwrap();
+    ok(LEDGER, &["init", "--store", store]);
+    ok(LEDGER, &["checkpoint", "--store", store]);
+    let root = tsa.dir.join("ca.pem");
+    let root = root.to_str().unwrap();
+    let req = tsa.dir.join("q.tsq");
+    let reqs = req.to_str().unwrap();
+    ok(
+        ANCHOR,
+        &["request", "--store", store, "--counter", "1", "--out", reqs],
+    );
+    let reply = tsa.stamp(&fs::read(&req).unwrap(), true);
+    // a CRL from before the stamp is no evidence: refused
+    let (_, old) = tsa.crl(false, Some("20200101000000Z"));
+    let o = run(
+        ANCHOR,
+        &[
+            "add",
+            "--store",
+            store,
+            "--tsa-root",
+            root,
+            "--crl",
+            old.to_str().unwrap(),
+            "-",
+        ],
+        Some(&reply),
+    );
+    assert_eq!(
+        o.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    // stored without, then given a fresh one
+    let o = run(
+        ANCHOR,
+        &["add", "--store", store, "--tsa-root", root, "-"],
+        Some(&reply),
+    );
+    assert!(o.status.success());
+    let (_, clean) = tsa.crl(false, None);
+    let clean = clean.to_str().unwrap();
+    ok(
+        ANCHOR,
+        &[
+            "add-crl",
+            "--store",
+            store,
+            "--tsa-root",
+            root,
+            "--counter",
+            "1",
+            clean,
+        ],
+    );
+    let o = run(LEDGER, &["verify-store", "--store", store], None);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let b: serde_json::Value =
+        serde_json::from_str(&ok(LEDGER, &["prove", "--store", store, "--counter", "1"])).unwrap();
+    let with_crl: Vec<&serde_json::Value> = b["anchors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["crls"].as_array().is_some_and(|c| c.len() == 1))
+        .collect();
+    assert_eq!(with_crl.len(), 1, "{}", b["anchors"]);
+    let keys: serde_json::Value =
+        serde_json::from_str(&ok(LEDGER, &["pubkey", "--store", store])).unwrap();
+    let pin = d.with_extension("pin.json");
+    fs::write(
+        &pin,
+        ok(ANCHOR, &["pin", "--tsa-root", root, "--require-crl"]),
+    )
+    .unwrap();
+    let verify = |b: &serde_json::Value| {
+        let o = run(
+            VERIFY,
+            &[
+                "verify",
+                "-",
+                "--trusted-ed25519",
+                keys["log_keys"]["ed25519"].as_str().unwrap(),
+                "--trusted-mldsa",
+                keys["log_keys"]["mldsa"].as_str().unwrap(),
+                "--trusted-tsa-roots",
+                pin.to_str().unwrap(),
+            ],
+            Some(b.to_string().as_bytes()),
+        );
+        (
+            o.status.code(),
+            String::from_utf8_lossy(&o.stderr).to_string(),
+        )
+    };
+    let (code, out) = verify(&b);
+    assert_eq!(code, Some(0), "{out}");
+    // without its CRL, the anchor does not count where one is required
+    let mut bare = b.clone();
+    for a in bare["anchors"].as_array_mut().unwrap() {
+        a.as_object_mut().unwrap().remove("crls");
+    }
+    let (code, out) = verify(&bare);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("no CRL"), "{out}");
+    // the TSA revoked: the new list is refused by add-crl, and a bundle
+    // carrying it fails
+    let (revoked_der, revoked) = tsa.crl(true, None);
+    let o = run(
+        ANCHOR,
+        &[
+            "add-crl",
+            "--store",
+            store,
+            "--tsa-root",
+            root,
+            "--counter",
+            "1",
+            revoked.to_str().unwrap(),
+        ],
+        None,
+    );
+    let msg = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        o.status.code() == Some(1) && msg.contains("revoked"),
+        "{msg}"
+    );
+    let mut x = b.clone();
+    for a in x["anchors"].as_array_mut().unwrap() {
+        a["crls"] = serde_json::json!([hex(&revoked_der)]);
+    }
+    let (code, out) = verify(&x);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("revoked"), "{out}");
+    // or the auditor's own list, beside a bundle that carries a clean one
+    let mut p: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&pin).unwrap()).unwrap();
+    p["crls"] = serde_json::json!([hex(&revoked_der)]);
+    fs::write(&pin, p.to_string()).unwrap();
+    let (code, out) = verify(&b);
+    assert_eq!(code, Some(1), "{out}");
 }

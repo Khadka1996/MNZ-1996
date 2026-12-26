@@ -389,6 +389,18 @@ reference litewitness (`shield/interop/c2sp-interop.sh`).
 | Sign with the copy before the real agent's next key change | **Accepted** as the current epoch, as before: a known limit; `revoke-host` ends it |
 | A step that ignores the fresh bytes or the old seed | **Caught**: the step depends on both (`a_fresh_ratchet_step_depends_on_its_randomness`); 4 mutants caught |
 
+### 2n. Revoked time-stamping certificates (CRLs)
+
+CRLs made with `openssl ca -gencrl` (revocation reason keyCompromise) for a real `openssl ts` TSA.
+
+| Attack or failure | Outcome |
+|---|---|
+| A token from a TSA whose certificate the issuer's CRL lists | **Refused**, with the CRL given alone, required or not, and beside a clean CRL in either order (`revocation_lists_refuse_a_revoked_tsa_and_can_be_required`) |
+| An auditor requires revocation evidence; the bundle has none, an older CRL, a CRL issued after the TSA certificate expired, or another CA's CRL | **Not counted** |
+| A CRL with a changed signature, one in the CA's name signed by another key, garbage, or one over 1 MiB | **Refused** |
+| `mnz-anchor add --crl` / `add-crl` with a list that names the TSA certificate | **Refused**, nothing stored; a bundle made later fails an auditor who requires a CRL (`anchors_carry_revocation_evidence_an_auditor_can_require`) |
+| A check that is dropped or loosened (status, evidence window, required flag, stored and carried CRLs, CLI flags) | **Caught**: 14 mutants caught |
+
 ## 3. Bugs found and fixed
 
 Every fix ships with a regression test, so it cannot silently come back.

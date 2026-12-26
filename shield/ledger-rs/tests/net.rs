@@ -1634,7 +1634,7 @@ fn mnz_send_waits_longer_each_time_and_starts_over_after_an_answer() {
         .unwrap();
     let said = Arc::new(Mutex::new(Vec::new()));
     let (err, keep) = (child.stderr.take().unwrap(), said.clone());
-    std::thread::spawn(move || {
+    let reader = std::thread::spawn(move || {
         for l in BufReader::new(err).lines().map_while(Result::ok) {
             keep.lock().unwrap().push(l);
         }
@@ -1668,6 +1668,8 @@ fn mnz_send_waits_longer_each_time_and_starts_over_after_an_answer() {
     net.set(true);
     feeder.join().unwrap();
     let code = child.wait().unwrap().code();
+    // everything it said, its last line too (read until end of file)
+    reader.join().unwrap();
     let said = said.lock().unwrap().join("\n");
     assert_eq!(code, Some(0), "{said}");
     assert!(said.contains(", rejected 0"), "{said}");

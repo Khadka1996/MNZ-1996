@@ -16,7 +16,8 @@
 //!   --trusted-ed25519 HEX           the log's Ed25519 key
 //!   --trusted-mldsa HEX|@FILE       the log's ML-DSA-65 key (hybrid logs)
 //!   --trusted-witnesses FILE        {"keys": [HEX...], "threshold": N}
-//!   --trusted-tsa-roots FILE        {"roots": [DER HEX...]}
+//!   --trusted-tsa-roots FILE        {"roots": [DER HEX...], "require_crl": BOOL,
+//!                                    "crls": [DER HEX...]} (from mnz-anchor pin)
 //!   --trusted-previous SIZE:ROOT    the tree head this auditor recorded
 //!   --require-inclusion             the bundle must prove an event
 //!   --record FILE                   ...and it must be this record, as a SIEM
