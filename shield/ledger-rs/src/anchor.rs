@@ -17,9 +17,10 @@
 //! * the signer's certificate chains (through certificates in the token) to
 //!   a **pinned TSA root**, carries the `timeStamping` extended key usage,
 //!   and was valid at the time it stamped;
-//! * with CRLs ([`verify_token_with_crls`]): none from the certificate's
-//!   issuer lists it, and, when required, one issued from the stamp until
-//!   the certificate expired speaks for it. A listed certificate refuses every token, also ones
+//! * with CRLs ([`verify_token_with_crls`]): none lists a certificate of
+//!   the chain (the TSA's, or an intermediate CA's), and, when required,
+//!   CRLs issued from the stamp until the TSA certificate expired speak for
+//!   every one of them below the root. A listed certificate refuses every token, also ones
 //!   made before its revocation: RFC 3161 keeps those valid unless the key
 //!   was compromised, which a CRL does not reliably say. OCSP is not used.
 //!
@@ -51,8 +52,9 @@ pub const DOMAIN: &[u8] = b"SHIELD-v1-ANCHOR";
 /// Largest token accepted (a token with a short chain is a few KB).
 pub const MAX_TOKEN: usize = 64 * 1024;
 
-/// Largest CRL accepted (a TSA's CA lists few certificates).
-pub const MAX_CRL: usize = 1024 * 1024;
+/// Largest CRL accepted (a TSA's CA lists few certificates). Stored as
+/// hex beside its token, one fits a line of the store.
+pub const MAX_CRL: usize = 256 * 1024;
 
 const ID_SIGNED_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2");
 const ID_CT_TST_INFO: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.1.4");
@@ -312,10 +314,11 @@ pub fn read_crls(bytes: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     Ok(v)
 }
 
-/// [`verify_token`], with revocation: every CRL in `crls` (DER) from the
-/// TSA certificate's issuer is applied, and one that lists the certificate
-/// refuses the token; with `require_crl`, one issued from the stamp until
-/// the certificate expired must speak for it. A CRL from another issuer says nothing.
+/// [`verify_token`], with revocation: every CRL in `crls` (DER) is applied
+/// to each certificate of the chain it speaks for, and one that lists any
+/// refuses the token; with `require_crl`, CRLs issued from the stamp until
+/// the TSA certificate expired must speak for each below the root. A CRL
+/// from another issuer says nothing.
 pub fn verify_token_with_crls(
     token: &[u8],
     cp: &Checkpoint,
@@ -486,9 +489,7 @@ pub fn verify_token_with_crls(
     };
     verify(None)
         .map_err(|e| format!("the TSA certificate is not trusted for time stamping then: {e:?}"))?;
-    // one CRL at a time: webpki consults only the first that speaks for a
-    // certificate, and a later one may list it
-    // evidence is a list issued from the stamp until the certificate
+    // evidence is a list issued from the stamp until the TSA certificate
     // expired: a CA may leave an expired certificate off later lists
     let not_after = signer
         .tbs_certificate
@@ -496,7 +497,22 @@ pub fn verify_token_with_crls(
         .not_after
         .to_unix_duration()
         .as_secs();
-    let mut evidence = false;
+    fn options<'a>(
+        list: &'a [&'a webpki::CertRevocationList<'a>],
+        status: webpki::UnknownStatusPolicy,
+    ) -> Result<webpki::RevocationOptions<'a>, String> {
+        webpki::RevocationOptionsBuilder::new(list)
+            .map(|b| {
+                b.with_depth(webpki::RevocationCheckDepth::Chain)
+                    .with_status_policy(status)
+                    .with_expiration_policy(webpki::ExpirationPolicy::Ignore)
+                    .build()
+            })
+            .map_err(|_| "no CRL to apply".to_string())
+    }
+    // each CRL on its own, along the whole chain: webpki consults only the
+    // first CRL that speaks for a certificate, and a later one may list it
+    let mut in_window = Vec::new();
     for (i, der) in crls.iter().enumerate() {
         let n = i + 1;
         if der.len() > MAX_CRL {
@@ -506,29 +522,37 @@ pub fn verify_token_with_crls(
         let crl: webpki::CertRevocationList<'_> = webpki::OwnedCertRevocationList::from_der(der)
             .map_err(|e| format!("CRL {n}: {e:?}"))?
             .into();
-        let list = [&crl];
-        let rev = webpki::RevocationOptionsBuilder::new(&list)
-            .map_err(|_| format!("CRL {n}: unusable"))?
-            .with_depth(webpki::RevocationCheckDepth::EndEntity)
-            .with_status_policy(webpki::UnknownStatusPolicy::Deny)
-            .with_expiration_policy(webpki::ExpirationPolicy::Ignore)
-            .build();
-        match verify(Some(rev)) {
-            Ok(()) => evidence |= (gen_time.as_secs()..=not_after).contains(&issued),
-            // another issuer's list: nothing about this certificate
-            Err(webpki::Error::UnknownRevocationStatus) => {}
+        // a certificate it does not speak for is not its business
+        match verify(Some(options(&[&crl], webpki::UnknownStatusPolicy::Allow)?)) {
+            Ok(()) => {}
             Err(webpki::Error::CertRevoked) => {
-                return Err(format!("the TSA certificate is revoked (CRL {n})"))
+                return Err(format!(
+                    "a certificate of the TSA's chain is revoked (CRL {n})"
+                ))
             }
             Err(e) => return Err(format!("CRL {n}: {e:?}")),
         }
+        if (gen_time.as_secs()..=not_after).contains(&issued) {
+            in_window.push(crl);
+        }
     }
-    if require_crl && !evidence {
-        return Err(
-            "no CRL from the TSA certificate's issuer, issued from the stamp until the \
-             certificate expired, speaks for it (one is required)"
-                .into(),
-        );
+    // required: the CRLs issued in time speak for every certificate below
+    // the root (none lists one: that was refused above)
+    if require_crl {
+        let list: Vec<_> = in_window.iter().collect();
+        let enough = !list.is_empty()
+            && match verify(Some(options(&list, webpki::UnknownStatusPolicy::Deny)?)) {
+                Ok(()) => true,
+                Err(webpki::Error::UnknownRevocationStatus) => false,
+                Err(e) => return Err(format!("CRLs: {e:?}")),
+            };
+        if !enough {
+            return Err(
+                "no CRL, issued from the stamp until the TSA certificate expired, speaks \
+                 for every certificate of its chain below the root (one each is required)"
+                    .into(),
+            );
+        }
     }
     Ok(Stamp {
         gen_time: gen_time.as_secs(),

@@ -1251,14 +1251,21 @@ its pinned `tsa`).
 
 | Case | Result |
 |---|---|
-| A CRL from the issuer lists the TSA certificate | the token is refused, required or not, also beside a clean list. Conservative: RFC 3161 keeps tokens made before a revocation valid unless the key was compromised, which a CRL does not reliably say |
-| `require_crl`, and a CRL from the issuer, issued from the stamp until the certificate expired, does not list it | counted |
-| `require_crl`, and no such CRL: none, only older ones, only ones issued after the certificate expired (a CA may leave expired certificates off), or only another issuer's | not counted |
+| A CRL lists the TSA certificate, or an intermediate CA's above it | the token is refused, required or not, also beside a clean list. Conservative: RFC 3161 keeps tokens made before a revocation valid unless the key was compromised, which a CRL does not reliably say |
+| `require_crl`, and CRLs issued from the stamp until the TSA certificate expired speak for every certificate of its chain below the root (the TSA's and each intermediate's), listing none | counted |
+| `require_crl`, and no such CRLs: none, only older ones, only ones issued after the certificate expired (a CA may leave expired certificates off), only another issuer's, or none for an intermediate | not counted |
 | A CRL in the issuer's name with a bad signature, or not a CRL | the token is refused |
 | Another issuer's CRL | says nothing; ignored |
 
 OCSP is not used; a CRL older than its next update is still read (what
-counts is when it was issued, not whether it is current).
+counts is when it was issued, not whether it is current). A CRL shows only
+that the certificate was not revoked when the CRL was issued. Someone who
+steals the TSA's key later can backdate a token and carry an old, clean
+CRL with it. Against that, add a current CRL you fetched yourself
+(`"crls"` in the pinned `tsa`): once the certificate is listed, it refuses
+the token. `mnz-verify` says so when the evidence came only from the
+bundle. An anchor with CRLs too large for a line of the store (1 MiB) is
+refused when added; one CRL is at most 256 KiB.
 
 ### C2SP interop: signed notes, cosignatures, tiles
 
@@ -1315,11 +1322,14 @@ any C2SP witness and `mnz-witness` can cosign any C2SP log:
 # the witness (any machine): keys, the logs it accepts, then serve
 mnz-witness c2sp-init    --dir w/ --name witness.example/w > witness.vkeys
 mnz-witness c2sp-add-log --dir w/ $(mnz-ledger c2sp-vkeys --store log/)
-mnz-witness c2sp-serve   --dir w/ --listen 0.0.0.0:7380 [--prefix /PATH]
+mnz-witness c2sp-serve   --dir w/ --listen 0.0.0.0:7380 [--prefix /PATH] \
+    [--tls-cert server.pem --tls-key server-key.pem]      # HTTPS (needs the net feature)
 
 # the log: get its latest C2SP checkpoint cosigned, check it, publish it
 mnz-ledger c2sp-witness --store log/ --url http://witness.example:7380 \
     --witness-vkeys witness.vkeys > cosigned
+# or over HTTPS, checking the witness's certificate against its CA:
+#   --url https://witness.example:7380 --ca witness-ca.pem
 mnz-verify c2sp cosigned --vkey LOG-VKEY ... --vkey WITNESS-VKEY ... --quorum 2   # the log and one witness
 ```
 
@@ -1351,9 +1361,16 @@ mnz-verify c2sp cosigned --vkey LOG-VKEY ... --vkey WITNESS-VKEY ... --quorum 2 
   folding, whitespace before a header's colon, and anything but exactly
   one `Host`. Heads are capped at 8 KiB and request bodies at 64 KiB.
   Keep-alive and `Expect: 100-continue` are supported.
-- **No TLS:** plain HTTP, as litewitness uses. The client verifies every
-  cosignature, so integrity does not rest on the transport. Put a TLS
-  proxy in front if wanted.
+- **TLS (optional):** plain HTTP by default, as litewitness uses. The
+  client verifies every cosignature, so integrity does not rest on the
+  transport. With `--tls-cert/--tls-key` (both, or the witness refuses to
+  start) the witness serves TLS 1.3 only, without client certificates.
+  Then the traffic cannot be read, changed or cut on the way without the
+  client noticing. The client (`--url https://… --ca CA.pem`) checks the
+  witness's certificate against that CA only, never against system roots.
+  The TLS handshake is held to the same 10 s deadline as a request, and
+  the key file must not be readable by others. A TLS witness answers no
+  plain HTTP.
 - **Not implemented:** the optional `sign-subtree` endpoint (answered 404,
   which the spec allows).
 - **Extension lines:** a checkpoint with extension lines is refused with

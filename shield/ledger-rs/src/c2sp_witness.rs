@@ -15,7 +15,7 @@
 //! and Ed25519, for clients that do not support ML-DSA yet.
 
 use std::fs;
-use std::io::{BufReader, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -295,8 +295,25 @@ impl Service {
     fn connection(&self, s: TcpStream) {
         let _ = s.set_nodelay(true);
         let Ok(w) = s.try_clone() else { return };
-        let mut w = Timed::new(w, IO_TIMEOUT);
-        let mut r = BufReader::new(Timed::new(s, IO_TIMEOUT));
+        self.session(
+            BufReader::new(Timed::new(s, IO_TIMEOUT)),
+            Timed::new(w, IO_TIMEOUT),
+        );
+    }
+
+    /// One TLS connection: the same protocol inside TLS 1.3, the handshake
+    /// held to the same deadline as a request.
+    #[cfg(feature = "net")]
+    fn tls_connection(&self, s: TcpStream, tls: Arc<rustls::ServerConfig>) {
+        let _ = s.set_nodelay(true);
+        let Ok(conn) = rustls::ServerConnection::new(tls) else {
+            return;
+        };
+        let shared = Shared::new(rustls::StreamOwned::new(conn, Timed::new(s, IO_TIMEOUT)));
+        self.session(BufReader::new(shared.clone()), shared);
+    }
+
+    fn session<R: Read + Deadline, W: Write + Deadline>(&self, mut r: BufReader<R>, mut w: W) {
         for _ in 0..MAX_REQUESTS_PER_CONNECTION {
             r.get_mut().restart(IO_TIMEOUT);
             w.restart(IO_TIMEOUT);
@@ -339,23 +356,107 @@ impl Service {
     }
 }
 
+/// A stream whose deadline can be moved on (see [`Timed`]).
+trait Deadline {
+    fn restart(&mut self, total: Duration);
+}
+
+impl Deadline for Timed {
+    fn restart(&mut self, total: Duration) {
+        Timed::restart(self, total)
+    }
+}
+
+/// One TLS stream as a reader and a writer (a TLS connection cannot be
+/// split): each read or write borrows it in turn. Used by one thread.
+#[cfg(feature = "net")]
+#[derive(Clone)]
+struct Shared(
+    std::rc::Rc<std::cell::RefCell<rustls::StreamOwned<rustls::ServerConnection, Timed>>>,
+);
+
+#[cfg(feature = "net")]
+impl Shared {
+    fn new(s: rustls::StreamOwned<rustls::ServerConnection, Timed>) -> Shared {
+        Shared(std::rc::Rc::new(std::cell::RefCell::new(s)))
+    }
+}
+
+#[cfg(feature = "net")]
+impl Read for Shared {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().read(b)
+    }
+}
+
+#[cfg(feature = "net")]
+impl Write for Shared {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().write(b)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.borrow_mut().flush()
+    }
+}
+
+#[cfg(feature = "net")]
+impl Deadline for Shared {
+    fn restart(&mut self, total: Duration) {
+        self.0.borrow_mut().sock.restart(total)
+    }
+}
+
 /// Serve forever on `listener`, one thread per connection.
 pub fn serve(listener: TcpListener, svc: Arc<Service>) -> std::io::Result<()> {
+    serve_on(listener, svc, None)
+}
+
+/// [`serve`] over TLS 1.3 with this server certificate (no client
+/// certificates: every response is a signature clients verify; TLS keeps
+/// the traffic private and whole on the way).
+#[cfg(feature = "net")]
+pub fn serve_tls(
+    listener: TcpListener,
+    svc: Arc<Service>,
+    tls: Arc<rustls::ServerConfig>,
+) -> std::io::Result<()> {
+    serve_on(listener, svc, Some(tls))
+}
+
+#[cfg(feature = "net")]
+type Tls = Option<Arc<rustls::ServerConfig>>;
+/// Without the `net` feature there is no TLS: a value that cannot exist.
+#[cfg(not(feature = "net"))]
+#[derive(Clone)]
+enum NoTls {}
+#[cfg(not(feature = "net"))]
+type Tls = Option<NoTls>;
+
+fn serve_on(listener: TcpListener, svc: Arc<Service>, tls: Tls) -> std::io::Result<()> {
     let active = Arc::new(AtomicUsize::new(0));
     for s in listener.incoming() {
         let Ok(mut s) = s else { continue };
         if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
             active.fetch_sub(1, Ordering::SeqCst);
-            let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
-            let _ = http1::write_response(&mut s, 503, TEXT, b"busy\n", false, &[]);
-            let _ = s.flush();
+            // over TLS a plain answer means nothing to the client: just close
+            if tls.is_none() {
+                let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
+                let _ = http1::write_response(&mut s, 503, TEXT, b"busy\n", false, &[]);
+                let _ = s.flush();
+            }
             continue;
         }
-        let (svc, active) = (svc.clone(), active.clone());
+        let (svc, active, tls) = (svc.clone(), active.clone(), tls.clone());
         let spawned = std::thread::Builder::new().spawn({
             let active = active.clone();
             move || {
-                svc.connection(s);
+                match tls {
+                    #[cfg(feature = "net")]
+                    Some(cfg) => svc.tls_connection(s, cfg),
+                    #[cfg(not(feature = "net"))]
+                    Some(never) => match never {},
+                    None => svc.connection(s),
+                }
                 active.fetch_sub(1, Ordering::SeqCst);
             }
         });
@@ -380,6 +481,25 @@ pub fn submit(
     witness: &[Vkey],
     timeout: Duration,
 ) -> Result<(String, Vec<Verified>), String> {
+    submit_via(
+        &|path: &str, body: &[u8]| ep.request("POST", path, Some(body), timeout),
+        checkpoint,
+        prove,
+        witness,
+    )
+}
+
+/// A POST to a witness: path and body in, the response out.
+pub type Post<'a> = &'a dyn Fn(&str, &[u8]) -> Result<http1::Response, String>;
+
+/// [`submit`] through `post(path, body)`: plain HTTP, or HTTPS
+/// (`net::https_request`).
+pub fn submit_via(
+    post: Post<'_>,
+    checkpoint: &str,
+    prove: impl Fn(u64, u64) -> Result<Vec<Hash>, String>,
+    witness: &[Vkey],
+) -> Result<(String, Vec<Verified>), String> {
     let cp = Checkpoint::parse_text(&Note::parse(checkpoint.as_bytes())?.text)?;
     let mut old = 0u64;
     let mut proof = Vec::new();
@@ -390,7 +510,7 @@ pub fn submit(
             checkpoint: checkpoint.as_bytes().to_vec(),
         }
         .encode();
-        let r = ep.request("POST", "/add-checkpoint", Some(&body), timeout)?;
+        let r = post("/add-checkpoint", &body)?;
         match r.status {
             200 => return cosigned_note(checkpoint, &r.body, witness),
             409 => {

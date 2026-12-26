@@ -268,37 +268,49 @@ impl Tsa {
     /// TSA certificate revoked (from now on) or not, issued now or at
     /// `last_update`.
     fn crl(&self, revoke: bool, last_update: Option<&str>) -> (Vec<u8>, PathBuf) {
+        self.crl_from("ca", revoke.then_some("tsa.pem"), last_update)
+    }
+
+    /// A CRL from CA `ca` ("ca", the root, or "int", the intermediate),
+    /// with certificate file `revoke` revoked (from now on) if given.
+    fn crl_from(
+        &self,
+        ca: &str,
+        revoke: Option<&str>,
+        last_update: Option<&str>,
+    ) -> (Vec<u8>, PathBuf) {
         let d = self.dir.display();
-        if !self.dir.join("index.txt").exists() {
+        let cnf = format!("{ca}-crl.cnf");
+        if !self.dir.join(&cnf).exists() {
             fs::write(
-                self.dir.join("ca.cnf"),
+                self.dir.join(&cnf),
                 format!(
-                    "[ca]\ndefault_ca = c\n[c]\ndatabase = {d}/index.txt\n\
-                     crlnumber = {d}/crlnumber\ndefault_md = sha256\ndefault_crl_days = 30\n\
-                     certificate = {d}/ca.pem\nprivate_key = {d}/ca-key.pem\n"
+                    "[ca]\ndefault_ca = c\n[c]\ndatabase = {d}/{ca}-index.txt\n\
+                     crlnumber = {d}/{ca}-crlnumber\ndefault_md = sha256\ndefault_crl_days = 30\n\
+                     certificate = {d}/{ca}.pem\nprivate_key = {d}/{ca}-key.pem\n"
                 ),
             )
             .unwrap();
-            fs::write(self.dir.join("index.txt"), "").unwrap();
-            fs::write(self.dir.join("crlnumber"), "01\n").unwrap();
+            fs::write(self.dir.join(format!("{ca}-index.txt")), "").unwrap();
+            fs::write(self.dir.join(format!("{ca}-crlnumber")), "01\n").unwrap();
         }
-        if revoke {
+        if let Some(cert) = revoke {
             openssl(
                 &self.dir,
                 &[
                     "ca",
                     "-config",
-                    "ca.cnf",
+                    &cnf,
                     "-revoke",
-                    "tsa.pem",
+                    cert,
                     "-crl_reason",
                     "keyCompromise",
                 ],
             );
         }
-        let n = fs::read_to_string(self.dir.join("crlnumber")).unwrap();
-        let pem = format!("crl-{}.pem", n.trim());
-        let mut a = vec!["ca", "-config", "ca.cnf", "-gencrl", "-out", &pem];
+        let n = fs::read_to_string(self.dir.join(format!("{ca}-crlnumber"))).unwrap();
+        let pem = format!("{ca}-crl-{}.pem", n.trim());
+        let mut a = vec!["ca", "-config", &cnf, "-gencrl", "-out", &pem];
         if let Some(t) = last_update {
             a.extend(["-crl_lastupdate", t, "-crl_nextupdate", "29991231000000Z"]);
         }
@@ -375,6 +387,41 @@ fn revocation_lists_refuse_a_revoked_tsa_and_can_be_required() {
         (vec![revoked.clone()], true),
         (vec![clean.clone(), revoked.clone()], true),
         (vec![revoked.clone(), clean.clone()], false),
+    ] {
+        let e = check(&crls, req).unwrap_err();
+        assert!(e.contains("revoked"), "{e}");
+    }
+}
+
+/// Through an intermediate CA: a CRL from the root that lists the
+/// intermediate refuses the token, and evidence must cover both.
+#[test]
+fn revocation_lists_cover_the_intermediate_ca_too() {
+    let tsa = Tsa::new("crl-int", "ec", TS_EKU, false);
+    tsa.via_intermediate(true);
+    let c = cp(1);
+    let token = token_from_response(&tsa.stamp(&request(&c).unwrap(), true)).unwrap();
+    let roots = tsa.roots();
+    let check = |crls: &[Vec<u8>], req: bool| verify_token_with_crls(&token, &c, &roots, crls, req);
+    check(&[], false).unwrap();
+    let (by_int, _) = tsa.crl_from("int", None, None);
+    let (by_root, _) = tsa.crl_from("ca", None, None);
+    // evidence for the TSA certificate alone is not enough: for its CA too
+    let e = check(std::slice::from_ref(&by_int), true).unwrap_err();
+    assert!(e.contains("no CRL"), "{e}");
+    let e = check(std::slice::from_ref(&by_root), true).unwrap_err();
+    assert!(e.contains("no CRL"), "{e}");
+    check(&[by_int.clone(), by_root.clone()], true).unwrap();
+    check(&[by_root.clone(), by_int.clone()], true).unwrap();
+    // the intermediate revoked by the root: refused, required or not
+    let (int_revoked, _) = tsa.crl_from("ca", Some("int.pem"), None);
+    for (crls, req) in [
+        (vec![int_revoked.clone()], false),
+        (vec![by_int.clone(), int_revoked.clone()], true),
+        (
+            vec![by_root.clone(), by_int.clone(), int_revoked.clone()],
+            false,
+        ),
     ] {
         let e = check(&crls, req).unwrap_err();
         assert!(e.contains("revoked"), "{e}");
@@ -1042,6 +1089,19 @@ fn anchors_carry_revocation_evidence_an_auditor_can_require() {
     };
     let (code, out) = verify(&b);
     assert_eq!(code, Some(0), "{out}");
+    // evidence only from the bundle: said, since a stolen TSA key could
+    // backdate a token and carry an old list
+    assert!(out.contains("only CRLs the bundle carries"), "{out}");
+    // the auditor's own CRL beside it: not said
+    let mut own: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&pin).unwrap()).unwrap();
+    own["crls"] = serde_json::json!([hex(&tsa.crl(false, None).0)]);
+    let pinned = fs::read_to_string(&pin).unwrap();
+    fs::write(&pin, own.to_string()).unwrap();
+    let (code, out) = verify(&b);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(!out.contains("only CRLs the bundle carries"), "{out}");
+    fs::write(&pin, pinned).unwrap();
     // without its CRL, the anchor does not count where one is required
     let mut bare = b.clone();
     for a in bare["anchors"].as_array_mut().unwrap() {

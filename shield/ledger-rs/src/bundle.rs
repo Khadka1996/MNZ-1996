@@ -926,6 +926,16 @@ fn check_anchors(b: &Bundle, t: &TrustPolicy, cp: &Checkpoint, r: &mut VerifyRep
                 Ok(s) => {
                     r.notes
                         .push(format!("anchored by {} at {}", s.tsa, s.gen_time));
+                    if pinned.require_crl && pinned.crls.is_empty() {
+                        r.notes.push(
+                            "its revocation evidence is only CRLs the bundle carries: they \
+                             show the TSA was not revoked when they were issued, and a TSA \
+                             key stolen later could backdate a token and carry an old list; \
+                             add a current CRL you fetched yourself (\"crls\" in the pinned \
+                             tsa)"
+                                .into(),
+                        );
+                    }
                     earliest = Some(earliest.map_or(s.gen_time, |e| e.min(s.gen_time)));
                 }
                 Err(e) => r.notes.push(format!("timestamp anchor refused: {e}")),

@@ -32,7 +32,8 @@
 //!   mnz-ledger c2sp-vkeys    --store DIR
 //!   mnz-ledger c2sp-checkpoint --store DIR
 //!   mnz-ledger c2sp-export   --store DIR --out DIR
-//!   mnz-ledger c2sp-witness  --store DIR --url URL --witness-vkeys FILE [--timeout SECS]
+//!   mnz-ledger c2sp-witness  --store DIR --url URL --witness-vkeys FILE [--ca CA.pem]
+//!                            [--timeout SECS]
 //!
 //! C2SP interop (c2sp.org): c2sp-init gives the log a C2SP origin and keys
 //! (Ed25519 + ML-DSA-44, in STORE/c2sp.json); from then on every checkpoint
@@ -133,7 +134,8 @@ USAGE:
   mnz-ledger c2sp-vkeys    --store DIR
   mnz-ledger c2sp-checkpoint --store DIR
   mnz-ledger c2sp-export   --store DIR --out DIR
-  mnz-ledger c2sp-witness  --store DIR --url URL --witness-vkeys FILE [--timeout SECS]
+  mnz-ledger c2sp-witness  --store DIR --url URL --witness-vkeys FILE [--ca CA.pem]
+                           [--timeout SECS]
 
 NAMED ADMINISTRATORS (once a roster is set, admin commands need approvals):
   mnz-ledger admin-key     --out FILE --name NAME [--roles hosts,keys,decoys,storage,roster]
@@ -157,6 +159,51 @@ fn die(code: i32, msg: impl std::fmt::Display) -> ! {
 fn die_usage(msg: impl std::fmt::Display) -> ! {
     eprintln!("mnz-ledger: {}\n\n{USAGE}", shown(&msg.to_string()));
     exit(2)
+}
+
+/// A POST to a C2SP witness: path and body in, the response out.
+type C2spPost = Box<dyn Fn(&str, &[u8]) -> Result<mnz1996_ledger::http1::Response, String>>;
+
+/// How `c2sp-witness` reaches the witness at `url`: plain HTTP, or HTTPS
+/// with `--ca` (the CA that issued the witness's certificate; no system
+/// roots).
+fn c2sp_transport(url: &str, ca: Option<&str>, timeout: u64) -> C2spPost {
+    use mnz1996_ledger::http1::Endpoint;
+    let timeout = std::time::Duration::from_secs(timeout);
+    if !url.starts_with("https://") {
+        if ca.is_some() {
+            die(2, "--ca is for an https:// witness");
+        }
+        let ep = Endpoint::parse(url).unwrap_or_else(|e| die(2, format!("--url: {e}")));
+        return Box::new(move |path, body| ep.request("POST", path, Some(body), timeout));
+    }
+    #[cfg(feature = "net")]
+    {
+        let ep = Endpoint::parse_https(url).unwrap_or_else(|e| die(2, format!("--url: {e}")));
+        let ca = ca.unwrap_or_else(|| {
+            die(
+                2,
+                "--ca: the CA that issued the witness's certificate (https://)",
+            )
+        });
+        let tls = mnz1996_ledger::net::https_client_config(Path::new(ca), None)
+            .unwrap_or_else(|e| die(2, format!("--ca: {e}")));
+        Box::new(move |path, body| {
+            mnz1996_ledger::net::https_request(
+                &ep,
+                tls.clone(),
+                "POST",
+                path,
+                Some((body, "text/plain")),
+                timeout,
+            )
+        })
+    }
+    #[cfg(not(feature = "net"))]
+    die(
+        2,
+        "an https:// witness needs mnz-ledger built with the `net` feature",
+    )
 }
 
 fn main() {
@@ -526,10 +573,9 @@ fn main() {
         }
         "c2sp-witness" => {
             use mnz1996_ledger::c2sp::Vkey;
-            use mnz1996_ledger::c2sp_witness::submit;
-            use mnz1996_ledger::http1::Endpoint;
-            let ep = Endpoint::parse(a.req("url").unwrap_or_else(|e| die(2, e)))
-                .unwrap_or_else(|e| die(2, format!("--url: {e}")));
+            use mnz1996_ledger::c2sp_witness::submit_via;
+            let url = a.req("url").unwrap_or_else(|e| die(2, e));
+            let post = c2sp_transport(url, a.get("ca"), num("timeout").unwrap_or(30).max(1));
             let vk_file = a.req("witness-vkeys").unwrap_or_else(|e| die(2, e));
             let text = std::fs::read_to_string(vk_file)
                 .unwrap_or_else(|e| die(2, format!("{vk_file}: {e}")));
@@ -543,18 +589,16 @@ fn main() {
             if wkeys.is_empty() {
                 die(2, format!("{vk_file}: no witness key"));
             }
-            let timeout = std::time::Duration::from_secs(num("timeout").unwrap_or(30).max(1));
             let s = Store::open(dir, false).unwrap_or_else(|e| die(2, e));
             let note = match s.c2sp_checkpoints().last() {
                 Some(c) => c.note.clone(),
                 None => die(1, "no C2SP checkpoint yet (c2sp-init, then checkpoint)"),
             };
-            let (cosigned, verified) = submit(
-                &ep,
+            let (cosigned, verified) = submit_via(
+                &*post,
                 &note,
                 |old, new| s.c2sp_consistency_proof(old, new),
                 &wkeys,
-                timeout,
             )
             .unwrap_or_else(|e| die(1, format!("NOT COSIGNED: {e}")));
             print!("{cosigned}");

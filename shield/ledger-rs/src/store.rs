@@ -3845,6 +3845,14 @@ impl Store {
             return Ok(false);
         }
         let line = serde_json::to_string(&a).map_err(|e| e.to_string())?;
+        // a longer line would be written and then refused when the store
+        // is opened
+        if line.len() > MAX_LINE {
+            return Err(format!(
+                "anchor too large to store: {} bytes, at most {MAX_LINE}",
+                line.len()
+            ));
+        }
         append_line(&self.dir.join(Self::ANCHORS), &line)?;
         self.anchors.push(a);
         Ok(true)
@@ -4962,6 +4970,13 @@ mod tests {
         let e = s.add_anchor(a(3, "3000")).unwrap_err();
         assert!(e.contains("no checkpoint"), "{e}");
         assert!(s.add_anchor(a(1, "zz")).is_err(), "not hex");
+        // too large for a line of the store: refused, never written, so
+        // the store still opens
+        let mut big = a(2, "30AB");
+        big.crls = vec!["ab".repeat(MAX_LINE / 2)];
+        let e = s.add_anchor(big).unwrap_err();
+        assert!(e.contains("too large"), "{e}");
+        assert!(!d.join(Store::ANCHORS).exists());
         assert_eq!(s.add_anchor(a(2, "30AB")), Ok(true));
         // the same token again (any hex case) is not stored twice
         assert_eq!(s.add_anchor(a(2, "30ab")), Ok(false));

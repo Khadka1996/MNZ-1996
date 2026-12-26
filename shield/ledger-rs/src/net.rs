@@ -270,6 +270,18 @@ pub fn client_config(ca: &Path, cert: &Path, key: &Path) -> Result<Arc<ClientCon
     Ok(Arc::new(cfg))
 }
 
+/// Server side of plain HTTPS (TLS 1.3, no client certificates), for
+/// `mnz-witness c2sp-serve --tls-cert`: `cert` holds the chain, leaf first.
+pub fn https_server_config(cert: &Path, key: &Path) -> Result<Arc<ServerConfig>, String> {
+    let cfg = ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&tls13_only())
+        .map_err(|e| e.to_string())?
+        .with_no_client_auth()
+        .with_single_cert(load_certs(cert)?, load_key(key)?)
+        .map_err(|e| format!("server certificate: {e}"))?;
+    Ok(Arc::new(cfg))
+}
+
 /// Client side for a server that is not `mnz-ingest` (an OpenTelemetry
 /// Collector): its certificate must chain to `ca` (no system roots), and a
 /// client certificate is shown only if given.

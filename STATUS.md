@@ -176,7 +176,7 @@ host-to-auditor pipeline, external time anchors).
    `mnz-verify c2sp`, checked against transparency-dev, Go sumdb and
    torchwood data, with a Go round trip in CI. The tlog-witness protocol
    is done in both directions: `mnz-ledger c2sp-witness` gets checkpoints
-   cosigned, and `mnz-witness c2sp-serve` is a witness. In CI, torchwood's
+   cosigned, and `mnz-witness c2sp-serve` is a witness, over HTTP or HTTPS (`--tls-cert/--tls-key`; the client checks the certificate against a given CA). In CI, torchwood's
    reference litewitness cosigns our log, and Go's client drives our
    witness. Next: register with public witness operators (operational).
 2. Formal verification (Kani, in CI): the Merkle checks are proved

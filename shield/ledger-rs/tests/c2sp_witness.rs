@@ -88,6 +88,10 @@ struct Server {
 
 impl Server {
     fn start(dir: &Path, prefix: &str) -> Server {
+        Self::start_with(dir, prefix, &[])
+    }
+
+    fn start_with(dir: &Path, prefix: &str, extra: &[&str]) -> Server {
         let w = dir.join("w");
         let mut args = vec![
             "c2sp-serve",
@@ -99,6 +103,7 @@ impl Server {
         if !prefix.is_empty() {
             args.extend(["--prefix", prefix]);
         }
+        args.extend(extra);
         let mut child = Command::new(WITNESS)
             .args(&args)
             .stdin(Stdio::null())
@@ -110,7 +115,7 @@ impl Server {
         let mut first = String::new();
         err.read_line(&mut first).unwrap();
         let addr = first
-            .split("http://")
+            .split("://")
             .nth(1)
             .and_then(|r| r.split(['/', ' ']).next())
             .unwrap_or_else(|| panic!("no address in {first:?}"))
@@ -580,4 +585,172 @@ fn witness_cli_refuses_misuse() {
         .code(),
         Some(2)
     );
+}
+
+/// A CA and a server certificate for localhost from it, in `d`: ca.pem,
+/// server.pem, server-key.pem.
+#[cfg(feature = "net")]
+fn tls_files(d: &Path, ca_name: &str) {
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+    };
+    let key = KeyPair::generate().unwrap();
+    let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+    p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    p.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    p.distinguished_name.push(DnType::CommonName, ca_name);
+    let ca = p.self_signed(&key).unwrap();
+    fs::write(d.join("ca.pem"), ca.pem()).unwrap();
+    let issuer = Issuer::new(p, key);
+    let skey = KeyPair::generate().unwrap();
+    let sp = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    let sc = sp.signed_by(&skey, &issuer).unwrap();
+    fs::write(d.join("server.pem"), sc.pem()).unwrap();
+    fs::write(d.join("server-key.pem"), skey.serialize_pem()).unwrap();
+    // a key others can read is refused, as for every secret
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(d.join("server-key.pem"), fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// `c2sp-serve --tls-*` serves the protocol over TLS 1.3, and
+/// `c2sp-witness` gets a checkpoint cosigned through it, checking the
+/// witness's certificate against the CA it is given.
+#[cfg(feature = "net")]
+#[test]
+fn the_witness_serves_and_the_log_submits_over_tls() {
+    let d = tmp("tls");
+    let wk = witness_dir(&d);
+    let vk_file = d.join("witness.vkeys");
+    fs::write(
+        &vk_file,
+        wk.iter().map(|k| k.encode() + "\n").collect::<String>(),
+    )
+    .unwrap();
+    let s = d.join("s");
+    let s = s.to_str().unwrap();
+    ok(LEDGER, &["init", "--store", s]);
+    let log_vk = ok(
+        LEDGER,
+        &["c2sp-init", "--store", s, "--origin", "store.example/tls"],
+    );
+    let w = d.join("w");
+    let mut args = vec!["c2sp-add-log", "--dir", w.to_str().unwrap()];
+    args.extend(log_vk.lines());
+    ok(WITNESS, &args);
+    let ev: String = (0..3)
+        .map(|i| {
+            format!(
+                "{{\"version\":1,\"tenant_id\":\"t\",\"host_id\":\"h\",\"seq_no\":{i},\
+                 \"agent_time\":{i},\"type\":\"x\",\"severity\":\"info\",\"payload\":\"p{i}\"}}\n"
+            )
+        })
+        .collect();
+    let mut c = Command::new(LEDGER)
+        .args(["append", "--store", s, "--checkpoint-every", "3"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    c.stdin.take().unwrap().write_all(ev.as_bytes()).unwrap();
+    assert!(c.wait().unwrap().success());
+    tls_files(&d, "witness test CA");
+    let other = d.join("other");
+    fs::create_dir_all(&other).unwrap();
+    tls_files(&other, "another CA");
+    let (cert, key) = (d.join("server.pem"), d.join("server-key.pem"));
+    // one of the pair alone: refused at once, never served without TLS
+    let mut half = Command::new(WITNESS)
+        .args([
+            "c2sp-serve",
+            "--dir",
+            w.to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+            "--tls-cert",
+            cert.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let code = loop {
+        if let Some(st) = half.try_wait().unwrap() {
+            break st.code();
+        }
+        if std::time::Instant::now() > until {
+            let _ = half.kill();
+            let _ = half.wait();
+            panic!("--tls-cert alone was not refused: the witness is serving");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert_eq!(code, Some(2));
+    let srv = Server::start_with(
+        &d,
+        "/w",
+        &[
+            "--tls-cert",
+            cert.to_str().unwrap(),
+            "--tls-key",
+            key.to_str().unwrap(),
+        ],
+    );
+    let port = srv.addr.rsplit(':').next().unwrap().to_string();
+    let submit = |url: &str, ca: Option<&Path>| {
+        let mut a = vec![
+            "c2sp-witness".to_string(),
+            "--store".into(),
+            s.into(),
+            "--url".into(),
+            url.into(),
+            "--witness-vkeys".into(),
+            vk_file.to_str().unwrap().into(),
+            "--timeout".into(),
+            "10".into(),
+        ];
+        if let Some(c) = ca {
+            a.extend(["--ca".into(), c.to_str().unwrap().into()]);
+        }
+        run(LEDGER, &a.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    let https = format!("https://localhost:{port}/w");
+    let o = submit(&https, Some(&d.join("ca.pem")));
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("store.example/tls"));
+    // a certificate from a CA it was not given: no cosignature
+    let o = submit(&https, Some(&other.join("ca.pem")));
+    assert_eq!(
+        o.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    // https without a CA, or a CA for plain http: usage errors
+    assert_eq!(submit(&https, None).status.code(), Some(2));
+    let http = format!("http://localhost:{port}/w");
+    assert_eq!(
+        submit(&http, Some(&d.join("ca.pem"))).status.code(),
+        Some(2)
+    );
+    // plain HTTP to the TLS port gets no answer it can use
+    assert_eq!(submit(&http, None).status.code(), Some(1));
+    // a client that connects and says nothing, not even its TLS hello, is
+    // cut off at the deadline (10 s): it does not hold a connection slot
+    let mut idle = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+    idle.set_read_timeout(Some(std::time::Duration::from_secs(20)))
+        .unwrap();
+    let started = std::time::Instant::now();
+    let got = std::io::Read::read(&mut idle, &mut [0u8; 16]);
+    assert!(
+        matches!(got, Ok(0))
+            || got
+                .as_ref()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset),
+        "{got:?} after {:?}",
+        started.elapsed()
+    );
+    let _ = fs::remove_dir_all(&d);
 }

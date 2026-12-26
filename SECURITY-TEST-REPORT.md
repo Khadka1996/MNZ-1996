@@ -298,6 +298,10 @@ reference litewitness (`shield/interop/c2sp-interop.sh`).
 | 3,000 random and mutated request bodies | **No panic**, no state change except by valid requests |
 | Witness cosigns with a key the client did not pin, or not with every pinned key | **Client refuses** (`NOT COSIGNED`), prints nothing |
 | Witness claims a larger tree than the client's checkpoint | **Client refuses**, reports it |
+| Over TLS (`--tls-cert/--tls-key`): a witness certificate from a CA the client was not given | **Client refuses** (no cosignature, exit 1) (`the_witness_serves_and_the_log_submits_over_tls`) |
+| Only one of `--tls-cert` and `--tls-key`, or a key file others can read | **Witness refuses to start**; it never falls back to plain HTTP |
+| Plain HTTP to a TLS witness; an `https://` URL without `--ca`; `--ca` for an `http://` URL | **Refused** |
+| A client that connects to the TLS port and sends nothing | **Cut off** at the 10 s deadline; it does not hold a connection slot |
 
 ### 2i. Named administrators and two-person approval
 
@@ -397,9 +401,13 @@ CRLs made with `openssl ca -gencrl` (revocation reason keyCompromise) for a real
 |---|---|
 | A token from a TSA whose certificate the issuer's CRL lists | **Refused**, with the CRL given alone, required or not, and beside a clean CRL in either order (`revocation_lists_refuse_a_revoked_tsa_and_can_be_required`) |
 | An auditor requires revocation evidence; the bundle has none, an older CRL, a CRL issued after the TSA certificate expired, or another CA's CRL | **Not counted** |
-| A CRL with a changed signature, one in the CA's name signed by another key, garbage, or one over 1 MiB | **Refused** |
+| A CRL with a changed signature, one in the CA's name signed by another key, garbage, or one over 256 KiB | **Refused** |
+| Through an intermediate CA: the root's CRL lists the intermediate | **Refused**, alone, beside the intermediate's clean CRL, or after the root's clean one (`revocation_lists_cover_the_intermediate_ca_too`) |
+| Through an intermediate CA, a CRL is required, and only the TSA certificate's or only the intermediate's is given | **Not counted**: every certificate below the root needs one |
+| Evidence only from CRLs the bundle carries (a TSA key stolen later could backdate a token and carry an old one) | **Counted, with a note** asking for a current CRL the auditor fetched itself; with one pinned, a listed certificate refuses the token |
+| An anchor whose CRLs make its line longer than the store reads back | **Refused** when added; nothing is written, so the store still opens |
 | `mnz-anchor add --crl` / `add-crl` with a list that names the TSA certificate | **Refused**, nothing stored; a bundle made later fails an auditor who requires a CRL (`anchors_carry_revocation_evidence_an_auditor_can_require`) |
-| A check that is dropped or loosened (status, evidence window, required flag, stored and carried CRLs, CLI flags) | **Caught**: 14 mutants caught |
+| A check that is dropped or loosened (status, evidence window, required flag, stored and carried CRLs, CLI flags, chain depth, line size, the note) | **Caught**: 22 mutants caught |
 
 ## 3. Bugs found and fixed
 
@@ -460,6 +468,9 @@ Every fix ships with a regression test, so it cannot silently come back.
 | 51 | Medium | **Error messages were not escaped:** a refused proposal's error repeated the bad name or file name as it was, terminal escapes included, and zero-width and other invisible characters were not escaped at all. A list of characters to escape would always miss some: `mnz-ledger` (what `show` and `approve` print, and every error) and the OTLP configuration errors now show only visible ASCII as it is and write everything else as `\u{..}` | Automated security review of the fixes | Fixed |
 | 52 | Medium | **Approvals checked only the Ed25519 half of a host key:** with a roster, an approved registration of an `ED25519+MLDSA44` key could never be logged, and an approval of an Ed25519-only key also let the host be registered with an ML-DSA-44 half nobody approved. Both halves are now compared | Automated security review of the commit, then a test | Fixed |
 | 53 | Low | **A stripped cosignature kept the whole one out:** the store kept one cosignature per witness and checkpoint, so a copy of a hybrid cosignature without its ML-DSA-44 half, added first, kept out the full one, and a verifier that pins the witness's ML-DSA-44 key could not count it. Only `mnz-ledger add-cosig` (the operator) adds cosignatures. A cosignature is now a duplicate only with the same ML-DSA-44 half | Automated security review of the commit, then a test | Fixed |
+| 54 | Medium | **A large CRL could stop the store from opening:** `mnz-anchor add --crl` took CRLs up to 1 MiB and stored them as hex beside the token, which made a line longer than the store reads back (1 MiB). Only the operator adds anchors. Too long a line is now refused before anything is written, and one CRL is at most 256 KiB | Automated security review of the commit, then a test | Fixed |
+| 55 | Medium | **A revoked intermediate CA was not noticed:** CRLs were checked only for the TSA's own certificate, so a CRL from the root listing the intermediate CA above it did not refuse the token, and a required CRL was met without one for the intermediate. Every certificate of the chain is checked now | Automated security review of the commit, then a test | Fixed |
+| 56 | Low | **Bundle-carried CRLs were trusted silently:** a CRL shows only that a certificate was not revoked when it was issued, so a TSA key stolen later could backdate a token and carry an old, clean CRL. `mnz-verify` now says when the evidence is only from the bundle and asks for a current CRL the auditor fetched itself (which refuses a listed certificate). A known limit, documented | Automated security review of the commit | Documented, noted |
 
 ## 4. OWASP-style API checklist (shieldfy/API-Security-Checklist)
 

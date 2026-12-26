@@ -16,9 +16,12 @@
 //!   mnz-witness c2sp-vkeys   --dir DIR
 //!   mnz-witness c2sp-add-log --dir DIR VKEY [VKEY ...] (a log's verifier keys)
 //!   mnz-witness c2sp-serve   --dir DIR --listen ADDR [--prefix /PATH]
-//!     POST /add-checkpoint and GET /<origin hash>/checkpoint, plain HTTP
-//!     (every response is a signature clients verify; put TLS in front if
-//!     wanted). State in DIR/c2sp-heads, written before each response.
+//!                            [--tls-cert CERT.pem --tls-key KEY.pem]
+//!     POST /add-checkpoint and GET /<origin hash>/checkpoint, over HTTP,
+//!     or HTTPS (TLS 1.3, no client certificates) with --tls-*. Every
+//!     response is a signature clients verify; TLS keeps the traffic
+//!     private and stops it being changed or cut on the way. State in
+//!     DIR/c2sp-heads, written before each response.
 //!
 //! With `--pkcs11-*` the witness key is generated inside a PKCS#11 token; the
 //! PIN comes from `MNZ_PKCS11_PIN_FILE` (mode 0600) or `MNZ_PKCS11_PIN`.
@@ -68,7 +71,38 @@ USAGE:
   mnz-witness c2sp-vkeys   --dir DIR
   mnz-witness c2sp-add-log --dir DIR VKEY [VKEY ...]
   mnz-witness c2sp-serve   --dir DIR --listen ADDR [--prefix /PATH]
+                           [--tls-cert CERT.pem --tls-key KEY.pem]
 ";
+
+#[cfg(feature = "net")]
+type TlsConfig = std::sync::Arc<rustls::ServerConfig>;
+#[cfg(not(feature = "net"))]
+type TlsConfig = std::convert::Infallible;
+
+/// The TLS 1.3 server configuration for `c2sp-serve --tls-*`.
+#[cfg(feature = "net")]
+fn tls_config(cert: &str, key: &str) -> TlsConfig {
+    mnz1996_ledger::net::https_server_config(Path::new(cert), Path::new(key))
+        .unwrap_or_else(|e| die(2, e))
+}
+
+#[cfg(feature = "net")]
+fn serve_tls_or_die(
+    l: std::net::TcpListener,
+    svc: std::sync::Arc<Service>,
+    t: TlsConfig,
+) -> std::io::Result<()> {
+    mnz1996_ledger::c2sp_witness::serve_tls(l, svc, t)
+}
+
+#[cfg(not(feature = "net"))]
+fn serve_tls_or_die(
+    _: std::net::TcpListener,
+    _: std::sync::Arc<Service>,
+    t: TlsConfig,
+) -> std::io::Result<()> {
+    match t {}
+}
 
 fn die(code: i32, msg: impl std::fmt::Display) -> ! {
     eprintln!("mnz-witness: {msg}");
@@ -115,6 +149,8 @@ fn main() {
             "name",
             "listen",
             "prefix",
+            "tls-cert",
+            "tls-key",
         ],
         &["mldsa44"],
     )
@@ -296,11 +332,23 @@ fn main() {
             if logs.is_empty() {
                 die(2, "no logs configured (c2sp-add-log)");
             }
+            let tls = match (a.get("tls-cert"), a.get("tls-key")) {
+                (None, None) => None,
+                #[cfg(feature = "net")]
+                (Some(c), Some(k)) => Some(tls_config(c, k)),
+                #[cfg(not(feature = "net"))]
+                (Some(_), Some(_)) => die(
+                    2,
+                    "--tls-cert needs mnz-witness built with the `net` feature",
+                ),
+                _ => die(2, "--tls-cert and --tls-key go together"),
+            };
             let l = std::net::TcpListener::bind(listen)
                 .unwrap_or_else(|e| die(2, format!("{listen}: {e}")));
             let addr = l.local_addr().unwrap_or_else(|e| die(2, e));
             eprintln!(
-                "mnz-witness: C2SP witness {name} listening on http://{addr}{} for {} log(s): {}",
+                "mnz-witness: C2SP witness {name} listening on {}://{addr}{} for {} log(s): {}",
+                if tls.is_some() { "https" } else { "http" },
                 prefix.trim_end_matches('/'),
                 logs.len(),
                 logs.join(", ")
@@ -310,7 +358,11 @@ fn main() {
                 prefix,
                 Box::new(|m: &str| eprintln!("mnz-witness: {m}")),
             ));
-            serve(l, svc).unwrap_or_else(|e| die(2, e));
+            match tls {
+                None => serve(l, svc),
+                Some(t) => serve_tls_or_die(l, svc, t),
+            }
+            .unwrap_or_else(|e| die(2, e));
         }
         "" | "help" => {
             eprint!("{USAGE}");
