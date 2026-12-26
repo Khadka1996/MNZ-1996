@@ -198,6 +198,52 @@ Measured on a 2015 laptop (Intel i5-5200U, 2 cores, 8 GB):
   events, 32 s for 200,000 signed ones.
 - **On disk:** 381 bytes per event, 536 with agent signatures.
 
+**Over the network.** [`bench-network.sh`](bench-network.sh) runs the
+release binaries as they are deployed. Each host has its own client
+certificate and enrolled agent key. The events are signed by `mnz-agent`
+before timing starts, and every host's `mnz-send` sends at the same moment
+over mutual TLS to a running `mnz-ingest`, optionally with a standby. It
+then checks that every event was stored exactly once (and that the standby's
+copy is identical), and runs `verify-store`. CI runs a small version on every
+push.
+
+```sh
+BENCH_DIR=/var/tmp/bench ./bench-network.sh               # 8 hosts x 5,000 events
+HOSTS=32 EVENTS=1000 STANDBY=1 BENCH_DIR=/var/tmp/bench ./bench-network.sh
+```
+
+Measured 2026-12-27 on the same laptop: store on its SATA SSD (ext4), the
+per-host limits off (`--rate 0 --host-mb-per-day 0`), each setup run 3
+times (ranges shown):
+
+| Setup | All hosts at once | One event in flight | Server memory (peak) |
+|---|---|---|---|
+| 8 hosts x 5,000 events, `--window 64` | 2,200-2,650 events/s | 1.5-11.9 ms | 10 MB |
+| the same, with a standby | 1,100-2,170 events/s | 7.7-33 ms | 10 MB (standby 6-7 MB) |
+| 8 hosts x 2,000 events, `--window 1` | 1,570-1,930 events/s | 1.4-2.2 ms | 9 MB |
+| 32 hosts x 1,000 events, `--window 64` | 2,950-3,320 events/s | 1.6-5.3 ms | 12 MB |
+
+"One event in flight" is one host sending 500 new events one at a time:
+sent, checked, written, synced and answered, then the next.
+
+- **Every event was stored once in all 12 runs**, and every store verified.
+- **The machine is the limit here, not the protocol.** The senders, the
+  server and the standby share 2 cores. Each event costs a TLS record, an
+  agent signature check and a share of a sync. The store alone checks
+  about 4,200 signed events a second in batches. A server with its own
+  machine should do better, but this was not measured.
+- **The disk sets the spread.** One event at a time costs at least one
+  sync, so this laptop's SSD makes those times vary between runs (1.5 to
+  11.9 ms in the same setup).
+- **A standby costs a second sync before each answer**, as designed (no
+  answer before the standby has the event). Here, its throughput fell by
+  up to half.
+- **Sending ahead hardly matters over loopback**, where a round trip costs
+  almost nothing. It is for distance: 200 lines over a 100 ms round trip
+  take 0.62 s instead of 21 s (see "Sending ahead" below).
+- **Not measured:** separate machines over a real network, an NVMe disk,
+  hundreds of hosts, or hours of load.
+
 **Archiving old events.** `mnz-ledger archive --store DIR --keep N` moves
 every event but the newest N out of `events.jsonl` into a new file in
 `archive/` (`events-FIRST-LAST.jsonl`, listed in `archive/archived.json`).

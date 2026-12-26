@@ -200,6 +200,12 @@ jobs:
         working-directory: shield/ledger-rs
         run: ./demo-gossip.sh
 
+      - name: Network benchmark, small (every event stored once, with and without a standby)
+        working-directory: shield/ledger-rs
+        run: |
+          HOSTS=2 EVENTS=100 ./bench-network.sh
+          HOSTS=2 EVENTS=100 STANDBY=1 ./bench-network.sh
+
       - name: Offline verifier — clean bundle must VERIFY against the auditor's trust policy
         working-directory: shield/ledger-rs
         run: |
