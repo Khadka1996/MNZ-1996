@@ -80,12 +80,8 @@ done
 
 say "4. an auditor verifies an event offline, requiring 2 of the 3 witnesses"
 policy() {  # the auditor's own trust policy $1: the log keys, 2 of witnesses $2..$4
-  python3 - "$1" "$D/log-keys.json" "$2" "$3" "$4" <<'EOF'
-import json, sys
-json.dump({"log_keys": json.load(open(sys.argv[2]))["log_keys"],
-           "witnesses": {"keys": sys.argv[3:6], "threshold": 2}},
-          open(sys.argv[1], "w"))
-EOF
+  "$B/mnz-verify" trust --log-keys "$D/log-keys.json" \
+    --witness "$2" --witness "$3" --witness "$4" --threshold 2 > "$1"
 }
 policy "$D/trust.json" "${WK[A]}" "${WK[B]}" "${WK[C]}"
 "$B/mnz-ledger" prove --store "$D/log" --index 2 > "$D/audit.json"

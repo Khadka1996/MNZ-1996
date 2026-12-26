@@ -200,6 +200,10 @@ jobs:
         working-directory: shield/ledger-rs
         run: ./demo-gossip.sh
 
+      - name: Guided walk-through (try-it.sh; edited and rewritten records caught)
+        working-directory: shield/ledger-rs
+        run: ./try-it.sh --no-pause
+
       - name: Network benchmark, small (every event stored once, with and without a standby)
         working-directory: shield/ledger-rs
         run: |

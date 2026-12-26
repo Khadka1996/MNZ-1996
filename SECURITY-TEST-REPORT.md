@@ -428,6 +428,19 @@ A local HTTP server in the test answers with tokens from a real `openssl ts` TSA
 | A certificate added to the token's (unsigned) certificate set, off the verified path, naming another CRL address | **Not fetched**; only the signer's and its path's certificates are read (`fetch_crls_ignores_certificates_off_the_path`) |
 | A check that is dropped or loosened (already anchored, same root, evidence for an existing anchor, its stored and given CRLs, status, no address, required evidence, http only, each once, the limit) | **Caught**: 13 mutants caught; that a token is verified before its addresses are read is built into `crl_urls`, which verifies it itself |
 
+### 2p. Trust policies made by `mnz-verify trust`
+
+An auditor's policy decides what counts, so a wrong one fails open. `mnz-verify trust` makes it from the keys the log gave at `init` and the witnesses the auditor chose.
+
+| Mistake or attack | Outcome |
+|---|---|
+| The log's keys from after a key rotation (`key_id` is not `first_key_id`) | **Refused**: pin the first keys, from which `mnz-verify` follows the rotations |
+| A `key_id` that is not the one of the keys, an Ed25519 key that is not 32 bytes, an ML-DSA-65 key of the wrong size or missing, not JSON | **Refused** |
+| A witness given twice (in another case, or once with its ML-DSA-44 half), a witness key of the wrong size or not hex | **Refused** |
+| Several witnesses and no threshold, a threshold of 0 or above the number of witnesses, a threshold without witnesses | **Refused** |
+| The policy made, used on a real log with its witness | **Verified**; requiring a second witness that never saw the log, **not verified** (`a_policy_from_trust_verifies_a_real_log_with_its_witness`) |
+| A check that is dropped or loosened | **Caught**: 13 mutants caught |
+
 ## 3. Bugs found and fixed
 
 Every fix ships with a regression test, so it cannot silently come back.

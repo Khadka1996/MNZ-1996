@@ -1225,6 +1225,105 @@ pub fn sample_trust_policy() -> TrustPolicy {
     }
 }
 
+/// An auditor's trust policy, made from the log keys they were given and
+/// the witnesses they chose, so that nobody writes one by hand.
+///
+/// `log_keys` is the JSON `mnz-ledger init` printed (or `mnz-ledger
+/// pubkey` before any key rotation): its `log_keys` are pinned. After a
+/// rotation `mnz-verify` follows the log from its first keys, so the keys
+/// of a rotated log (`key_id` other than `first_key_id`) are refused. A
+/// `key_id` given must be the one of the keys. Each witness is an Ed25519
+/// key (hex), or `ED25519+MLDSA44` for one that signs with both; at least
+/// `threshold` of them must have cosigned (1..=n; with one witness, 1 when
+/// not given).
+pub fn trust_policy_for(
+    log_keys: &str,
+    witnesses: &[String],
+    threshold: Option<u64>,
+    require_inclusion: bool,
+) -> Result<TrustPolicy, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(log_keys).map_err(|e| format!("the log keys are not JSON: {e}"))?;
+    let given = v
+        .get("log_keys")
+        .ok_or("no log_keys: give the JSON `mnz-ledger init` printed")?;
+    let field = |name: &str, what: &str| {
+        given
+            .get(name)
+            .and_then(|k| k.as_str())
+            .ok_or(format!("log_keys has no {what} key"))
+    };
+    let ed = from_hex(field("ed25519", "Ed25519")?).map_err(|e| format!("Ed25519 log key: {e}"))?;
+    if ed.len() != 32 {
+        return Err("the Ed25519 log key is not 32 bytes".into());
+    }
+    let ml = from_hex(field("mldsa", "ML-DSA")?).map_err(|e| format!("ML-DSA log key: {e}"))?;
+    if ml.len() != fips204::ml_dsa_65::PK_LEN {
+        return Err(format!(
+            "the ML-DSA log key is not {} bytes (ML-DSA-65)",
+            fips204::ml_dsa_65::PK_LEN
+        ));
+    }
+    let id = |name: &str| v.get(name).and_then(|k| k.as_str()).map(str::to_lowercase);
+    if let (Some(now), Some(first)) = (id("key_id"), id("first_key_id")) {
+        if now != first {
+            return Err(
+                "these are the log's keys after a key rotation: pin its first keys, \
+                        the JSON `mnz-ledger init` printed (mnz-verify follows the rotations \
+                        from them)"
+                    .into(),
+            );
+        }
+    }
+    if let Some(now) = id("key_id") {
+        if now != to_hex(&crate::key_id(ALG_HYBRID_ED25519_MLDSA65, &ed, &ml)) {
+            return Err("the key ID given is not the one of these keys".into());
+        }
+    }
+    let mut keys: Vec<String> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for w in witnesses {
+        let w = w.to_lowercase();
+        let (e, m) = match w.split_once('+') {
+            Some((e, m)) => (e, Some(m)),
+            None => (w.as_str(), None),
+        };
+        if from_hex(e).map_err(|x| format!("witness {w}: {x}"))?.len() != 32 {
+            return Err(format!("witness {w}: the Ed25519 key is not 32 bytes"));
+        }
+        if let Some(m) = m {
+            let n = from_hex(m).map_err(|x| format!("witness {w}: {x}"))?.len();
+            if n != fips204::ml_dsa_44::PK_LEN {
+                return Err(format!(
+                    "witness {w}: the ML-DSA-44 key is not {} bytes",
+                    fips204::ml_dsa_44::PK_LEN
+                ));
+            }
+        }
+        if !seen.insert(e.to_string()) {
+            return Err(format!("witness {e} is given twice"));
+        }
+        keys.push(w);
+    }
+    let witnesses = match (keys.len() as u64, threshold) {
+        (0, None) => None,
+        (0, Some(_)) => return Err("a threshold needs at least one witness".into()),
+        (1, None) => Some(WireTrustedWitnesses { keys, threshold: 1 }),
+        (_, None) => return Err("with more than one witness, give --threshold".into()),
+        (n, Some(t)) if (1..=n).contains(&t) => Some(WireTrustedWitnesses { keys, threshold: t }),
+        (n, Some(t)) => return Err(format!("threshold {t}: it must be from 1 to {n}")),
+    };
+    Ok(TrustPolicy {
+        log_keys: WireTrustedKeys {
+            ed25519: Some(to_hex(&ed)),
+            mldsa: Some(to_hex(&ml)),
+        },
+        witnesses,
+        require_inclusion,
+        ..TrustPolicy::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2070,5 +2169,101 @@ mod tests {
             "{:?}",
             r.notes
         );
+    }
+
+    /// What `mnz-ledger init` prints for the sample log's keys.
+    fn init_json(key_id: Option<String>, first: Option<String>) -> String {
+        let p = sample_trust_policy();
+        let mut j = serde_json::json!({ "log_keys": p.log_keys, "rotations": 0 });
+        if let Some(k) = key_id {
+            j["key_id"] = k.into();
+        }
+        if let Some(k) = first {
+            j["first_key_id"] = k.into();
+        }
+        j.to_string()
+    }
+
+    fn sample_key_id() -> String {
+        let p = sample_trust_policy();
+        let ed = from_hex(p.log_keys.ed25519.as_deref().unwrap()).unwrap();
+        let ml = from_hex(p.log_keys.mldsa.as_deref().unwrap()).unwrap();
+        to_hex(&crate::key_id(ALG_HYBRID_ED25519_MLDSA65, &ed, &ml))
+    }
+
+    #[test]
+    fn a_policy_made_from_the_init_output_verifies_the_log() {
+        let id = sample_key_id();
+        let t = trust_policy_for(&init_json(Some(id.clone()), Some(id)), &[], None, false).unwrap();
+        assert_eq!(t.log_keys, sample_trust_policy().log_keys);
+        assert!(t.witnesses.is_none() && t.tsa.is_none() && t.previous.is_none());
+        assert!(!t.require_inclusion);
+        assert!(verify_bundle(&sample_bundle(false), &t).overall_ok);
+        assert!(!verify_bundle(&sample_bundle(true), &t).overall_ok);
+        // the same from bare log keys, and asking for an inclusion proof
+        let t = trust_policy_for(&init_json(None, None), &[], None, true).unwrap();
+        assert!(t.require_inclusion);
+        assert_eq!(TrustPolicy::from_json(&t.to_json()).unwrap(), t);
+    }
+
+    #[test]
+    fn a_policy_is_not_made_from_wrong_or_rotated_keys() {
+        let id = sample_key_id();
+        let other = "ab".repeat(32);
+        let bad = |j: &str, want: &str| {
+            let e = trust_policy_for(j, &[], None, false).unwrap_err();
+            assert!(e.contains(want), "{want}: {e}");
+        };
+        // after a rotation: the current keys are not the ones to pin
+        bad(
+            &init_json(Some(other.clone()), Some(id.clone())),
+            "first keys",
+        );
+        // a key ID that is not the keys'
+        bad(&init_json(Some(other.clone()), Some(other)), "key ID");
+        let mut p = sample_trust_policy().log_keys;
+        p.ed25519 = Some("ab".repeat(31));
+        bad(&serde_json::json!({ "log_keys": p }).to_string(), "Ed25519");
+        let mut p = sample_trust_policy().log_keys;
+        p.mldsa = Some("ab".repeat(100));
+        bad(&serde_json::json!({ "log_keys": p }).to_string(), "ML-DSA");
+        let mut p = sample_trust_policy().log_keys;
+        p.mldsa = None;
+        bad(&serde_json::json!({ "log_keys": p }).to_string(), "ML-DSA");
+        bad("{}", "log_keys");
+        bad("not json", "JSON");
+    }
+
+    #[test]
+    fn witnesses_and_their_threshold_are_checked() {
+        let keys = init_json(None, None);
+        let w = |n: u8| to_hex(&crate::agent_public_key(&[n; 32]));
+        let ml = to_hex(&crate::witness_mldsa44_public_key(&[9; 32]));
+        let make = |ws: &[String], t: Option<u64>| trust_policy_for(&keys, ws, t, false);
+        // one witness: threshold 1 unless given
+        let t = make(&[w(1)], None).unwrap();
+        let ws = t.witnesses.unwrap();
+        assert_eq!((ws.keys, ws.threshold), (vec![w(1)], 1));
+        // a hybrid one, written in capitals: pinned as given, in lower case
+        let hybrid = format!("{}+{}", w(2), ml).to_uppercase();
+        let t = make(&[w(1), hybrid.clone()], Some(2)).unwrap();
+        assert_eq!(t.witnesses.unwrap().keys, vec![w(1), hybrid.to_lowercase()]);
+        let bad = |ws: &[String], t: Option<u64>, want: &str| {
+            let e = make(ws, t).unwrap_err();
+            assert!(e.contains(want), "{want}: {e}");
+        };
+        bad(&[w(1), w(2)], None, "--threshold");
+        bad(&[w(1), w(2)], Some(0), "threshold");
+        bad(&[w(1), w(2)], Some(3), "threshold");
+        bad(&[], Some(1), "witness");
+        bad(&[w(1), w(1).to_uppercase()], Some(1), "twice");
+        bad(&[w(1), format!("{}+{}", w(1), ml)], Some(1), "twice");
+        bad(&["ab".repeat(31)], None, "Ed25519");
+        bad(
+            &[format!("{}+{}", w(1), "ab".repeat(100))],
+            None,
+            "ML-DSA-44",
+        );
+        bad(&["zz".repeat(32)], None, "hex");
     }
 }

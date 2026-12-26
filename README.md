@@ -16,6 +16,16 @@
 > Open-source, **provable** security infrastructure.
 > Status: **experimental research project — not for production use.**
 
+**What it is for today:** a self-hosted audit trail for security events.
+Hosts sign their events and send them to a log; the log signs checkpoints;
+independent witnesses countersign them. An organisation, its auditors and
+outsiders can then check for themselves, offline, that recorded events were
+not changed or made to disappear. It sits beside a SIEM, not in place of one:
+the SIEM searches and alerts, MNZ-1996 keeps the evidence that can be checked.
+
+**See it in five minutes:** [TRY-IT.md](TRY-IT.md) runs a log, a witness and
+an auditor on your machine, then has an insider edit and rewrite the log.
+
 MNZ-1996 is a cryptographic research ecosystem plus a layered defensive
 platform. Its guiding principle is the opposite of most "unbreakable"
 projects:
@@ -145,6 +155,7 @@ cargo test                                    # parity vectors, proofs, signing,
 cargo run --bin mnz-verify -- sample-trust > trust.json   # the auditor's own trust policy
 cargo run --bin mnz-verify -- sample | \
   cargo run --bin mnz-verify -- verify - --trust trust.json  # offline verification => VERIFIED
+./try-it.sh                                   # the guided walk-through (TRY-IT.md)
 ./demo-pipeline.sh                            # agent -> ledger -> witness -> verifier, then attacks
 ./demo-network.sh                             # the same over mTLS, with impostors refused
 ./demo-gossip.sh                              # 3 witnesses gossip; a split view is convicted
@@ -187,6 +198,7 @@ snapshot) with no server and no network.
 | [RULES.md](RULES.md) | Non-negotiable project rules |
 | [DEPENDENCY-POLICY.md](DEPENDENCY-POLICY.md) | Minimize deps; never reimplement crypto |
 | [SECURITY.md](SECURITY.md) | Disclosure policy & cryptanalysis bounty |
+| [TRY-IT.md](TRY-IT.md) | A five-minute guided walk-through: events logged, witnessed, verified offline; an edit and a rewrite caught |
 | [AUDIT.md](AUDIT.md) | For auditors and witness operators: claims, attack surface, where to look first, how to reproduce |
 | [crypto/docs/COMPONENTS.md](crypto/docs/COMPONENTS.md) | Sig, Words, Honey, PoW briefs |
 | [shield/docs/ATTACK-CATALOG.md](shield/docs/ATTACK-CATALOG.md) | Full attack taxonomy reference |

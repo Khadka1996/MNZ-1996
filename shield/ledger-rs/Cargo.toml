@@ -155,6 +155,10 @@ required-features = ["bundle"]
 name = "prop_store"
 required-features = ["tools"]
 
+[[test]]
+name = "trust_policy"
+required-features = ["tools"]
+
 # Scale benchmark (README "Scale"); needs the store.
 [[example]]
 name = "scale"

@@ -6,6 +6,9 @@
 //!
 //!   mnz-verify sample [--tamper]   # print a sample bundle to stdout
 //!   mnz-verify sample-trust        # print the sample log's trust policy
+//!   mnz-verify trust --log-keys INIT.json [--witness KEY ...] [--threshold N] [--require-inclusion]
+//!                                  # make a trust policy: the log keys you were given
+//!                                  # (what `mnz-ledger init` printed) and your witnesses
 //!   mnz-verify verify [FILE|-] TRUST...
 //!                                  # verify a bundle (file, or '-' for stdin)
 //!   mnz-verify c2sp [FILE|-] --vkey VKEY [--vkey VKEY ...] [--quorum N] [--origin LOG]
@@ -123,12 +126,15 @@ fn main() {
             exit(if ok { 0 } else { 1 });
         }
         Some("c2sp") => c2sp(&args[2..]),
+        Some("trust") => trust(&args[2..]),
         _ => {
             eprintln!(
                 "mnz-verify — offline checkpoint verifier\n\n\
                  USAGE:\n  \
                  mnz-verify sample [--tamper]   print a sample bundle\n  \
                  mnz-verify sample-trust        print the sample log's trust policy\n  \
+                 mnz-verify trust --log-keys INIT.json [--witness KEY ...] [--threshold N] [--require-inclusion]\n                                 \
+                 make your trust policy from the log keys you were given\n  \
                  mnz-verify verify [FILE|-] --trust POLICY.json | --trusted-ed25519 HEX ...\n                                 \
                  verify a bundle (file or stdin) against your trust policy\n  \
                  mnz-verify c2sp [FILE|-] --vkey VKEY [--vkey VKEY ...] [--quorum N] [--origin LOG]\n                                 \
@@ -164,6 +170,51 @@ fn verify_usage(msg: &str) -> ! {
          --require-inclusion, --record FILE (see `mnz-verify sample-trust`)"
     );
     exit(2)
+}
+
+/// `trust`: print the auditor's trust policy made from the log keys they
+/// were given and the witnesses they chose (see `bundle::trust_policy_for`).
+fn trust(args: &[OsString]) {
+    let usage = |msg: &str| -> ! {
+        eprintln!("mnz-verify trust: {msg}");
+        eprintln!(
+            "  usage: mnz-verify trust --log-keys INIT.json [--witness KEY ...] [--threshold N] \
+             [--require-inclusion]\n  INIT.json is what `mnz-ledger init` printed; KEY is what \
+             `mnz-witness pubkey` prints"
+        );
+        exit(2)
+    };
+    let (mut keys, mut witnesses, mut threshold, mut inclusion) = (None, Vec::new(), None, false);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let flag = a.to_str().unwrap_or("");
+        let mut value = || {
+            it.next()
+                .and_then(|v| v.to_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| usage(&format!("{flag} needs a value")))
+        };
+        match flag {
+            "--log-keys" => keys = Some(value()),
+            "--witness" => witnesses.push(value()),
+            "--threshold" => {
+                let v = value();
+                threshold = Some(
+                    v.parse::<u64>()
+                        .unwrap_or_else(|_| usage(&format!("--threshold {v}: not a number"))),
+                );
+            }
+            "--require-inclusion" => inclusion = true,
+            _ => usage(&format!("unknown option {}", a.to_string_lossy())),
+        }
+    }
+    let path = keys.unwrap_or_else(|| usage("--log-keys is required"));
+    let text = read_input(OsStr::new(&path))
+        .unwrap_or_else(|e| usage(&format!("cannot read {path}: {e}")));
+    match mnz1996_ledger::bundle::trust_policy_for(&text, &witnesses, threshold, inclusion) {
+        Ok(p) => println!("{}", p.to_json()),
+        Err(e) => usage(&e),
+    }
 }
 
 fn read_small(path: &str) -> String {
