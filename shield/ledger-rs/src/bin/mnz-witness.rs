@@ -1,6 +1,7 @@
 //! mnz-witness — independent checkpoint witness (MNZ-1996-SHIELD).
 //!
-//!   mnz-witness init     --dir DIR --log-key-id HEX [--pkcs11-module LIB --pkcs11-token LABEL --pkcs11-key LABEL]
+//!   mnz-witness init     --dir DIR --log-key-id HEX [--mldsa44] [--pkcs11-module LIB --pkcs11-token LABEL --pkcs11-key LABEL]
+//!   mnz-witness add-mldsa44 --dir DIR
 //!   mnz-witness pubkey   --dir DIR
 //!   mnz-witness size     --dir DIR          (prints the tree size it holds)
 //!   mnz-witness observe  --dir DIR [FILE|-]  (bundle in, cosignature out)
@@ -21,6 +22,13 @@
 //!
 //! With `--pkcs11-*` the witness key is generated inside a PKCS#11 token; the
 //! PIN comes from `MNZ_PKCS11_PIN_FILE` (mode 0600) or `MNZ_PKCS11_PIN`.
+//!
+//! With `--mldsa44` (or `add-mldsa44` later) every cosignature carries an
+//! ML-DSA-44 (FIPS 204) signature as well, by a key whose seed is kept in
+//! DIR/witness.key (also beside a PKCS#11 key: tokens hold no ML-DSA keys
+//! yet). The key to give auditors is then `ED25519+MLDSA44` (hex); pinned
+//! so, the witness counts only with both signatures. Heads for gossip stay
+//! signed with Ed25519 alone.
 //!
 //! observe exit codes: 0 = countersigned, 1 = refused, 3 = LOG MISBEHAVIOUR
 //! (the evidence JSON is printed on stdout), 2 = usage or I/O error.
@@ -45,7 +53,9 @@ const MAX_INPUT: u64 = 16 * 1024 * 1024;
 const USAGE: &str = "mnz-witness — independent checkpoint witness
 
 USAGE:
-  mnz-witness init     --dir DIR --log-key-id HEX [--pkcs11-module LIB --pkcs11-token LABEL --pkcs11-key LABEL]
+  mnz-witness init     --dir DIR --log-key-id HEX [--mldsa44]
+                       [--pkcs11-module LIB --pkcs11-token LABEL --pkcs11-key LABEL]
+  mnz-witness add-mldsa44 --dir DIR
   mnz-witness pubkey   --dir DIR
   mnz-witness size     --dir DIR
   mnz-witness observe  --dir DIR [FILE|-]
@@ -106,7 +116,7 @@ fn main() {
             "listen",
             "prefix",
         ],
-        &[],
+        &["mldsa44"],
     )
     .unwrap_or_else(|e| die(2, format!("{e}\n\n{USAGE}")));
     let dir = || Path::new(a.req("dir").unwrap_or_else(|e| die(2, e))).to_path_buf();
@@ -114,25 +124,41 @@ fn main() {
         "init" => {
             let kid = hash32(a.req("log-key-id").unwrap_or_else(|e| die(2, e)))
                 .unwrap_or_else(|e| die(2, format!("--log-key-id: {e}")));
-            let pk = match (
+            let hsm = match (
                 a.get("pkcs11-module"),
                 a.get("pkcs11-token"),
                 a.get("pkcs11-key"),
             ) {
-                (None, None, None) => Witness::init(&dir(), &kid),
-                (Some(m), Some(t), Some(k)) => Witness::init_with_pkcs11(&dir(), &kid, m, t, k),
+                (None, None, None) => None,
+                (Some(m), Some(t), Some(k)) => Some((m, t, k)),
                 _ => die(
                     2,
                     "--pkcs11-module, --pkcs11-token and --pkcs11-key go together",
                 ),
+            };
+            let key = match (a.flag("mldsa44"), hsm) {
+                (true, hsm) => Witness::init_hybrid(&dir(), &kid, hsm),
+                (false, None) => Witness::init(&dir(), &kid).map(|pk| to_hex(&pk)),
+                (false, Some((m, t, k))) => {
+                    Witness::init_with_pkcs11(&dir(), &kid, m, t, k).map(|pk| to_hex(&pk))
+                }
             }
             .unwrap_or_else(|e| die(2, e));
-            println!("{}", to_hex(&pk));
+            println!("{key}");
             eprintln!("witness created; give this public key to auditors");
         }
         "pubkey" => {
             let w = Witness::open(&dir()).unwrap_or_else(|e| die(2, e));
-            println!("{}", to_hex(&w.public_key()));
+            println!("{}", w.key_string());
+        }
+        "add-mldsa44" => {
+            let mut w = Witness::open(&dir()).unwrap_or_else(|e| die(2, e));
+            let key = w.add_mldsa44().unwrap_or_else(|e| die(2, e));
+            println!("{key}");
+            eprintln!(
+                "cosignatures now carry an ML-DSA-44 signature too; give auditors this key \
+                 (pinned so, the witness counts only with both signatures)"
+            );
         }
         "head" => {
             let w = Witness::open(&dir()).unwrap_or_else(|e| die(2, e));

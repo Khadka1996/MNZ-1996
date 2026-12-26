@@ -18,7 +18,12 @@
 //! * **sealed by a TPM** (optional, [`Agent::init_sealed`], [`Agent::seal`]):
 //!   the state file holds the seed sealed by this machine's TPM instead of
 //!   the seed, sealed again at every new epoch, so a copied state file signs
-//!   nothing elsewhere (see [`crate::tpm`]).
+//!   nothing elsewhere (see [`crate::tpm`]);
+//! * **ML-DSA-44 beside Ed25519** (optional, [`Agent::init_hybrid`],
+//!   [`Agent::add_mldsa44`]): from a given epoch on every event carries an
+//!   ML-DSA-44 (FIPS 204) signature too, by a key derived from the same
+//!   epoch seed, so the ratchet and the TPM cover it as well. The ledger
+//!   then wants both. It costs about 4.9 KB per event.
 
 use std::path::{Path, PathBuf};
 
@@ -29,7 +34,10 @@ use crate::bundle::{from_hex, to_hex};
 use crate::fsutil::{atomic_write, create_secret, now_secs, random32, read_secret};
 use crate::store::{AgentKeyPayload, Submission, WireAuth, MAX_PAYLOAD};
 use crate::tpm::{self, Sealed};
-use crate::{agent_public_key, agent_sign, ratchet_seed, Event, AGENT_KEY_EVENT};
+use crate::{
+    agent_mldsa44_public_key, agent_public_key, agent_sign, agent_sign_mldsa44, ratchet_seed,
+    Event, AGENT_KEY_EVENT,
+};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,6 +73,9 @@ struct StateFile {
     /// Entries logged since that one whose number was not found.
     #[serde(default)]
     journal_unnumbered: u64,
+    /// The first epoch whose key has an ML-DSA-44 half.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mldsa44_from: Option<u64>,
 }
 
 impl Drop for StateFile {
@@ -123,6 +134,16 @@ pub struct Agent {
     /// Entries logged since then whose number was not found: read, not
     /// gone. Saved with the next event.
     pub journal_unnumbered: u64,
+    /// The first epoch that signs with ML-DSA-44 as well, if any.
+    mldsa44_from: Option<u64>,
+}
+
+/// A key as `mnz-ledger register-host` takes it.
+fn key_string(ed25519: &[u8; 32], mldsa44: Option<&[u8]>) -> String {
+    match mldsa44 {
+        Some(ml) => format!("{}+{}", to_hex(ed25519), to_hex(ml)),
+        None => to_hex(ed25519),
+    }
 }
 
 /// Cut a payload to the ledger's limit at a character boundary.
@@ -142,7 +163,20 @@ impl Agent {
     /// Create a new agent state with a fresh epoch-0 key. Returns the public
     /// key to enrol with `mnz-ledger register-host`.
     pub fn init(path: &Path, tenant: &str, host: &str) -> Result<[u8; 32], String> {
-        Self::create(path, tenant, host, None)
+        Self::create(path, tenant, host, None, false).map(|(pk, _)| pk)
+    }
+
+    /// [`Agent::init`] for an agent that signs with ML-DSA-44 too, from its
+    /// first event (sealed by the TPM if `tpm` says so, as in
+    /// [`Agent::init_sealed`]). Returns the key to enrol, `ED25519+MLDSA44`.
+    pub fn init_hybrid(
+        path: &Path,
+        tenant: &str,
+        host: &str,
+        tpm: Option<(&[u8], Option<&str>)>,
+    ) -> Result<String, String> {
+        let (pk, ml) = Self::create(path, tenant, host, tpm, true)?;
+        Ok(key_string(&pk, ml.as_deref()))
     }
 
     /// [`Agent::init`], the seed sealed by this machine's TPM (bound to
@@ -154,7 +188,7 @@ impl Agent {
         pcrs: &[u8],
         tcti: Option<&str>,
     ) -> Result<[u8; 32], String> {
-        Self::create(path, tenant, host, Some((pcrs, tcti)))
+        Self::create(path, tenant, host, Some((pcrs, tcti)), false).map(|(pk, _)| pk)
     }
 
     fn create(
@@ -162,7 +196,8 @@ impl Agent {
         tenant: &str,
         host: &str,
         tpm: Option<(&[u8], Option<&str>)>,
-    ) -> Result<[u8; 32], String> {
+        mldsa44: bool,
+    ) -> Result<([u8; 32], Option<Vec<u8>>), String> {
         if tenant.is_empty() || host.is_empty() || tenant.starts_with('@') || host.starts_with('@')
         {
             return Err("tenant and host must be non-empty and must not start with '@'".into());
@@ -195,9 +230,13 @@ impl Agent {
             cursor: None,
             journal_seq: None,
             journal_unnumbered: 0,
+            mldsa44_from: mldsa44.then_some(0),
         };
         create_secret(path, &st.to_json()?)?;
-        Ok(agent_public_key(&seed))
+        Ok((
+            agent_public_key(&seed),
+            mldsa44.then(|| agent_mldsa44_public_key(&seed)),
+        ))
     }
 
     pub fn open(path: &Path) -> Result<Agent, String> {
@@ -241,6 +280,7 @@ impl Agent {
             cursor: st.cursor.take(),
             journal_seq: st.journal_seq.take(),
             journal_unnumbered: st.journal_unnumbered,
+            mldsa44_from: st.mldsa44_from,
         })
     }
 
@@ -265,6 +305,7 @@ impl Agent {
             cursor: self.cursor.clone(),
             journal_seq: self.journal_seq.clone(),
             journal_unnumbered: self.journal_unnumbered,
+            mldsa44_from: self.mldsa44_from,
         };
         atomic_write(&self.path, &st.to_json()?, true)
     }
@@ -320,6 +361,36 @@ impl Agent {
         agent_public_key(&self.seed)
     }
 
+    /// Whether epoch `epoch`'s key has an ML-DSA-44 half.
+    fn hybrid_at(&self, epoch: u64) -> bool {
+        self.mldsa44_from.is_some_and(|f| epoch >= f)
+    }
+
+    /// Current epoch key as `mnz-ledger register-host` takes it: Ed25519
+    /// hex, `ED25519+MLDSA44` if it signs with both.
+    pub fn key(&self) -> String {
+        let ml = self
+            .hybrid_at(self.epoch)
+            .then(|| agent_mldsa44_public_key(&self.seed));
+        key_string(&self.public_key(), ml.as_deref())
+    }
+
+    /// Sign with ML-DSA-44 too from the next epoch on: its key, announced
+    /// by the current one at the next rotation, has an ML-DSA-44 half.
+    /// Returns that epoch. Refused if the agent does so already.
+    pub fn add_mldsa44(&mut self) -> Result<u64, String> {
+        if let Some(f) = self.mldsa44_from {
+            return Err(format!(
+                "{}: signs with ML-DSA-44 already (from epoch {f})",
+                self.path.display()
+            ));
+        }
+        let from = self.epoch.checked_add(1).ok_or("epoch exhausted")?;
+        self.mldsa44_from = Some(from);
+        self.save()?;
+        Ok(from)
+    }
+
     /// Lines to send first after a restart (an unconfirmed key announcement).
     pub fn startup_lines(&self) -> Vec<String> {
         self.pending.iter().cloned().collect()
@@ -343,9 +414,15 @@ impl Agent {
             severity: severity.into(),
             payload: clip_payload(payload),
         };
+        let mldsa44 = if self.hybrid_at(self.epoch) {
+            Some(to_hex(&agent_sign_mldsa44(&self.seed, &e, self.epoch)?))
+        } else {
+            None
+        };
         let auth = WireAuth {
             epoch: self.epoch,
             sig: to_hex(&agent_sign(&self.seed, &e, self.epoch)),
+            mldsa44,
         };
         serde_json::to_string(&Submission::from_event(&e, Some(auth))).map_err(|e| e.to_string())
     }
@@ -358,6 +435,9 @@ impl Agent {
         let payload = serde_json::to_string(&AgentKeyPayload {
             epoch: next_epoch,
             ed25519: to_hex(&agent_public_key(&next)),
+            mldsa44: self
+                .hybrid_at(next_epoch)
+                .then(|| to_hex(&agent_mldsa44_public_key(&next))),
         })
         .map_err(|e| e.to_string())?;
         let ann = self.sign_line(self.next_seq, AGENT_KEY_EVENT, "info", &payload)?;
@@ -549,6 +629,87 @@ mod tests {
             s.submit(&after[0], true).unwrap(),
             Outcome::Accepted { gap: Some(_) }
         ));
+        s.checkpoint().unwrap();
+        assert!(s.verify().problems.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Every line of `lines` is accepted; returns them.
+    fn ship(s: &mut Store, lines: Vec<String>) -> Vec<String> {
+        for l in &lines {
+            assert_eq!(
+                s.submit(l, true).unwrap(),
+                Outcome::Accepted { gap: None },
+                "{l}"
+            );
+        }
+        lines
+    }
+
+    fn mldsa_of(line: &str) -> Option<String> {
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        v["auth"]["mldsa44"].as_str().map(String::from)
+    }
+
+    #[test]
+    fn a_hybrid_agent_signs_with_both_through_rotations() {
+        let base = crate::fsutil::test_dir("agent-hybrid");
+        let (st, store) = (base.join("agent.json"), base.join("store"));
+        let key = Agent::init_hybrid(&st, "acme", "web-1", None).unwrap();
+        let (ed, ml) = key.split_once('+').unwrap();
+        assert_eq!((ed.len(), ml.len()), (64, 2 * 1312));
+        Store::init(&store).unwrap();
+        let mut s = Store::open(&store, true).unwrap();
+        s.register_host("acme", "web-1", &key).unwrap();
+        let mut a = Agent::open(&st).unwrap();
+        assert_eq!(a.key(), key);
+        for i in 0..7 {
+            for l in ship(
+                &mut s,
+                a.event("log.line", "info", &format!("{i}"), 1, 3).unwrap(),
+            ) {
+                assert_eq!(mldsa_of(&l).unwrap().len(), 2 * 2420);
+            }
+        }
+        assert_eq!(a.epoch, 2);
+        assert_ne!(a.key(), key);
+        assert!(a.key().contains('+'));
+        // it keeps signing with both after a restart
+        let mut a = Agent::open(&st).unwrap();
+        let l = ship(&mut s, a.event("log.line", "info", "x", 1, 0).unwrap());
+        assert!(mldsa_of(&l[0]).is_some());
+        assert!(a.add_mldsa44().is_err());
+        s.checkpoint().unwrap();
+        assert!(s.verify().problems.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_agent_takes_on_ml_dsa_from_its_next_key() {
+        let base = crate::fsutil::test_dir("agent-add-mldsa");
+        let (st, store) = (base.join("agent.json"), base.join("store"));
+        let pk = Agent::init(&st, "acme", "web-1").unwrap();
+        Store::init(&store).unwrap();
+        let mut s = Store::open(&store, true).unwrap();
+        s.register_host("acme", "web-1", &to_hex(&pk)).unwrap();
+        let mut a = Agent::open(&st).unwrap();
+        assert_eq!(a.key(), to_hex(&pk));
+        let l = ship(&mut s, a.event("log.line", "info", "a", 1, 2).unwrap());
+        assert!(mldsa_of(&l[0]).is_none());
+        assert_eq!(a.add_mldsa44().unwrap(), 1);
+        assert!(a.add_mldsa44().is_err());
+        // still Ed25519 alone in this epoch, and the choice survives a restart
+        let mut a = Agent::open(&st).unwrap();
+        assert!(!a.key().contains('+'));
+        let l = ship(&mut s, a.event("log.line", "info", "b", 1, 2).unwrap());
+        assert!(mldsa_of(&l[0]).is_none());
+        // the rotation announces a key with both halves, signed by Ed25519
+        let l = ship(&mut s, a.event("log.line", "info", "c", 1, 2).unwrap());
+        assert_eq!(l.len(), 2);
+        assert!(mldsa_of(&l[0]).is_none());
+        assert!(l[0].contains("mldsa44"));
+        assert!(mldsa_of(&l[1]).is_some());
+        assert!(a.key().contains('+'));
         s.checkpoint().unwrap();
         assert!(s.verify().problems.is_empty());
         let _ = std::fs::remove_dir_all(&base);

@@ -1627,6 +1627,40 @@ pub fn verify_agent_sig(public_key: &[u8], e: &Event, epoch: u64, sig: &[u8]) ->
     verify_ed25519_sig(public_key, &agent_signing_bytes(e, epoch), sig)
 }
 
+// An agent may sign with ML-DSA-44 (FIPS 204) as well, never instead: over
+// the same bytes, with its own context string, by a key derived from the same
+// epoch seed (so the ratchet and a TPM-sealed seed cover it too).
+
+const DOMAIN_AGENT_MLDSA: &[u8] = b"SHIELD-v1-AGENT-MLDSA44";
+const CTX_AGENT_MLDSA: &[u8] = b"MNZ-1996 agent event";
+
+fn agent_mldsa44_key(seed: &[u8; 32]) -> c2sp::MlDsa44Key {
+    let mut k = sha3(&[DOMAIN_AGENT_MLDSA, seed]);
+    let key = c2sp::MlDsa44Key::from_seed(&k);
+    k.fill(0);
+    key
+}
+
+/// The ML-DSA-44 public key for an epoch seed.
+pub fn agent_mldsa44_public_key(seed: &[u8; 32]) -> Vec<u8> {
+    agent_mldsa44_key(seed).public_key()
+}
+
+/// Sign an event as epoch `epoch` with that epoch's seed, with ML-DSA-44.
+pub fn agent_sign_mldsa44(seed: &[u8; 32], e: &Event, epoch: u64) -> Result<Vec<u8>, String> {
+    agent_mldsa44_key(seed).sign_in(&agent_signing_bytes(e, epoch), CTX_AGENT_MLDSA)
+}
+
+/// Verify an agent's ML-DSA-44 event signature.
+pub fn verify_agent_mldsa44_sig(public_key: &[u8], e: &Event, epoch: u64, sig: &[u8]) -> bool {
+    c2sp::verify_mldsa44_sig(
+        public_key,
+        &agent_signing_bytes(e, epoch),
+        sig,
+        CTX_AGENT_MLDSA,
+    )
+}
+
 // ============================ witness cosignatures ============================
 //
 // A witness is an independent party that remembers the last checkpoint it saw
@@ -1654,6 +1688,40 @@ pub fn verify_witness_sig(public_key: &[u8], cp: &Checkpoint, sig: &[u8]) -> boo
     verify_ed25519_sig(public_key, &witness_signing_bytes(cp), sig)
 }
 
+// A witness may countersign with ML-DSA-44 (FIPS 204) as well, never
+// instead: over the same bytes, with its own context string, by a key from
+// a seed of its own (an Ed25519 key in a PKCS#11 token has no seed to share).
+
+const DOMAIN_WITNESS_MLDSA: &[u8] = b"SHIELD-v1-WITNESS-MLDSA44";
+const CTX_WITNESS_MLDSA: &[u8] = b"MNZ-1996 witness cosignature";
+
+fn witness_mldsa44_key(seed: &[u8; 32]) -> c2sp::MlDsa44Key {
+    let mut k = sha3(&[DOMAIN_WITNESS_MLDSA, seed]);
+    let key = c2sp::MlDsa44Key::from_seed(&k);
+    k.fill(0);
+    key
+}
+
+/// A witness's ML-DSA-44 public key, from its ML-DSA seed.
+pub fn witness_mldsa44_public_key(seed: &[u8; 32]) -> Vec<u8> {
+    witness_mldsa44_key(seed).public_key()
+}
+
+/// A witness's ML-DSA-44 countersignature over a checkpoint.
+pub fn witness_sign_mldsa44(seed: &[u8; 32], cp: &Checkpoint) -> Result<Vec<u8>, String> {
+    witness_mldsa44_key(seed).sign_in(&witness_signing_bytes(cp), CTX_WITNESS_MLDSA)
+}
+
+/// Verify a witness's ML-DSA-44 countersignature.
+pub fn verify_witness_mldsa44_sig(public_key: &[u8], cp: &Checkpoint, sig: &[u8]) -> bool {
+    c2sp::verify_mldsa44_sig(
+        public_key,
+        &witness_signing_bytes(cp),
+        sig,
+        CTX_WITNESS_MLDSA,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1663,6 +1731,72 @@ mod tests {
     /// building blocks in field order. An independent reader recovers every
     /// field, for every combination of text lengths 0 to 2 in the five
     /// event fields (243) and algorithm names of 0 to 40 bytes.
+    #[test]
+    fn a_witness_countersigns_with_ml_dsa_44_beside_ed25519() {
+        let led = led_of((0..5).map(|i| ev(i, "t", "info", "p")).collect());
+        let cp = |counter| led.checkpoint(counter, 10);
+        let seed = [7u8; 32];
+        let pk = witness_mldsa44_public_key(&seed);
+        assert_eq!(pk.len(), 1312);
+        let sig = witness_sign_mldsa44(&seed, &cp(5)).unwrap();
+        assert!(verify_witness_mldsa44_sig(&pk, &cp(5), &sig));
+        assert!(!verify_witness_mldsa44_sig(&pk, &cp(6), &sig));
+        assert!(!verify_witness_mldsa44_sig(
+            &witness_mldsa44_public_key(&[8; 32]),
+            &cp(5),
+            &sig
+        ));
+        // its own context and key: not an agent's, nor a bare C2SP signature
+        assert_ne!(pk, agent_mldsa44_public_key(&seed));
+        assert!(!c2sp::verify_mldsa44_sig(
+            &pk,
+            &witness_signing_bytes(&cp(5)),
+            &sig,
+            b""
+        ));
+        assert!(!c2sp::verify_mldsa44_sig(
+            &pk,
+            &witness_signing_bytes(&cp(5)),
+            &sig,
+            b"MNZ-1996 agent event"
+        ));
+    }
+
+    #[test]
+    fn an_agent_signs_with_ml_dsa_44_beside_ed25519() {
+        let (s0, e) = ([5u8; 32], ev(3, "auth", "info", "x"));
+        let pk = agent_mldsa44_public_key(&s0);
+        assert_eq!(pk.len(), 1312);
+        let sig = agent_sign_mldsa44(&s0, &e, 0).unwrap();
+        assert_eq!(sig.len(), 2420);
+        assert!(verify_agent_mldsa44_sig(&pk, &e, 0, &sig));
+        // another epoch, event, key: no
+        assert!(!verify_agent_mldsa44_sig(&pk, &e, 1, &sig));
+        assert!(!verify_agent_mldsa44_sig(
+            &pk,
+            &ev(4, "auth", "info", "x"),
+            0,
+            &sig
+        ));
+        let s1 = ratchet_seed(&s0);
+        assert_ne!(agent_mldsa44_public_key(&s1), pk);
+        assert!(!verify_agent_mldsa44_sig(
+            &agent_mldsa44_public_key(&s1),
+            &e,
+            0,
+            &sig
+        ));
+        // its own context: not a C2SP cosignature (empty context) of the bytes
+        assert!(!c2sp::verify_mldsa44_sig(
+            &pk,
+            &agent_signing_bytes(&e, 0),
+            &sig,
+            b""
+        ));
+        // derived apart from the Ed25519 key: not the seed itself
+        assert_ne!(pk, c2sp::MlDsa44Key::from_seed(&s0).public_key());
+    }
+
     #[test]
     fn encodings_decode_field_by_field() {
         fn take<'a>(b: &mut &'a [u8], n: usize) -> &'a [u8] {

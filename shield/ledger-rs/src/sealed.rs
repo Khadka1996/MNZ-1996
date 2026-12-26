@@ -86,6 +86,9 @@ struct Inner {
     /// the agent's signature (hex), if it signed
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sig: Option<String>,
+    /// its ML-DSA-44 signature (hex), if it signed with both
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mldsa44: Option<String>,
 }
 
 /// What the AEAD authenticates: everything of the event but the payload,
@@ -254,6 +257,7 @@ impl Vault {
             serde_json::to_vec(&Inner {
                 payload: e.payload.clone(),
                 sig: auth.map(|a| a.sig.clone()),
+                mldsa44: auth.and_then(|a| a.mldsa44.clone()),
             })
             .map_err(|e| e.to_string())?,
         );
@@ -287,9 +291,13 @@ impl Vault {
         let inner = Zeroizing::new(open_bytes(&k, &nonce, &aad(e, &env.key, env.epoch), &text)?);
         let inner: Inner =
             serde_json::from_slice(&inner).map_err(|e| format!("sealed payload: {e}"))?;
-        let auth = match (env.epoch, inner.sig) {
-            (Some(epoch), Some(sig)) => Some(WireAuth { epoch, sig }),
-            (None, None) => None,
+        let auth = match (env.epoch, inner.sig, inner.mldsa44) {
+            (Some(epoch), Some(sig), mldsa44) => Some(WireAuth {
+                epoch,
+                sig,
+                mldsa44,
+            }),
+            (None, None, None) => None,
             _ => return Err("sealed payload: an epoch without a signature".into()),
         };
         Ok(Opened::Open {
@@ -482,6 +490,7 @@ mod tests {
         let auth = WireAuth {
             epoch: 3,
             sig: "ab".repeat(64),
+            mldsa44: None,
         };
         let e = ev("web-1", 7, T, "user=alice from 10.0.0.5");
         for a in [Some(&auth), None] {
@@ -541,6 +550,7 @@ mod tests {
         let auth = WireAuth {
             epoch: 0,
             sig: "ab".repeat(64),
+            mldsa44: None,
         };
         let signed = v.seal(&e, Some(&auth)).unwrap();
         let mut env = envelope(&signed).unwrap();

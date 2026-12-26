@@ -79,6 +79,7 @@ fn main() {
         let auth = signed.then(|| WireAuth {
             epoch: 0,
             sig: to_hex(&agent_sign(&seed(i % 8), &e, 0)),
+            mldsa44: None,
         });
         let line = serde_json::to_string(&Submission::from_event(&e, auth)).unwrap();
         if batch > 1 && open == 0 {

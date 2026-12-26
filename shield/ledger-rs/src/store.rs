@@ -55,8 +55,8 @@ use crate::sealed::{Opened, Vault};
 use crate::seen::{Seen, SeenSaved};
 use crate::spill::Spill;
 use crate::{
-    agent_signing_bytes, check_progression_with, genesis_tip, sha3, verify_agent_sig,
-    verify_replayed, verify_snapshot, verify_witness_sig, Checkpoint, Event, Hash,
+    agent_signing_bytes, check_progression_with, genesis_tip, sha3, verify_agent_mldsa44_sig,
+    verify_agent_sig, verify_replayed, verify_snapshot, Checkpoint, Event, Hash,
     HybridCheckpointSigner, HybridSignedCheckpoint, KeyRotation, KeySchedule, LogIndex, SeqAnomaly,
     SeqAnomalyKind, SeqChecker, AGENT_KEY_EVENT, ALG_HYBRID_ED25519_MLDSA65,
 };
@@ -149,6 +149,9 @@ pub struct DecoyTouches {
 pub struct WireAuth {
     pub epoch: u64,
     pub sig: String,
+    /// the agent's ML-DSA-44 signature (hex), for a host whose key has one
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mldsa44: Option<String>,
 }
 
 /// One line of `events.jsonl`.
@@ -231,6 +234,9 @@ struct ErasedKey {
 pub struct AgentKeyPayload {
     pub epoch: u64,
     pub ed25519: String,
+    /// its ML-DSA-44 half (hex): once a host has one, every next key does
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mldsa44: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -247,6 +253,8 @@ struct HostRegisteredPayload {
     tenant: String,
     host: String,
     ed25519: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mldsa44: Option<String>,
 }
 
 /// What [`Store::compress_archive`] did: files compressed, their bytes
@@ -678,10 +686,13 @@ struct SnapshotFile {
 
 // ----------------------------- admission rules -----------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct HostKey {
     epoch: u64,
     pubkey: [u8; 32],
+    /// its ML-DSA-44 half (hex), if it has one: then both sign every event
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mldsa44: Option<String>,
 }
 
 type HostId = (String, String);
@@ -854,6 +865,10 @@ fn event_digest(e: &Event, auth: Option<&WireAuth>) -> Hash {
     let mut b = agent_signing_bytes(e, auth.map_or(u64::MAX, |a| a.epoch));
     if let Some(a) = auth {
         b.extend_from_slice(a.sig.to_ascii_lowercase().as_bytes());
+        if let Some(m) = &a.mldsa44 {
+            b.extend_from_slice(b"\0mldsa44:");
+            b.extend_from_slice(m.to_ascii_lowercase().as_bytes());
+        }
     }
     Sha3_256::digest(&b).into()
 }
@@ -980,9 +995,47 @@ impl Tracker {
                 if check_sig && !ok() {
                     return Verdict::Reject("agent signature does not verify".into());
                 }
+                // both halves of a hybrid key sign; neither stands in for the
+                // other (not checked where signatures are not: an erased one)
+                if check_sig {
+                    match (&k.mldsa44, &a.mldsa44) {
+                        (Some(pk), Some(sig)) => {
+                            let ok = from_hex(pk).ok().zip(from_hex(sig).ok()).is_some_and(
+                                |(pk, sig)| verify_agent_mldsa44_sig(&pk, e, a.epoch, &sig),
+                            );
+                            if !ok {
+                                return Verdict::Reject(
+                                    "agent ML-DSA-44 signature does not verify".into(),
+                                );
+                            }
+                        }
+                        (Some(_), None) => {
+                            return Verdict::Reject(
+                                "the host's key has an ML-DSA-44 half: its ML-DSA-44 signature \
+                                 is missing"
+                                    .into(),
+                            )
+                        }
+                        (None, Some(_)) => {
+                            return Verdict::Reject(
+                                "an ML-DSA-44 signature from a host with no ML-DSA-44 key".into(),
+                            )
+                        }
+                        (None, None) => {}
+                    }
+                }
                 if e.event_type == AGENT_KEY_EVENT {
                     if let Err(r) = parse_key_payload(&e.payload, k.epoch) {
                         return Verdict::Reject(r);
+                    }
+                    match announced_mldsa44(&e.payload) {
+                        Err(r) => return Verdict::Reject(r),
+                        Ok(None) if k.mldsa44.is_some() => {
+                            return Verdict::Reject(
+                                "the next key drops the host's ML-DSA-44 half: refused".into(),
+                            )
+                        }
+                        Ok(_) => {}
                     }
                 }
             }
@@ -1038,14 +1091,18 @@ impl Tracker {
         });
         self.seen.insert(h, e.seq_no, index);
         if key_change && e.event_type == AGENT_KEY_EVENT {
-            if let Some(k) = self.hosts.get(&key).copied() {
-                if let Ok(pk) = parse_key_payload(&e.payload, k.epoch) {
+            if let Some(k) = self.hosts.get(&key).cloned() {
+                if let (Ok(pk), Ok(mldsa44)) = (
+                    parse_key_payload(&e.payload, k.epoch),
+                    announced_mldsa44(&e.payload),
+                ) {
                     self.keys_used.insert(pk);
                     self.hosts.insert(
                         key,
                         HostKey {
                             epoch: k.epoch + 1,
                             pubkey: pk,
+                            mldsa44,
                         },
                     );
                 }
@@ -1178,6 +1235,7 @@ impl Tracker {
                 let p: HostRegisteredPayload = serde_json::from_str(&e.payload)
                     .map_err(|err| format!("bad host registration: {err}"))?;
                 let pk = hash32(&p.ed25519)?;
+                let mldsa44 = p.mldsa44.as_deref().map(mldsa44_hex).transpose()?;
                 let key = (p.tenant, p.host);
                 if self.hosts.contains_key(&key) {
                     return Err(format!("host {}/{} registered twice", key.0, key.1));
@@ -1199,6 +1257,7 @@ impl Tracker {
                     HostKey {
                         epoch: 0,
                         pubkey: pk,
+                        mldsa44,
                     },
                 );
             }
@@ -1284,6 +1343,20 @@ impl Tracker {
         self.note_admin(grant, e, index);
         problem.map_or(Ok(()), Err)
     }
+}
+
+/// The ML-DSA-44 half of an announced key (lowercase hex), if it has one.
+fn announced_mldsa44(payload: &str) -> Result<Option<String>, String> {
+    let p: AgentKeyPayload =
+        serde_json::from_str(payload).map_err(|e| format!("bad key announcement: {e}"))?;
+    p.mldsa44.as_deref().map(mldsa44_hex).transpose()
+}
+
+/// A valid ML-DSA-44 public key, as lowercase hex.
+fn mldsa44_hex(hex: &str) -> Result<String, String> {
+    crate::approval::mldsa44_key(hex)
+        .map(|k| to_hex(&k))
+        .map_err(|e| format!("ML-DSA-44 key: {e}"))
 }
 
 fn parse_key_payload(payload: &str, current_epoch: u64) -> Result<[u8; 32], String> {
@@ -1553,6 +1626,7 @@ fn read_sealed(vault: &Vault, e: &Event) -> Read {
             let auth = epoch.map(|epoch| WireAuth {
                 epoch,
                 sig: String::new(),
+                mldsa44: None,
             });
             Read::Erased(bare(String::new()), auth, key)
         }
@@ -1607,6 +1681,7 @@ fn judge(
             let a = epoch.map(|epoch| WireAuth {
                 epoch,
                 sig: String::new(),
+                mldsa44: None,
             });
             (
                 Event {
@@ -2970,15 +3045,15 @@ impl Store {
         })
     }
 
-    /// Enrol a host and its epoch-0 public key (from `mnz-agent init`).
-    pub fn register_host(
-        &mut self,
-        tenant: &str,
-        host: &str,
-        ed25519_hex: &str,
-    ) -> Result<(), String> {
+    /// Enrol a host and its epoch-0 public key (from `mnz-agent init`):
+    /// Ed25519 hex, or `ED25519+MLDSA44` hex for a hybrid agent.
+    pub fn register_host(&mut self, tenant: &str, host: &str, key: &str) -> Result<(), String> {
         check_id("tenant", tenant)?;
         check_id("host", host)?;
+        let (ed25519_hex, mldsa44) = match key.split_once('+') {
+            Some((ed, ml)) => (ed, Some(mldsa44_hex(ml)?)),
+            None => (key, None),
+        };
         let pk = hash32(ed25519_hex)?;
         parse_key_payload(
             &serde_json::json!({ "epoch": 1, "ed25519": to_hex(&pk) }).to_string(),
@@ -3000,6 +3075,7 @@ impl Store {
             tenant: tenant.into(),
             host: host.into(),
             ed25519: to_hex(&pk),
+            mldsa44,
         })
         .map_err(|e| e.to_string())?;
         self.append_ledger_event(EV_HOST_REGISTERED, "info", &p)
@@ -3693,9 +3769,7 @@ impl Store {
             .find(|s| s.checkpoint.counter == c.counter)
             .ok_or_else(|| format!("no checkpoint with counter {}", c.counter))?;
         let cp = sc.checkpoint.to_checkpoint()?;
-        let pk = from_hex(&c.cosignature.witness_key)?;
-        let sig = from_hex(&c.cosignature.signature)?;
-        if !verify_witness_sig(&pk, &cp, &sig) {
+        if !c.cosignature.verifies(&cp) {
             return Err("witness cosignature does not verify for that checkpoint".into());
         }
         let key = c.cosignature.witness_key.to_ascii_lowercase();
@@ -3987,15 +4061,7 @@ impl Store {
                 .iter()
                 .find(|s| s.checkpoint.counter == cs.counter)
                 .and_then(|s| s.checkpoint.to_checkpoint().ok())
-                .is_some_and(|cp| {
-                    match (
-                        from_hex(&cs.cosignature.witness_key),
-                        from_hex(&cs.cosignature.signature),
-                    ) {
-                        (Ok(pk), Ok(sig)) => verify_witness_sig(&pk, &cp, &sig),
-                        _ => false,
-                    }
-                });
+                .is_some_and(|cp| cs.cosignature.verifies(&cp));
             if !ok {
                 r.problems.push(format!(
                     "cosignature for checkpoint {} by {} does not verify",
@@ -4158,6 +4224,7 @@ mod tests {
         let auth = WireAuth {
             epoch,
             sig: to_hex(&agent_sign(seed, &e, epoch)),
+            mldsa44: None,
         };
         serde_json::to_string(&Submission::from_event(&e, Some(auth))).unwrap()
     }
@@ -4431,6 +4498,7 @@ mod tests {
             HostKey {
                 epoch: 0,
                 pubkey: pk0,
+                mldsa44: None,
             },
         );
         let mut e = base_event();
@@ -4443,7 +4511,8 @@ mod tests {
             t.hosts[&key],
             HostKey {
                 epoch: 0,
-                pubkey: pk0
+                pubkey: pk0,
+                mldsa44: None,
             }
         );
         // the same payload as a real agent.key event does rotate
@@ -4549,6 +4618,7 @@ mod tests {
             cosignature: WireCosignature {
                 witness_key: to_hex(&agent_public_key(&[seed; 32])),
                 signature: to_hex(&crate::witness_sign(&[seed; 32], &cp)),
+                mldsa44: None,
             },
         };
         assert!(s.add_cosig(cos(1)).unwrap());
@@ -5140,6 +5210,7 @@ mod tests {
             let auth = WireAuth {
                 epoch: 0,
                 sig: to_hex(&crate::agent_sign(k, &e, 0)),
+                mldsa44: None,
             };
             serde_json::to_string(&Submission::from_event(&e, Some(auth))).unwrap()
         };
@@ -7498,6 +7569,7 @@ mod tests {
                 tenant: "acme".into(),
                 host: "web-1".into(),
                 ed25519: agent_key(1),
+                mldsa44: None,
             })
             .unwrap();
             let late = ev(3, EV_HOST_REGISTERED, reg.clone(), 100 + 12 * 60);
@@ -7622,6 +7694,293 @@ mod tests {
         }
     }
 
+    // --------------------------- hybrid agent keys ---------------------------
+
+    mod hybrid {
+        use super::*;
+        use crate::{agent_mldsa44_public_key, agent_sign_mldsa44};
+
+        /// The key string `mnz-agent init --mldsa44` prints.
+        fn both(seed: &[u8; 32]) -> String {
+            format!(
+                "{}+{}",
+                to_hex(&agent_public_key(seed)),
+                to_hex(&agent_mldsa44_public_key(seed))
+            )
+        }
+
+        /// A line signed with Ed25519, and with ML-DSA-44 by `pq` (a seed).
+        fn line(
+            seed: &[u8; 32],
+            pq: Option<&[u8; 32]>,
+            epoch: u64,
+            seq: u64,
+            typ: &str,
+            payload: &str,
+        ) -> String {
+            let e = Event {
+                version: 1,
+                tenant_id: "acme".into(),
+                host_id: "web-1".into(),
+                seq_no: seq,
+                agent_time: 100 + seq,
+                ingest_time: 0,
+                event_type: typ.into(),
+                severity: "info".into(),
+                payload: payload.into(),
+            };
+            let auth = WireAuth {
+                epoch,
+                sig: to_hex(&agent_sign(seed, &e, epoch)),
+                mldsa44: pq.map(|p| to_hex(&agent_sign_mldsa44(p, &e, epoch).unwrap())),
+            };
+            serde_json::to_string(&Submission::from_event(&e, Some(auth))).unwrap()
+        }
+
+        fn announce(seed: &[u8; 32], pq: bool, epoch: u64, seq: u64) -> String {
+            let next = crate::ratchet_seed(seed);
+            let mut p = serde_json::json!({
+                "epoch": epoch + 1,
+                "ed25519": to_hex(&agent_public_key(&next)),
+            });
+            if pq {
+                p["mldsa44"] = to_hex(&agent_mldsa44_public_key(&next)).into();
+            }
+            let had = pq.then_some(seed);
+            line(seed, had, epoch, seq, AGENT_KEY_EVENT, &p.to_string())
+        }
+
+        fn refused(o: Outcome, why: &str) {
+            match o {
+                Outcome::Rejected(r) => assert!(r.contains(why), "{why}: {r}"),
+                other => panic!("{why}: {other:?}"),
+            }
+        }
+
+        #[test]
+        fn a_host_with_an_ml_dsa_key_signs_every_event_with_both() {
+            let d = tmpdir("hybrid");
+            Store::init(&d).unwrap();
+            let mut s = Store::open(&d, true).unwrap();
+            let s0 = [5u8; 32];
+            s.register_host("acme", "web-1", &both(&s0)).unwrap();
+            let ok = Outcome::Accepted { gap: None };
+            assert_eq!(
+                s.submit(&line(&s0, Some(&s0), 0, 0, "x", "a"), true)
+                    .unwrap(),
+                ok
+            );
+            // Ed25519 alone, or with another key's ML-DSA signature: refused
+            refused(
+                s.submit(&line(&s0, None, 0, 1, "x", "b"), true).unwrap(),
+                "ML-DSA-44",
+            );
+            let other = [9u8; 32];
+            refused(
+                s.submit(&line(&s0, Some(&other), 0, 1, "x", "b"), true)
+                    .unwrap(),
+                "ML-DSA-44",
+            );
+            // ML-DSA right, Ed25519 wrong: refused too
+            refused(
+                s.submit(&line(&other, Some(&s0), 0, 1, "x", "b"), true)
+                    .unwrap(),
+                "does not verify",
+            );
+            // the next key may not drop its ML-DSA half
+            let dropped = serde_json::json!({
+                "epoch": 1,
+                "ed25519": to_hex(&agent_public_key(&crate::ratchet_seed(&s0))),
+            });
+            let l = line(&s0, Some(&s0), 0, 1, AGENT_KEY_EVENT, &dropped.to_string());
+            refused(
+                s.submit(&l, true).unwrap(),
+                "drops the host's ML-DSA-44 half",
+            );
+            refused(
+                s.submit(&announce(&s0, false, 0, 1), true).unwrap(),
+                "ML-DSA-44",
+            );
+            assert_eq!(s.submit(&announce(&s0, true, 0, 1), true).unwrap(), ok);
+            let s1 = crate::ratchet_seed(&s0);
+            refused(
+                s.submit(&line(&s1, None, 1, 2, "x", "c"), true).unwrap(),
+                "ML-DSA-44",
+            );
+            let sent = line(&s1, Some(&s1), 1, 2, "x", "c");
+            assert_eq!(s.submit(&sent, true).unwrap(), ok);
+            assert_eq!(s.submit(&sent, true).unwrap(), Outcome::AlreadyLogged);
+            // the same event again with another ML-DSA signature is no re-send
+            let mut v: serde_json::Value = serde_json::from_str(&sent).unwrap();
+            let other_sig =
+                serde_json::from_str::<serde_json::Value>(&line(&s1, Some(&other), 1, 2, "x", "c"))
+                    .unwrap()["auth"]["mldsa44"]
+                    .clone();
+            v["auth"]["mldsa44"] = other_sig;
+            assert!(matches!(
+                s.submit(&v.to_string(), true).unwrap(),
+                Outcome::Rejected(_)
+            ));
+            s.checkpoint().unwrap();
+            drop(s);
+            // read again from the files, every signature checked again
+            let _ = std::fs::remove_dir_all(d.join(Store::INDEX));
+            let _ = std::fs::remove_file(d.join(Store::REPLAYED));
+            let r = Store::open(&d, false).unwrap().verify();
+            assert!(r.problems.is_empty(), "{r:?}");
+            // an ML-DSA signature changed on disk is found
+            let ev = d.join(Store::EVENTS);
+            let text = std::fs::read_to_string(&ev).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            // the last event signed with both (the refusal record follows it)
+            let i = lines
+                .iter()
+                .rposition(|l| l.contains("\"mldsa44\":\""))
+                .unwrap();
+            let mut v: serde_json::Value = serde_json::from_str(lines[i]).unwrap();
+            let bad = agent_sign_mldsa44(
+                &other,
+                &(&serde_json::from_value::<WireEvent>(v["event"].clone()).unwrap()).into(),
+                1,
+            )
+            .unwrap();
+            v["auth"]["mldsa44"] = to_hex(&bad).into();
+            let mut l: Vec<String> = lines.iter().map(|x| x.to_string()).collect();
+            l[i] = v.to_string();
+            std::fs::write(&ev, l.join("\n") + "\n").unwrap();
+            let _ = std::fs::remove_dir_all(d.join(Store::INDEX));
+            let _ = std::fs::remove_file(d.join(Store::REPLAYED));
+            let r = Store::open(&d, false).unwrap().verify();
+            assert!(r.problems.iter().any(|p| p.contains("ML-DSA-44")), "{r:?}");
+        }
+
+        #[test]
+        fn an_ed25519_host_takes_on_ml_dsa_at_its_next_key() {
+            let d = tmpdir("hybrid-upgrade");
+            Store::init(&d).unwrap();
+            let mut s = Store::open(&d, true).unwrap();
+            let s0 = [5u8; 32];
+            s.register_host("acme", "web-1", &to_hex(&agent_public_key(&s0)))
+                .unwrap();
+            let ok = Outcome::Accepted { gap: None };
+            // an ML-DSA signature from a host that has no ML-DSA key
+            refused(
+                s.submit(&line(&s0, Some(&s0), 0, 0, "x", "a"), true)
+                    .unwrap(),
+                "no ML-DSA-44 key",
+            );
+            assert_eq!(
+                s.submit(&line(&s0, None, 0, 0, "x", "a"), true).unwrap(),
+                ok
+            );
+            // its next key, announced under Ed25519 alone, adds ML-DSA
+            let next = crate::ratchet_seed(&s0);
+            let p = serde_json::json!({
+                "epoch": 1,
+                "ed25519": to_hex(&agent_public_key(&next)),
+                "mldsa44": to_hex(&agent_mldsa44_public_key(&next)),
+            });
+            let up = line(&s0, None, 0, 1, AGENT_KEY_EVENT, &p.to_string());
+            assert_eq!(s.submit(&up, true).unwrap(), ok);
+            refused(
+                s.submit(&line(&next, None, 1, 2, "x", "b"), true).unwrap(),
+                "ML-DSA-44",
+            );
+            assert_eq!(
+                s.submit(&line(&next, Some(&next), 1, 2, "x", "b"), true)
+                    .unwrap(),
+                ok
+            );
+            // a key that is not an ML-DSA-44 key is refused, at enrolment too
+            let mut bad = p.clone();
+            bad["epoch"] = 2.into();
+            bad["ed25519"] = to_hex(&agent_public_key(&crate::ratchet_seed(&next))).into();
+            bad["mldsa44"] = "00".repeat(32).into();
+            let l = line(&next, Some(&next), 1, 3, AGENT_KEY_EVENT, &bad.to_string());
+            refused(s.submit(&l, true).unwrap(), "ML-DSA-44");
+            let k = format!(
+                "{}+{}",
+                to_hex(&agent_public_key(&[7; 32])),
+                "00".repeat(32)
+            );
+            let e = s.register_host("acme", "web-9", &k).unwrap_err();
+            assert!(e.contains("ML-DSA-44"), "{e}");
+            s.checkpoint().unwrap();
+            drop(s);
+            let _ = std::fs::remove_dir_all(d.join(Store::INDEX));
+            let _ = std::fs::remove_file(d.join(Store::REPLAYED));
+            let r = Store::open(&d, false).unwrap().verify();
+            assert!(r.problems.is_empty(), "{r:?}");
+        }
+
+        #[test]
+        fn a_hybrid_cosignature_is_checked_whole() {
+            let d = tmpdir("hybrid-cosig");
+            Store::init(&d).unwrap();
+            let mut s = Store::open(&d, true).unwrap();
+            let k = [5u8; 32];
+            s.register_host("acme", "web-1", &to_hex(&agent_public_key(&k)))
+                .unwrap();
+            s.submit(&line(&k, None, 0, 0, "x", "a"), true).unwrap();
+            s.checkpoint().unwrap();
+            let cp = s.checkpoints()[0].checkpoint.to_checkpoint().unwrap();
+            let cos = |w: u8, ml: u8| StoredCosig {
+                counter: 1,
+                cosignature: WireCosignature {
+                    witness_key: to_hex(&agent_public_key(&[w; 32])),
+                    signature: to_hex(&crate::witness_sign(&[w; 32], &cp)),
+                    mldsa44: Some(crate::bundle::WireMlDsa {
+                        public_key: to_hex(&crate::witness_mldsa44_public_key(&[w; 32])),
+                        signature: to_hex(&crate::witness_sign_mldsa44(&[ml; 32], &cp).unwrap()),
+                    }),
+                },
+            };
+            // its ML-DSA half signed by another key: refused, nothing kept
+            assert!(s.add_cosig(cos(1, 2)).is_err());
+            assert!(s.add_cosig(cos(1, 1)).unwrap());
+            assert!(s.verify().problems.is_empty());
+            // its ML-DSA signature changed on disk: reported
+            let f = d.join(Store::COSIGS);
+            let text = std::fs::read_to_string(&f).unwrap();
+            let mut v: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+            v["cosignature"]["mldsa44"]["signature"] =
+                cos(1, 3).cosignature.mldsa44.unwrap().signature.into();
+            std::fs::write(&f, format!("{v}\n")).unwrap();
+            drop(s);
+            let r = Store::open(&d, false).unwrap().verify();
+            assert!(
+                r.problems
+                    .iter()
+                    .any(|p| p.contains("cosignature for checkpoint 1")),
+                "{r:?}"
+            );
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn a_sealed_hybrid_event_keeps_both_signatures_inside() {
+            let d = tmpdir("hybrid-sealed");
+            Store::init(&d).unwrap();
+            let mut s = Store::open(&d, true).unwrap();
+            let s0 = [5u8; 32];
+            s.register_host("acme", "web-1", &both(&s0)).unwrap();
+            s.seal_records().unwrap();
+            let l = line(&s0, Some(&s0), 0, 0, "x", "user=alice");
+            assert_eq!(s.submit(&l, true).unwrap(), Outcome::Accepted { gap: None });
+            // an exact re-send is known
+            assert_eq!(s.submit(&l, true).unwrap(), Outcome::AlreadyLogged);
+            s.checkpoint().unwrap();
+            drop(s);
+            let text = std::fs::read_to_string(d.join(Store::EVENTS)).unwrap();
+            let sub: Submission = serde_json::from_str(&l).unwrap();
+            assert!(!text.contains(&sub.auth.unwrap().mldsa44.unwrap()));
+            let _ = std::fs::remove_dir_all(d.join(Store::INDEX));
+            let _ = std::fs::remove_file(d.join(Store::REPLAYED));
+            let r = Store::open(&d, false).unwrap().verify();
+            assert!(r.problems.is_empty(), "{r:?}");
+        }
+    }
+
     // ----------------------------- sealed records -----------------------------
 
     mod sealing {
@@ -7716,6 +8075,7 @@ mod tests {
             let ann = serde_json::to_string(&AgentKeyPayload {
                 epoch: 1,
                 ed25519: next.clone(),
+                mldsa44: None,
             })
             .unwrap();
             let l2 = signed_line(&s0, 0, 2, AGENT_KEY_EVENT, &ann);
@@ -7974,6 +8334,7 @@ mod tests {
             let forged = WireAuth {
                 epoch: 0,
                 sig: to_hex(&agent_sign(&[9; 32], &e, 0)),
+                mldsa44: None,
             };
             for (inside, beside, want) in [
                 (Some(&forged), None, "signature"),

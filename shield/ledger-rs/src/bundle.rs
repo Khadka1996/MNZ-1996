@@ -346,6 +346,27 @@ pub fn rotation_chain(
 pub struct WireCosignature {
     pub witness_key: String, // 32-byte hex
     pub signature: String,   // 64-byte hex
+    /// a hybrid witness's ML-DSA-44 key and countersignature (hex)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mldsa44: Option<WireMlDsa>,
+}
+
+impl WireCosignature {
+    /// Do its signatures verify over `cp`: the Ed25519 one, and the
+    /// ML-DSA-44 one if it carries one? (Whose keys count is the auditor's
+    /// policy: see `check_witnesses`.)
+    pub fn verifies(&self, cp: &Checkpoint) -> bool {
+        let ed = match (from_hex(&self.witness_key), from_hex(&self.signature)) {
+            (Ok(pk), Ok(sig)) => verify_witness_sig(&pk, cp, &sig),
+            _ => false,
+        };
+        ed && self.mldsa44.as_ref().is_none_or(|m| {
+            match (from_hex(&m.public_key), from_hex(&m.signature)) {
+                (Ok(pk), Ok(sig)) => crate::verify_witness_mldsa44_sig(&pk, cp, &sig),
+                _ => false,
+            }
+        })
+    }
 }
 
 /// The auditor's witness policy: which witness keys count, and how many
@@ -914,21 +935,53 @@ fn check_witnesses(b: &Bundle, t: &TrustPolicy, cp: &Checkpoint, r: &mut VerifyR
         }
         return;
     };
-    let trusted: std::collections::BTreeSet<String> =
-        policy.keys.iter().map(|k| k.to_lowercase()).collect();
+    // a witness pinned as ED25519+MLDSA44 counts only with both
+    // signatures; pinned with two different ML-DSA keys, not at all
+    let mut trusted: std::collections::BTreeMap<String, Option<Option<String>>> =
+        std::collections::BTreeMap::new();
+    for k in &policy.keys {
+        let k = k.to_lowercase();
+        let (ed, ml) = match k.split_once('+') {
+            Some((ed, ml)) => (ed.to_string(), Some(ml.to_string())),
+            None => (k, None),
+        };
+        let pin = trusted.entry(ed).or_insert(Some(None));
+        *pin = match (pin.take(), ml) {
+            (Some(None), ml) | (Some(ml), None) => Some(ml),
+            (Some(Some(a)), Some(b)) if a == b => Some(Some(a)),
+            _ => None,
+        };
+    }
     let mut valid = std::collections::BTreeSet::new();
     for c in &b.witness_cosignatures {
         let key = c.witness_key.to_lowercase();
-        if !trusted.contains(&key) {
-            r.notes
-                .push(format!("cosignature from untrusted witness {key} ignored"));
+        let pinned_ml = match trusted.get(&key) {
+            None => {
+                r.notes
+                    .push(format!("cosignature from untrusted witness {key} ignored"));
+                continue;
+            }
+            Some(None) => {
+                r.notes.push(format!(
+                    "witness {key} is pinned with two different ML-DSA-44 keys; not counted"
+                ));
+                continue;
+            }
+            Some(Some(ml)) => ml,
+        };
+        let has_pinned_ml = match (pinned_ml, &c.mldsa44) {
+            (Some(pin), Some(m)) => m.public_key.to_lowercase() == *pin,
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        if !has_pinned_ml {
+            r.notes.push(format!(
+                "cosignature from trusted witness {key} lacks its pinned ML-DSA-44 key's \
+                 signature; not counted"
+            ));
             continue;
         }
-        let ok = match (from_hex(&key), from_hex(&c.signature)) {
-            (Ok(pk), Ok(sig)) => verify_witness_sig(&pk, cp, &sig),
-            _ => false,
-        };
-        if ok {
+        if c.verifies(cp) {
             valid.insert(key);
         } else {
             r.notes
@@ -1803,8 +1856,71 @@ mod tests {
         b.witness_cosignatures.push(WireCosignature {
             witness_key: key.clone(),
             signature: to_hex(&crate::witness_sign(&s, &cp)),
+            mldsa44: None,
         });
         key
+    }
+
+    /// A hybrid cosignature from witness `seed` (ML-DSA seed `ml`); returns
+    /// the key to pin, `ED25519+MLDSA44`.
+    fn cosign_hybrid(b: &mut Bundle, seed: u8, ml: u8) -> String {
+        let ed = cosign(b, seed);
+        let cp = b.checkpoint.to_checkpoint().unwrap();
+        let pk = to_hex(&crate::witness_mldsa44_public_key(&[ml; 32]));
+        b.witness_cosignatures.last_mut().unwrap().mldsa44 = Some(WireMlDsa {
+            public_key: pk.clone(),
+            signature: to_hex(&crate::witness_sign_mldsa44(&[ml; 32], &cp).unwrap()),
+        });
+        format!("{ed}+{pk}")
+    }
+
+    #[test]
+    fn a_witness_pinned_with_ml_dsa_counts_only_with_both_signatures() {
+        let counts = |b: &Bundle, keys: Vec<String>| {
+            let mut p = pol();
+            p.witnesses = Some(WireTrustedWitnesses { keys, threshold: 1 });
+            let r = verify_bundle(b, &p);
+            assert_eq!(r.overall_ok, r.witness_ok == Some(true));
+            r.witness_ok == Some(true)
+        };
+        let mut b = sample_bundle(false);
+        let both = cosign_hybrid(&mut b, 1, 11);
+        let (ed, _) = both.split_once('+').unwrap();
+        let ed = ed.to_string();
+        assert!(counts(&b, vec![both.clone()]));
+        assert!(counts(&b, vec![both.to_uppercase()]));
+        // pinned by its Ed25519 key alone, its ML-DSA signature must still hold
+        assert!(counts(&b, vec![ed.clone()]));
+        assert!(counts(&b, vec![ed.clone(), both.clone()]));
+        // another ML-DSA key pinned, or two: no
+        let other = format!(
+            "{ed}+{}",
+            to_hex(&crate::witness_mldsa44_public_key(&[12; 32]))
+        );
+        assert!(!counts(&b, vec![other.clone()]));
+        assert!(!counts(&b, vec![both.clone(), other]));
+        // without its ML-DSA signature, a hybrid pin does not count
+        let mut bare = b.clone();
+        bare.witness_cosignatures[0].mldsa44 = None;
+        assert!(!counts(&bare, vec![both.clone()]));
+        assert!(counts(&bare, vec![ed.clone()]));
+        // an ML-DSA signature that does not verify spoils the cosignature
+        let mut bad = b.clone();
+        let m = bad.witness_cosignatures[0].mldsa44.as_mut().unwrap();
+        m.signature = to_hex(
+            &crate::witness_sign_mldsa44(&[12; 32], &b.checkpoint.to_checkpoint().unwrap())
+                .unwrap(),
+        );
+        assert!(!counts(&bad, vec![both.clone()]));
+        assert!(!counts(&bad, vec![ed.clone()]));
+        // another witness's ML-DSA key and signature do not stand in for the
+        // pinned one; pinned by Ed25519 alone, a valid half says nothing
+        let mut swapped = b.clone();
+        let mut b2 = sample_bundle(false);
+        cosign_hybrid(&mut b2, 2, 12);
+        swapped.witness_cosignatures[0].mldsa44 = b2.witness_cosignatures[0].mldsa44.clone();
+        assert!(!counts(&swapped, vec![both.clone()]));
+        assert!(counts(&swapped, vec![ed]));
     }
 
     #[test]

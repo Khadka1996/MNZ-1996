@@ -1,7 +1,9 @@
 //! Wycheproof (C2SP) adversarial test vectors, run against the exact
 //! functions that verify every checkpoint signature (`verify_ed25519_sig`,
-//! `verify_mldsa65_sig`) and every C2SP ML-DSA-44 cosignature
-//! (`c2sp::verify_mldsa44_sig`, and seeded ML-DSA-44 key generation), and
+//! `verify_mldsa65_sig`) and every ML-DSA-44 signature: C2SP cosignatures,
+//! and the optional ML-DSA-44 half of agent events and native witness
+//! cosignatures (`c2sp::verify_mldsa44_sig`, and seeded ML-DSA-44 key
+//! generation, which all of them use), and
 //! the XChaCha20-Poly1305 that seals stored records (`sealed::seal_bytes`,
 //! `sealed::open_bytes`).
 //!

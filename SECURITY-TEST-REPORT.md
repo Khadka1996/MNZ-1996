@@ -362,6 +362,23 @@ reference litewitness (`shield/interop/c2sp-interop.sh`).
 | Write events into the store's files after its last checkpoint, unsigned, sealed under a key already erased (whose signature is never checked), or naming another day's key | **Reported** by `verify-store`: sealed after its key's erasure was logged, or with a key that is not its own (`an_event_cannot_hide_behind_an_erased_key`) |
 | Export a sealed event to a SIEM, then change its body there | **Not proven, and said so**: the record matches its proof by its sealed form, and `mnz-verify --record` notes that the body beside it is not covered; a changed sealed form does not match (`a_sealed_event_goes_out_readable_and_its_proof_covers_the_sealed_form`) |
 
+### 2l. ML-DSA-44 beside Ed25519 for agents and witnesses
+
+| Attack or failure | Outcome |
+|---|---|
+| Send an event for a host whose key has an ML-DSA half with Ed25519 alone, with another key's ML-DSA signature, or with a right ML-DSA and a wrong Ed25519 signature | **Refused** (`a_host_with_an_ml_dsa_key_signs_every_event_with_both`) |
+| Announce the host's next key without its ML-DSA half (a downgrade) | **Refused**, even signed with both (same test) |
+| Send an ML-DSA signature from a host that has no ML-DSA key; announce or enrol a key that is not an ML-DSA-44 key | **Refused** (`an_ed25519_host_takes_on_ml_dsa_at_its_next_key`) |
+| Send a logged event again with another ML-DSA signature, as if it were a re-send | **Refused**, not taken as the same event (`a_host_with_an_ml_dsa_key_signs_every_event_with_both`) |
+| Strip the ML-DSA signature from a hybrid agent's line on its way to the ledger | **Refused** (`agents_sign_with_ml_dsa_44_beside_ed25519`, through the binaries) |
+| Change an agent's ML-DSA signature in the stored log | **Reported** by `verify-store`: "agent ML-DSA-44 signature does not verify" (same test; and from the files alone in the store test) |
+| Seal a hybrid event's payload | Both signatures go inside the envelope and are checked when the log is read (`a_sealed_hybrid_event_keeps_both_signatures_inside`) |
+| Count a witness pinned as `ED25519+MLDSA44` with a cosignature that lacks its ML-DSA half, carries another witness's, or when the policy pins two different ML-DSA keys for it | **Not counted** (`a_witness_pinned_with_ml_dsa_counts_only_with_both_signatures`; `witnesses_countersign_with_ml_dsa_44_beside_ed25519` through the binaries) |
+| A cosignature whose ML-DSA half does not verify, from a witness pinned by Ed25519 alone | **Not counted** (same test) |
+| Store a cosignature whose ML-DSA half another key signed, or change it in the store | **Refused** by `add-cosig`; **reported** by `verify-store` (`a_hybrid_cosignature_is_checked_whole`) |
+| Use an agent's ML-DSA signature as a witness's, or the other way round | **Fails**: own domain tags and context strings (`frozen_hybrid_vectors_still_hold`, `a_witness_countersigns_with_ml_dsa_44_beside_ed25519`) |
+| A change to the signed bytes, a tag or a context string | **Caught** by frozen vectors (`shield/testvectors/mnz-hybrid`, checksum in CI) |
+
 ## 3. Bugs found and fixed
 
 Every fix ships with a regression test, so it cannot silently come back.

@@ -1,11 +1,12 @@
 //! mnz-agent — host agent MVP (MNZ-1996-SHIELD).
 //!
 //!   mnz-agent init   --state FILE --tenant T --host H   (prints the key to register)
-//!                    [--tpm [--tpm-pcrs LIST] [--tpm-tcti TCTI]]
+//!                    [--mldsa44] [--tpm [--tpm-pcrs LIST] [--tpm-tcti TCTI]]
 //!   mnz-agent seal   --state FILE [--tpm-pcrs LIST] [--tpm-tcti TCTI]
+//!   mnz-agent add-mldsa44 --state FILE
 //!   mnz-agent pubkey --state FILE
 //!   mnz-agent join   --token TOKEN|- --connect HOST:PORT --server-name NAME --dir DIR
-//!                    [--state FILE] [--timeout SECS]
+//!                    [--state FILE] [--mldsa44] [--timeout SECS]
 //!   mnz-agent run    --state FILE SOURCE [--follow] [--heartbeat SECS]
 //!                    [--epoch-events N] [--type T]
 //!
@@ -37,6 +38,12 @@
 //! now: after a firmware or boot change the agent must be enrolled again.
 //! The TPM is used through the tpm2-tools programs; `--tpm-tcti` says how
 //! they reach it (TPM2TOOLS_TCTI; default: the kernel's /dev/tpmrm0).
+//!
+//! With `--mldsa44` every event is signed with ML-DSA-44 (FIPS 204) as well
+//! as Ed25519, and the key to register is `ED25519+MLDSA44` (hex). The
+//! ledger then refuses an event without both. `add-mldsa44` does the same
+//! for an agent already enrolled, from its next key on (the next epoch);
+//! it can never be undone. Each event grows by about 4.9 KB.
 //!
 //! `join` enrols this host with a one-time token from `mnz-ledger
 //! join-token`: it makes the agent key (`--state`, default DIR/agent.json,
@@ -74,11 +81,12 @@ const USAGE: &str = "mnz-agent — host agent
 
 USAGE:
   mnz-agent init   --state FILE --tenant T --host H
-                   [--tpm [--tpm-pcrs LIST] [--tpm-tcti TCTI]]
+                   [--mldsa44] [--tpm [--tpm-pcrs LIST] [--tpm-tcti TCTI]]
   mnz-agent seal   --state FILE [--tpm-pcrs LIST] [--tpm-tcti TCTI]
+  mnz-agent add-mldsa44 --state FILE
   mnz-agent pubkey --state FILE
   mnz-agent join   --token TOKEN|- --connect HOST:PORT --server-name NAME --dir DIR
-                   [--state FILE] [--timeout SECS]
+                   [--state FILE] [--mldsa44] [--timeout SECS]
   mnz-agent run    --state FILE SOURCE [--follow] [--heartbeat SECS]
                    [--epoch-events N] [--type T]
 
@@ -128,7 +136,7 @@ fn main() {
             "dir",
             "timeout",
         ],
-        &["follow", "journal", "allow-remote", "tpm"],
+        &["follow", "journal", "allow-remote", "tpm", "mldsa44"],
     )
     .unwrap_or_else(|e| die(2, format!("{e}\n\n{USAGE}")));
     if a.command.is_empty() || a.command == "help" {
@@ -143,21 +151,36 @@ fn main() {
         "init" => {
             let t = a.req("tenant").unwrap_or_else(|e| die(2, e));
             let h = a.req("host").unwrap_or_else(|e| die(2, e));
-            let pk = if a.flag("tpm") {
-                let (pcrs, tcti) = tpm_args(&a);
-                Agent::init_sealed(&state, t, h, &pcrs, tcti)
+            let tpm = if a.flag("tpm") {
+                Some(tpm_args(&a))
             } else if a.get("tpm-pcrs").is_some() || a.get("tpm-tcti").is_some() {
                 die(2, "--tpm-pcrs and --tpm-tcti go with --tpm")
             } else {
-                Agent::init(&state, t, h)
+                None
+            };
+            let tpm = tpm.as_ref().map(|(p, t)| (p.as_slice(), *t));
+            let key = match (a.flag("mldsa44"), tpm) {
+                (true, tpm) => Agent::init_hybrid(&state, t, h, tpm),
+                (false, Some((pcrs, tcti))) => {
+                    Agent::init_sealed(&state, t, h, pcrs, tcti).map(|pk| to_hex(&pk))
+                }
+                (false, None) => Agent::init(&state, t, h).map(|pk| to_hex(&pk)),
             }
             .unwrap_or_else(|e| die(2, e));
-            println!("{}", to_hex(&pk));
-            eprintln!("register it: mnz-ledger register-host --store DIR --tenant {t} --host {h} --key {}", to_hex(&pk));
+            println!("{key}");
+            eprintln!("register it: mnz-ledger register-host --store DIR --tenant {t} --host {h} --key \"$(mnz-agent pubkey --state FILE)\"");
         }
         "pubkey" => {
             let ag = Agent::open(&state).unwrap_or_else(|e| die(2, e));
-            println!("{}", to_hex(&ag.public_key()));
+            println!("{}", ag.key());
+        }
+        "add-mldsa44" => {
+            let mut ag = Agent::open(&state).unwrap_or_else(|e| die(2, e));
+            let from = ag.add_mldsa44().unwrap_or_else(|e| die(2, e));
+            eprintln!(
+                "from epoch {from} (its next key) on, every event is signed with ML-DSA-44 \
+                 as well; the ledger learns the key from the announcement"
+            );
         }
         "seal" => {
             let (pcrs, tcti) = tpm_args(&a);
@@ -220,11 +243,22 @@ fn join(a: &Args) {
     }
     std::fs::create_dir_all(dir).unwrap_or_else(|e| die(2, format!("{}: {e}", dir.display())));
     let pk = if state.exists() {
-        Agent::open(&state)
-            .unwrap_or_else(|e| die(2, e))
-            .public_key()
+        let key = Agent::open(&state).unwrap_or_else(|e| die(2, e)).key();
+        if a.flag("mldsa44") && !key.contains('+') {
+            die(
+                2,
+                format!(
+                    "{}: this agent signs with Ed25519 alone (join without --mldsa44, then \
+                     mnz-agent add-mldsa44)",
+                    state.display()
+                ),
+            );
+        }
+        key
+    } else if a.flag("mldsa44") {
+        Agent::init_hybrid(&state, &token.tenant, &token.host, None).unwrap_or_else(|e| die(2, e))
     } else {
-        Agent::init(&state, &token.tenant, &token.host).unwrap_or_else(|e| die(2, e))
+        to_hex(&Agent::init(&state, &token.tenant, &token.host).unwrap_or_else(|e| die(2, e)))
     };
     let joined = mnz1996_ledger::net::join(
         &token,
@@ -239,10 +273,15 @@ fn join(a: &Args) {
     mnz1996_ledger::enroll::write_atomic(&client_file, joined.client_pem.as_bytes(), true)
         .unwrap_or_else(|e| die(2, e));
     note(format!(
-        "joined as {}/{}: agent key {}, client certificate in {}",
+        "joined as {}/{}: agent key {}{}, client certificate in {}",
         token.tenant,
         token.host,
-        to_hex(&pk),
+        pk.split('+').next().unwrap_or_default(),
+        if pk.contains('+') {
+            " (and its ML-DSA-44 key)"
+        } else {
+            ""
+        },
         client_file.display()
     ));
     note(format!(

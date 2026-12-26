@@ -440,15 +440,15 @@ impl std::fmt::Debug for JoinRequest {
 }
 
 impl JoinRequest {
-    /// The request for `token`, enrolling `agent_key`, with the TLS key
-    /// `key` (`public` is its public key).
+    /// The request for `token`, enrolling `agent_key` (as `mnz-agent init`
+    /// prints it), with the TLS key `key` (`public` is its public key).
     pub fn new(
         token: &Token,
-        agent_key: &[u8; 32],
+        agent_key: &str,
         key: &rcgen::KeyPair,
         public: &[u8; 65],
     ) -> Result<JoinRequest, String> {
-        let (agent_key, tls_key) = (to_hex(agent_key), to_hex(public));
+        let (agent_key, tls_key) = (agent_key.to_ascii_lowercase(), to_hex(public));
         let proof = to_hex(&prove(
             key,
             JOIN_CONTEXT,
@@ -2734,13 +2734,14 @@ pub struct Joined {
     pub client_pem: Zeroizing<String>,
 }
 
-/// Join with `token`: make a TLS key here, enrol `agent_key`, and get a
-/// certificate for the key. The key never leaves this machine.
+/// Join with `token`: make a TLS key here, enrol `agent_key` (Ed25519 hex,
+/// or `ED25519+MLDSA44`), and get a certificate for the key. The key never
+/// leaves this machine.
 pub fn join(
     token: &Token,
     connect: &str,
     server_name: &str,
-    agent_key: &[u8; 32],
+    agent_key: &str,
     timeout: Duration,
 ) -> Result<Joined, String> {
     let (key, public) = new_host_key()?;

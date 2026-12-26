@@ -178,6 +178,7 @@ fn to_line(e: &Event, auth: Option<(&[u8; 32], u64)>) -> String {
     let auth = auth.map(|(seed, epoch)| WireAuth {
         epoch,
         sig: to_hex(&agent_sign(seed, e, epoch)),
+        mldsa44: None,
     });
     serde_json::to_string(&Submission::from_event(e, auth)).unwrap()
 }

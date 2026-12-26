@@ -68,7 +68,7 @@ does not exist as code yet.
 |---|---|
 | MNZ-1996-HASH / MNZ-1996-P (SECURITY-TARGETS, PERMUTATION-DESIGN) | ❌ design docs only; multi-year research |
 | Adversarial lab (diffusion, MILP/SAT bounds, reduced-round attacks) | ❌ |
-| MNZ-1996-Sig: ML-DSA usage | 🟡 used inside ledger checkpoints only |
+| MNZ-1996-Sig: ML-DSA usage | 🟡 used in ledger checkpoints, C2SP notes, admin approvals, and optionally beside Ed25519 by agents (every event) and native witnesses (every cosignature) |
 | MNZ-1996-Sig: SLH-DSA, Solidity/Yul PQ verifier, ERC-4337 wallet | ❌ |
 | MNZ-1996-Words, MNZ-1996-Honey | ❌ |
 | MNZ-1996-PoW | ❌ deferred by design |
@@ -208,7 +208,9 @@ host-to-auditor pipeline, external time anchors).
    `mnz-ledger erase` destroys a day's keys, logged first, with every proof
    still valid (shield/ledger-rs/README.md, "Sealed records").
 5. ML-DSA in the HSM once a PKCS#11 3.2 token runs in CI. Agent seeds
-   sealed by a TPM are done (tested against swtpm).
+   sealed by a TPM are done (tested against swtpm). Agents and native
+   witnesses can sign with ML-DSA-44 beside Ed25519 (`--mldsa44`,
+   `add-mldsa44`); then the ledger and auditors require both.
 6. Then Month 2 onward: honeytokens (done as an MVP), detection, policy
    engine. An independent security audit needs an outside firm; it cannot
    be done in-house.

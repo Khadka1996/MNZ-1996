@@ -68,6 +68,10 @@ jobs:
         working-directory: shield/testvectors/torchwood
         run: sha256sum -c SHA256SUMS
 
+      - name: Frozen hybrid signature vectors are unmodified
+        working-directory: shield/testvectors/mnz-hybrid
+        run: sha256sum -c SHA256SUMS
+
       - name: Formatting (rustfmt)
         working-directory: shield/ledger-rs
         run: cargo fmt --check

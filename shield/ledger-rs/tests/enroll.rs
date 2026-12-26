@@ -304,15 +304,15 @@ fn join_addr(e: &Env) -> String {
 }
 
 /// A new agent for `host`: its state file and public key.
-fn agent(e: &Env, host: &str) -> (PathBuf, [u8; 32]) {
+fn agent(e: &Env, host: &str) -> (PathBuf, String) {
     agent_at(&e.d, host)
 }
 
-fn agent_at(d: &Path, host: &str) -> (PathBuf, [u8; 32]) {
+fn agent_at(d: &Path, host: &str) -> (PathBuf, String) {
     let state = d.join(format!("{host}.agent.json"));
     let _ = fs::remove_file(&state);
     let pk = Agent::init(&state, "acme", host).unwrap();
-    (state, pk)
+    (state, to_hex(&pk))
 }
 
 fn lines(state: &Path, from: usize, n: usize) -> Vec<String> {
@@ -743,7 +743,7 @@ fn a_host_has_one_live_token_and_none_after_it_joined_or_was_revoked() {
             "--host",
             "web-4",
             "--key",
-            &to_hex(&pk4),
+            &pk4,
         ],
     );
     let text = fs::read_to_string(e.store.join("join-tokens.json")).unwrap();
@@ -1071,9 +1071,15 @@ fn a_host_refuses_a_certificate_for_another_key() {
         secret: [1; 32],
         ca: Sha256::digest(&pki.root_der).into(),
     };
-    let err = join(&t, &addr, "localhost", &[2; 32], Duration::from_secs(10))
-        .err()
-        .unwrap();
+    let err = join(
+        &t,
+        &addr,
+        "localhost",
+        &to_hex(&[2; 32]),
+        Duration::from_secs(10),
+    )
+    .err()
+    .unwrap();
     assert!(err.contains("certificate for another key"), "{err}");
     // the same when renewing
     let addr = liar(&d, &pki, "renewed");
@@ -1748,7 +1754,7 @@ fn a_host_enrolled_again_by_hand_does_not_revive_its_old_certificate() {
             "--host",
             "web-1",
             "--key",
-            &to_hex(&pk2),
+            &pk2,
         ],
     );
     let mut old = client_for(&e, &j.ca_pem, &j.client_pem, "bh2");

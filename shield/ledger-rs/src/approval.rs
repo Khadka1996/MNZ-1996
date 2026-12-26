@@ -331,7 +331,7 @@ fn ed25519_key(hex: &str) -> Result<[u8; 32], String> {
         .ok_or_else(|| "not a valid Ed25519 public key".to_string())
 }
 
-fn mldsa44_key(hex: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn mldsa44_key(hex: &str) -> Result<Vec<u8>, String> {
     use fips204::ml_dsa_44;
     use fips204::traits::SerDes;
     let pk = from_hex(hex).map_err(|_| "an ML-DSA-44 key must be hex".to_string())?;

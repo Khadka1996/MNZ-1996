@@ -40,6 +40,21 @@ struct WitnessKey {
     seed: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pkcs11: Option<Pkcs11Ref>,
+    /// the seed of its ML-DSA-44 key (hex), for a hybrid witness
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mldsa44: Option<String>,
+}
+
+impl Drop for WitnessKey {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if let Some(s) = &mut self.seed {
+            s.zeroize();
+        }
+        if let Some(s) = &mut self.mldsa44 {
+            s.zeroize();
+        }
+    }
 }
 
 impl WitnessKey {
@@ -154,6 +169,8 @@ pub const HEAD_FILE: &str = "head.json";
 pub struct Witness {
     dir: PathBuf,
     key: LazyKey,
+    /// the seed of its ML-DSA-44 key, for a hybrid witness
+    mldsa44: Option<zeroize::Zeroizing<[u8; 32]>>,
     /// the log key this witness pinned at init
     pub log_key_id: Hash,
     /// the pinned key and every rotation followed since
@@ -224,7 +241,24 @@ pub enum Gossip {
 impl Witness {
     /// Create a witness for the log with this key-ID. Returns its public key.
     pub fn init(dir: &Path, log_key_id: &Hash) -> Result<[u8; 32], String> {
-        Self::init_key(dir, log_key_id, None)
+        Self::init_key(dir, log_key_id, None, false).map(|(pk, _)| pk)
+    }
+
+    /// [`init`](Self::init) for a witness that countersigns with ML-DSA-44
+    /// as well (its Ed25519 key in a PKCS#11 token if `hsm` says so; the
+    /// ML-DSA seed is kept in `witness.key`). Returns the key auditors pin,
+    /// `ED25519+MLDSA44`.
+    pub fn init_hybrid(
+        dir: &Path,
+        log_key_id: &Hash,
+        hsm: Option<(&str, &str, &str)>,
+    ) -> Result<String, String> {
+        let (pk, ml) = Self::init_key(dir, log_key_id, hsm, true)?;
+        Ok(format!(
+            "{}+{}",
+            to_hex(&pk),
+            to_hex(&ml.unwrap_or_default())
+        ))
     }
 
     /// Like [`init`](Self::init), with the witness key generated inside a
@@ -236,35 +270,44 @@ impl Witness {
         token: &str,
         key: &str,
     ) -> Result<[u8; 32], String> {
-        Self::init_key(dir, log_key_id, Some((module, token, key)))
+        Self::init_key(dir, log_key_id, Some((module, token, key)), false).map(|(pk, _)| pk)
     }
 
     fn init_key(
         dir: &Path,
         log_key_id: &Hash,
         hsm: Option<(&str, &str, &str)>,
-    ) -> Result<[u8; 32], String> {
+        mldsa44: bool,
+    ) -> Result<([u8; 32], Option<Vec<u8>>), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         if dir.join("witness.key").exists() {
             return Err(format!("{} already contains a witness", dir.display()));
         }
+        let ml = if mldsa44 {
+            Some(new_seed_hex()?.to_string())
+        } else {
+            None
+        };
         let k = match hsm {
             None => WitnessKey {
                 version: 1,
                 seed: Some(new_seed_hex()?.to_string()),
                 pkcs11: None,
+                mldsa44: ml,
             },
             Some((module, token, key)) => WitnessKey {
                 version: 2,
                 seed: None,
                 pkcs11: Some(generate_pkcs11(module, token, key)?),
+                mldsa44: ml,
             },
         };
         let public = LazyKey::new(k.source()?)?.public_key();
+        let ml_public = match &k.mldsa44 {
+            Some(s) => Some(crate::witness_mldsa44_public_key(&*parse_seed(s)?)),
+            None => None,
+        };
         let text = zeroize::Zeroizing::new(serde_json::to_string(&k).map_err(|e| e.to_string())?);
-        if let Some(seed) = k.seed {
-            drop(zeroize::Zeroizing::new(seed));
-        }
         create_secret(&dir.join("witness.key"), text.as_bytes())?;
         let cfg = serde_json::to_string(&WitnessConfig {
             version: 1,
@@ -272,7 +315,7 @@ impl Witness {
         })
         .map_err(|e| e.to_string())?;
         atomic_write(&dir.join("config.json"), cfg.as_bytes(), false)?;
-        Ok(public)
+        Ok((public, ml_public))
     }
 
     pub fn open(dir: &Path) -> Result<Witness, String> {
@@ -280,9 +323,11 @@ impl Witness {
         let k: WitnessKey = serde_json::from_str(&read_secret(&dir.join("witness.key"))?)
             .map_err(|e| format!("witness.key: {e}"))?;
         let key = LazyKey::new(k.source().map_err(|e| format!("witness.key: {e}"))?)?;
-        if let Some(seed) = k.seed {
-            drop(zeroize::Zeroizing::new(seed));
-        }
+        let mldsa44 = match &k.mldsa44 {
+            Some(s) => Some(parse_seed(s).map_err(|e| format!("witness.key: ML-DSA-44 {e}"))?),
+            None => None,
+        };
+        drop(k);
         let cfg_text = std::fs::read_to_string(dir.join("config.json"))
             .map_err(|e| format!("config.json: {e}"))?;
         let cfg: WitnessConfig =
@@ -326,6 +371,7 @@ impl Witness {
         Ok(Witness {
             dir: dir.to_path_buf(),
             key,
+            mldsa44,
             log_key_id,
             schedule,
             rotations,
@@ -337,6 +383,38 @@ impl Witness {
 
     pub fn public_key(&self) -> [u8; 32] {
         self.key.public_key()
+    }
+
+    /// The key auditors pin: Ed25519 hex, `ED25519+MLDSA44` for a hybrid
+    /// witness.
+    pub fn key_string(&self) -> String {
+        match &self.mldsa44 {
+            Some(s) => format!(
+                "{}+{}",
+                to_hex(&self.public_key()),
+                to_hex(&crate::witness_mldsa44_public_key(s))
+            ),
+            None => to_hex(&self.public_key()),
+        }
+    }
+
+    /// Countersign with ML-DSA-44 as well from now on: a new ML-DSA seed in
+    /// `witness.key`. Returns the key to give auditors. Refused if the
+    /// witness has one already.
+    pub fn add_mldsa44(&mut self) -> Result<String, String> {
+        if self.mldsa44.is_some() {
+            return Err("this witness countersigns with ML-DSA-44 already".into());
+        }
+        let path = self.dir.join("witness.key");
+        let mut k: WitnessKey =
+            serde_json::from_str(&read_secret(&path)?).map_err(|e| format!("witness.key: {e}"))?;
+        let seed = new_seed_hex()?;
+        let parsed = parse_seed(&seed)?;
+        k.mldsa44 = Some(seed.to_string());
+        let text = zeroize::Zeroizing::new(serde_json::to_string(&k).map_err(|e| e.to_string())?);
+        atomic_write(&path, text.as_bytes(), true)?;
+        self.mldsa44 = Some(parsed);
+        Ok(self.key_string())
     }
 
     /// Where the witness key lives, for messages.
@@ -370,6 +448,13 @@ impl Witness {
             cosignature: WireCosignature {
                 witness_key: to_hex(&self.public_key()),
                 signature: self.sign(cp)?,
+                mldsa44: match &self.mldsa44 {
+                    Some(s) => Some(crate::bundle::WireMlDsa {
+                        public_key: to_hex(&crate::witness_mldsa44_public_key(s)),
+                        signature: to_hex(&crate::witness_sign_mldsa44(s, cp)?),
+                    }),
+                    None => None,
+                },
             },
         })
     }
@@ -780,6 +865,45 @@ mod tests {
             key_rotations: Vec::new(),
             anchors: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_hybrid_witness_countersigns_with_both() {
+        let base = crate::fsutil::test_dir("witness-hybrid");
+        let signer = HybridCheckpointSigner::from_seeds(&[1; 32], &[2; 32]);
+        let mut led = Ledger::new();
+        led.append(evt(0, "a"));
+        let b1 = bundle_for(&led, &signer, 1, 10, None);
+        let cp1 = b1.checkpoint.to_checkpoint().unwrap();
+        // made hybrid
+        let d = base.join("w1");
+        let key = Witness::init_hybrid(&d, &signer.key_id(), None).unwrap();
+        let mut w = Witness::open(&d).unwrap();
+        assert_eq!(w.key_string(), key);
+        let c = w.observe(&b1).unwrap().cosignature;
+        let m = c.mldsa44.clone().unwrap();
+        assert_eq!(format!("{}+{}", c.witness_key, m.public_key), key);
+        assert!(c.verifies(&cp1));
+        assert!(w.add_mldsa44().is_err());
+        drop(w);
+        // an Ed25519 witness takes it on, and keeps it after a restart
+        let d = base.join("w2");
+        let pk = Witness::init(&d, &signer.key_id()).unwrap();
+        let mut w = Witness::open(&d).unwrap();
+        assert_eq!(w.key_string(), to_hex(&pk));
+        assert!(w.observe(&b1).unwrap().cosignature.mldsa44.is_none());
+        let key = w.add_mldsa44().unwrap();
+        assert!(key.starts_with(&format!("{}+", to_hex(&pk))));
+        assert!(w.add_mldsa44().is_err());
+        drop(w);
+        let mut w = Witness::open(&d).unwrap();
+        assert_eq!(w.key_string(), key);
+        led.append(evt(1, "b"));
+        let b2 = bundle_for(&led, &signer, 2, 11, Some(1));
+        let c = w.observe(&b2).unwrap().cosignature;
+        assert!(c.verifies(&b2.checkpoint.to_checkpoint().unwrap()));
+        assert!(key.ends_with(&c.mldsa44.unwrap().public_key));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

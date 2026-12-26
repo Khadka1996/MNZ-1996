@@ -1581,6 +1581,196 @@ fn archived_files_are_compressed() {
     let _ = fs::remove_dir_all(&d);
 }
 
+/// A witness countersigns with ML-DSA-44 beside Ed25519; pinned so, it
+/// counts only with both.
+#[test]
+fn witnesses_countersign_with_ml_dsa_44_beside_ed25519() {
+    let w = World::new("hybrid-witness");
+    w.log_lines(&["one"]);
+    w.ship();
+    let key = ok(WITNESS, &["add-mldsa44", "--dir", p(&w.witness)], None);
+    let key = key.trim().to_string();
+    assert!(key.starts_with(&format!("{}+", w.witness_key)), "{key}");
+    assert_eq!(
+        ok(WITNESS, &["pubkey", "--dir", p(&w.witness)], None).trim(),
+        key
+    );
+    assert_ne!(
+        code(&run(
+            WITNESS,
+            &["add-mldsa44", "--dir", p(&w.witness)],
+            None
+        )),
+        0
+    );
+    assert!(w.witness_round().status.success());
+    assert!(w.verify_store().status.success());
+    let keys: serde_json::Value =
+        serde_json::from_str(&ok(LEDGER, &["pubkey", "--store", p(&w.store)], None)).unwrap();
+    let b: serde_json::Value = serde_json::from_str(&ok(
+        LEDGER,
+        &["prove", "--store", p(&w.store), "--index", "0"],
+        None,
+    ))
+    .unwrap();
+    assert!(b["witness_cosignatures"][0]["mldsa44"]["signature"].is_string());
+    let verify = |pin: &str| {
+        let policy = serde_json::json!({
+            "log_keys": keys["log_keys"],
+            "witnesses": { "keys": [pin], "threshold": 1 },
+        });
+        code(&verify_with(&w.base, &b, &policy))
+    };
+    assert_eq!(verify(&key), 0);
+    assert_eq!(verify(&w.witness_key), 0);
+    // pinned with another ML-DSA key: not counted
+    let other = tmp("hybrid-witness-other");
+    let kid = keys["key_id"].as_str().unwrap_or_default().to_string();
+    let k2 = ok(
+        WITNESS,
+        &[
+            "init",
+            "--dir",
+            p(&other),
+            "--log-key-id",
+            &kid,
+            "--mldsa44",
+        ],
+        None,
+    );
+    let (_, ml2) = k2.trim().split_once('+').unwrap();
+    assert_ne!(verify(&format!("{}+{ml2}", w.witness_key)), 0);
+    // without its ML-DSA half, a hybrid pin does not count
+    let mut bare = b.clone();
+    bare["witness_cosignatures"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("mldsa44");
+    let policy = serde_json::json!({
+        "log_keys": keys["log_keys"],
+        "witnesses": { "keys": [key], "threshold": 1 },
+    });
+    assert_ne!(code(&verify_with(&w.base, &bare, &policy)), 0);
+    let _ = fs::remove_dir_all(&other);
+    let _ = fs::remove_dir_all(&w.base);
+}
+
+/// An agent signs with ML-DSA-44 beside Ed25519: one enrolled so from the
+/// start, one that takes it on at its next key. The ledger then wants both.
+#[test]
+fn agents_sign_with_ml_dsa_44_beside_ed25519() {
+    let w = World::new("hybrid");
+    w.log_lines(&["before"]);
+    assert!(w.ship().contains("rejected 0"));
+    // web-1 takes on ML-DSA-44: from its next key (two lines on, at
+    // --epoch-events 2), announced under Ed25519 alone
+    ok(AGENT, &["add-mldsa44", "--state", p(&w.agent)], None);
+    assert_ne!(
+        code(&run(AGENT, &["add-mldsa44", "--state", p(&w.agent)], None)),
+        0
+    );
+    w.log_lines(&["one", "two", "three"]);
+    let report = w.ship();
+    assert!(
+        report.contains("accepted 4") && report.contains("rejected 0"),
+        "{report}"
+    );
+    let key = ok(AGENT, &["pubkey", "--state", p(&w.agent)], None);
+    assert!(key.trim().contains('+'));
+    let events = |w: &World| -> Vec<serde_json::Value> {
+        fs::read_to_string(w.events_file())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    };
+    let signed: Vec<bool> = events(&w)
+        .iter()
+        .filter(|v| v["event"]["host_id"] == "web-1")
+        .map(|v| v["auth"]["mldsa44"].is_string())
+        .collect();
+    assert_eq!(signed, [false, false, false, true, true]);
+    // web-2 is made hybrid, and enrolled with both halves
+    let st2 = w.base.join("agent2.json");
+    let k2 = ok(
+        AGENT,
+        &[
+            "init",
+            "--state",
+            p(&st2),
+            "--tenant",
+            "acme",
+            "--host",
+            "web-2",
+            "--mldsa44",
+        ],
+        None,
+    );
+    ok(
+        LEDGER,
+        &[
+            "register-host",
+            "--store",
+            p(&w.store),
+            "--tenant",
+            "acme",
+            "--host",
+            "web-2",
+            "--key",
+            k2.trim(),
+        ],
+        None,
+    );
+    let log2 = w.base.join("web2.log");
+    fs::write(&log2, "hello\n").unwrap();
+    let subs = ok(
+        AGENT,
+        &["run", "--state", p(&st2), "--file", p(&log2)],
+        None,
+    );
+    // without its ML-DSA-44 signature, the line is refused
+    let mut v: serde_json::Value = serde_json::from_str(subs.trim()).unwrap();
+    v["auth"].as_object_mut().unwrap().remove("mldsa44");
+    let o = run(
+        LEDGER,
+        &["append", "--store", p(&w.store), "--require-auth"],
+        Some(&v.to_string()),
+    );
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("ML-DSA-44") && err.contains("accepted 0"),
+        "{err}"
+    );
+    let o = run(
+        LEDGER,
+        &["append", "--store", p(&w.store), "--require-auth"],
+        Some(&subs),
+    );
+    assert!(String::from_utf8_lossy(&o.stderr).contains("accepted 1"));
+    ok(LEDGER, &["checkpoint", "--store", p(&w.store)], None);
+    assert!(w.witness_round().status.success());
+    let o = w.verify_store();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    // an ML-DSA-44 signature changed on disk is found
+    let text = fs::read_to_string(w.events_file()).unwrap();
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    let at = lines
+        .iter()
+        .rposition(|l| l.contains("\"mldsa44\":\""))
+        .unwrap();
+    let mut v: serde_json::Value = serde_json::from_str(&lines[at]).unwrap();
+    let sig = v["auth"]["mldsa44"].as_str().unwrap().to_string();
+    let flipped = if sig.starts_with('0') { "1" } else { "0" };
+    v["auth"]["mldsa44"] = format!("{flipped}{}", &sig[1..]).into();
+    lines[at] = v.to_string();
+    fs::write(w.events_file(), lines.join("\n") + "\n").unwrap();
+    let o = w.verify_store();
+    let out = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success());
+    assert!(out.contains("ML-DSA-44 signature does not verify"), "{out}");
+    let _ = fs::remove_dir_all(&w.base);
+}
+
 #[test]
 fn sealed_records_are_stored_encrypted_and_proven_without_their_key() {
     let w = World::new("sealed");

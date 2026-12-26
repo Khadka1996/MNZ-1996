@@ -1082,6 +1082,46 @@ mnz-agent seal --state agent.json            # an agent that exists; its key sta
 - Tested against swtpm in CI (`tests/tpm.rs`, never skipped there); not yet
   on a hardware TPM.
 
+### ML-DSA-44 beside Ed25519: agents and witnesses
+
+An agent or a native witness can sign with ML-DSA-44 (FIPS 204) as well as
+Ed25519, never instead. Its key is then written `ED25519+MLDSA44` (hex),
+wherever a key is given: `register-host --key`, a join, a trust policy's
+witness keys.
+
+```sh
+mnz-agent init --state agent.json --tenant acme --host web-1 --mldsa44
+mnz-ledger register-host --store log/ --tenant acme --host web-1 \
+    --key "$(mnz-agent pubkey --state agent.json)"
+mnz-agent add-mldsa44 --state agent.json     # an enrolled agent, from its next key on
+
+mnz-witness init --dir w/ --log-key-id KID --mldsa44
+mnz-witness add-mldsa44 --dir w/             # a witness that exists; prints the new key
+```
+
+- **Agents.** Every event carries both signatures, over the same bytes. The
+  ML-DSA key comes from the same epoch seed (its own domain tag and context
+  string), so the forward-secure ratchet and a TPM-sealed seed cover it too.
+  Once a host's key has an ML-DSA half the ledger refuses an event without
+  both, and a key announcement that drops it. A host without one may not
+  send an ML-DSA signature. `add-mldsa44` takes effect at the agent's next
+  key, announced under the old key, so the ledger learns the new half from
+  a signed event. It cannot be undone.
+- **Witnesses.** Each cosignature carries an ML-DSA-44 key and signature as
+  well. `add-cosig` and `verify-store` check both. A witness pinned in a
+  trust policy as `ED25519+MLDSA44` counts only with a valid signature by
+  that ML-DSA key. Pinned by its Ed25519 key alone, a cosignature that
+  carries an ML-DSA half still counts only if that half verifies. The
+  ML-DSA seed is kept in `witness.key`, also next to a key in a PKCS#11
+  token (tokens hold no ML-DSA keys yet). Heads exchanged by gossip stay
+  Ed25519 only.
+- **Cost.** An ML-DSA-44 signature is 2,420 bytes, 4,840 in hex: about
+  4.9 KB more per event and per cosignature. A key is 1,312 bytes. A
+  verifier from before this change refuses a bundle whose cosignatures
+  carry the new field, and never matches a `+` key, so it fails closed.
+- Tested by unit tests and an end-to-end test through the binaries, with
+  ML-DSA signatures removed, swapped and changed on disk.
+
 ### Keys in an HSM (PKCS#11)
 
 The log's Ed25519 key and a witness's key can be generated **inside** a

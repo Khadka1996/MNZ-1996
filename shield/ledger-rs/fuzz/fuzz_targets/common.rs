@@ -32,6 +32,7 @@ pub fn line(seq: u64, payload: &str, signed: bool) -> String {
     let auth = signed.then(|| WireAuth {
         epoch: 0,
         sig: to_hex(&agent_sign(&HOST_SEED, &e, 0)),
+        mldsa44: None,
     });
     serde_json::to_string(&Submission::from_event(&e, auth)).unwrap()
 }
