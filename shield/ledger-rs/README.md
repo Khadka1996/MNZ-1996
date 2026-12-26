@@ -776,9 +776,11 @@ checkpoint.
 The witness keeps **every** checkpoint it accepted (`history.jsonl`, checked
 on start), so the log cannot later re-sign an old counter with different
 content without being caught. If `state.json` is lost, the witness takes its
-last checkpoint from `history.jsonl`. If `history.jsonl` itself is lost, the
-witness refuses to start: it could no longer tell a rewritten log, and would
-put its key on one (FAILURE-CASES.md).
+last checkpoint from `history.jsonl`. If `history.jsonl` itself is lost or
+emptied, the witness refuses to start: it could no longer tell a rewritten
+log, and would put its key on one (FAILURE-CASES.md). Only a witness that
+never countersigned starts with no record: `init` leaves a
+`never-countersigned` file, removed before its first countersignature.
 
 #### Honeytokens: fake credentials that report their use
 

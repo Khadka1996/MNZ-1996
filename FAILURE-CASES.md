@@ -92,7 +92,7 @@ so it is never rebuilt from nothing.
 | Case | What happens | What you do | Test |
 |---|---|---|---|
 | A witness loses `state.json` | It takes its last checkpoint from `history.jsonl`, and still convicts a log that contradicts it (before bug 62 was fixed, it took any checkpoint as its first) | Nothing | `tests/failure_cases.rs`: `a_witness_that_lost_its_state_file_still_knows_what_it_countersigned` |
-| A witness loses `history.jsonl` | It refuses to start: "this witness has lost its record of what it countersigned" | Put its folder back from a backup. If that is gone, make a new witness (a new key) and give auditors its key | `tests/failure_cases.rs`: `a_witness_that_lost_its_record_refuses_to_countersign` |
+| A witness loses `history.jsonl`, or it is emptied | It refuses to start: "this witness has lost its record of what it countersigned". Only a witness that never countersigned starts with no record (`init` leaves a `never-countersigned` file, removed before the first countersignature) | Put its folder back from a backup. If that is gone, make a new witness (a new key) and give auditors its key | `tests/failure_cases.rs`: `a_witness_that_lost_its_record_refuses_to_countersign`, `a_witness_whose_history_was_emptied_refuses_to_countersign` |
 
 ## Certificates and hosts revoked
 

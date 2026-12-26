@@ -18,7 +18,9 @@
 //! checkpoint), `history.jsonl` (every accepted checkpoint; made empty by
 //! `init`, so a missing one means the record was lost, and the witness
 //! refuses to start; a lost `state.json` is rebuilt from it),
-//! `rotations.jsonl` (every log key rotation followed).
+//! `never-countersigned` (from `init` until the first countersignature,
+//! removed before it is released: the only case in which a witness starts
+//! with no record), `rotations.jsonl` (every log key rotation followed).
 
 use std::path::{Path, PathBuf};
 
@@ -223,6 +225,21 @@ fn verify_head_signatures(h: &WitnessHead) -> Result<Checkpoint, String> {
     Ok(cp)
 }
 
+/// In a witness folder from `init` until its first countersignature: the
+/// only case in which the witness may start with no record.
+const NEVER_COUNTERSIGNED: &str = "never-countersigned";
+
+/// Why a witness without its record does not start.
+fn lost_record(history: &str, how: &str) -> String {
+    format!(
+        "{history}: {how}: this witness has lost its record of what it countersigned. \
+         It could no longer tell a rewritten log, and would put its key on one. Put its \
+         folder back from a backup; if that is gone, make a new witness (mnz-witness \
+         init: a new key) and give auditors its key. (A witness made by v0.1.1 that \
+         never countersigned anything: make it again in a new folder.)"
+    )
+}
+
 /// How a log's own checkpoints stand against a witness's signed head.
 #[derive(Debug, PartialEq, Eq)]
 pub enum HeadCheck {
@@ -372,6 +389,13 @@ impl Witness {
         if !history.exists() {
             atomic_write(&history, b"", false)?;
         }
+        // the only way to start from no record at all; removed before the
+        // first countersignature is written or released (see `observe`)
+        atomic_write(
+            &dir.join(NEVER_COUNTERSIGNED),
+            b"this witness has countersigned nothing yet\n",
+            false,
+        )?;
         Ok((public, ml_public))
     }
 
@@ -404,15 +428,7 @@ impl Witness {
         let record = dir.join("history.jsonl");
         if matches!(std::fs::metadata(&record), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
         {
-            return Err(format!(
-                "{}: missing: this witness has lost its record of what it countersigned. \
-                 It could no longer tell a rewritten log, and would put its key on one. \
-                 Put its folder back from a backup; if that is gone, make a new witness \
-                 (mnz-witness init: a new key) and give auditors its key. (A witness made \
-                 by v0.1.1 that never countersigned anything has no history.jsonl yet: \
-                 create it empty.)",
-                record.display()
-            ));
+            return Err(lost_record(&record.display().to_string(), "missing"));
         }
         let lines = crate::fsutil::read_lines(&record, crate::store::MAX_LINE)?;
         for (i, l) in lines.lines.iter().enumerate() {
@@ -429,6 +445,13 @@ impl Witness {
         }
         // state.json lost: the newest checkpoint in the history is the state
         let state = state.or_else(|| history.last().cloned());
+        // no record at all: only a witness that never countersigned
+        if state.is_none() && !dir.join(NEVER_COUNTERSIGNED).exists() {
+            return Err(lost_record(
+                &record.display().to_string(),
+                "empty, and this witness has countersigned before",
+            ));
+        }
         let log_key_id = hash32(&cfg.log_key_id)?;
         let mut schedule = KeySchedule::new(log_key_id);
         let mut rotations = Vec::new();
@@ -589,6 +612,15 @@ impl Witness {
         // sign before anything is recorded: if the key (token) fails, the
         // witness has not moved
         let cosig = self.cosign(&cp).map_err(Rejected)?;
+        // from now on this witness has a record to lose: the marker goes
+        // first, so no crash leaves a witness that may start from nothing
+        // after countersigning
+        let never = self.dir.join(NEVER_COUNTERSIGNED);
+        match std::fs::remove_file(&never) {
+            Ok(()) => crate::fsutil::sync_parent(&never),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Rejected(format!("{}: {e}", never.display()))),
+        }
         for (w, _) in &added {
             let line = serde_json::to_string(w).map_err(|e| Rejected(e.to_string()))?;
             crate::fsutil::append_line(&self.dir.join("rotations.jsonl"), &line)

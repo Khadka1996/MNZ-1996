@@ -591,6 +591,37 @@ fn a_witness_that_lost_its_record_refuses_to_countersign() {
         "{e}"
     );
     assert!(e.contains("make a new witness"), "{e}");
+    assert!(!e.contains("create it empty"), "{e}");
     assert!(!w.witness.join("state.json").exists());
+    let _ = fs::remove_dir_all(&w.base);
+}
+
+/// An emptied history is not a new witness either: only a witness that
+/// never countersigned anything starts from nothing.
+#[test]
+fn a_witness_whose_history_was_emptied_refuses_to_countersign() {
+    let w = World::new("witness-history-emptied");
+    assert!(w.witness.join("never-countersigned").exists());
+    w.ship(&["one", "two"]);
+    assert_eq!(w.witness_round(), 0);
+    // gone before the first countersignature was released
+    assert!(!w.witness.join("never-countersigned").exists());
+    w.ship(&["three"]);
+    let b = ok(LEDGER, &["prove", "--store", p(&w.store)], None);
+    for gone in [&["state.json"][..], &["state.json", "head.json"][..]] {
+        let d = w.base.join(format!("w{}", gone.len()));
+        copy_dir(&w.witness, &d);
+        for f in gone {
+            fs::remove_file(d.join(f)).unwrap();
+        }
+        fs::write(d.join("history.jsonl"), "").unwrap();
+        let o = run(WITNESS, &["observe", "--dir", p(&d), "-"], Some(&b));
+        assert_eq!(code(&o), 2, "{gone:?}: {}", err(&o));
+        assert!(
+            err(&o).contains("lost its record of what it countersigned"),
+            "{}",
+            err(&o)
+        );
+    }
     let _ = fs::remove_dir_all(&w.base);
 }
