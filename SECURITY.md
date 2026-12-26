@@ -15,6 +15,9 @@
 
 ## Scope
 
+Auditing the code? Start with [AUDIT.md](AUDIT.md): what is claimed, where
+untrusted input enters, and how to reproduce every result.
+
 In scope: the MNZ-1996 hash, signature tooling, Shield ledger/agent/policy/
 deception, and the offline verifier.
 Out of scope: third-party dependencies (report upstream), and anything in

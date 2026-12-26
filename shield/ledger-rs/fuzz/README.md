@@ -2,7 +2,7 @@
 
 Two kinds, both run in CI on every push:
 
-- **Coverage-guided** (`cargo-fuzz` / libFuzzer), inside the library: eight
+- **Coverage-guided** (`cargo-fuzz` / libFuzzer), inside the library: ten
   targets in `fuzz_targets/`, described below. Once a week CI runs each for
   ten minutes instead of 30 seconds and keeps the inputs it found.
 - **Black-box** (`fuzz_verify.py`, `fuzz_tools.py`), against the real

@@ -187,6 +187,7 @@ snapshot) with no server and no network.
 | [RULES.md](RULES.md) | Non-negotiable project rules |
 | [DEPENDENCY-POLICY.md](DEPENDENCY-POLICY.md) | Minimize deps; never reimplement crypto |
 | [SECURITY.md](SECURITY.md) | Disclosure policy & cryptanalysis bounty |
+| [AUDIT.md](AUDIT.md) | For auditors and witness operators: claims, attack surface, where to look first, how to reproduce |
 | [crypto/docs/COMPONENTS.md](crypto/docs/COMPONENTS.md) | Sig, Words, Honey, PoW briefs |
 | [shield/docs/ATTACK-CATALOG.md](shield/docs/ATTACK-CATALOG.md) | Full attack taxonomy reference |
 | [crypto/docs/SECURITY-TARGETS.md](crypto/docs/SECURITY-TARGETS.md) | Hash security model, the target table, honest caveats |

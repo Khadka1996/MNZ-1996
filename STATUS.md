@@ -77,9 +77,9 @@ does not exist as code yet.
 
 | Test layer | Status |
 |---|---|
-| Wycheproof / known-answer | ✅ Ed25519 + ML-DSA-65 (verify + seeded keygen) |
+| Wycheproof / known-answer | ✅ Ed25519, ML-DSA-65 and ML-DSA-44 (verify + seeded keygen), XChaCha20-Poly1305 |
 | Ledger tamper suite | 🟡 12/12 data-at-rest attacks (Python) + end-to-end attacks on the real binaries (`tests/tools.rs`, `demo-pipeline.sh`): stored-log edit/delete/reorder/truncate/duplicate, stripped agent signature, forged checkpoint, agent impersonation, replay, old-epoch key, history rewrite (equivocation evidence), witness rollback, agent silence, host log truncation, crash mid-write, forged heartbeats, host and ledger clocks that are wrong or set back (`mnz-ledger clock`), a host flooding the server over many connections (`tests/net.rs`), one stolen witness key together with the log key. Not possible yet, because there is nothing to attack: policy rollback (no policy engine) and malicious update (no updater; releases are checked by hand, release/README.md) |
-| Fuzzing | ✅ coverage-guided (`cargo-fuzz`, 8 targets: verifier, C2SP formats, witness, Merkle proofs, HTTP, RFC 3161 tokens, store replay, submissions) on every push and longer weekly; black-box fuzzers against the binaries |
+| Fuzzing | ✅ coverage-guided (`cargo-fuzz`, 10 targets: verifier, C2SP formats, witness, Merkle proofs, HTTP, RFC 3161 tokens, store replay, submissions, agent log sources, admin approvals) on every push and longer weekly; black-box fuzzers against the binaries |
 | Mutation testing | ✅ every module; every viable mutant caught, or reviewed as equivalent and excluded with a written reason (`.cargo/mutants.toml`) |
 | Static analysis | ✅ clippy, semgrep, bandit, CodeQL (Rust, Python, workflows; on every push and weekly) |
 | Dependencies / secrets | ✅ cargo-audit, cargo-deny, OSV, gitleaks |
