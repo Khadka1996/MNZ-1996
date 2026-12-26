@@ -295,10 +295,24 @@ fn fetch(a: &Args) {
         }
         .unwrap_or_else(|| die(1, "no such checkpoint"));
         let cp = sc.checkpoint.to_checkpoint().unwrap_or_else(|e| die(2, e));
+        // asked for revocation evidence (--crl, --fetch-crls), an anchor
+        // counts only with it: its stored CRLs and the given ones, required
+        let want_crls = a.flag("fetch-crls") || !crls.is_empty();
         let anchored = s.anchors().iter().any(|x| {
             x.counter == cp.counter
-                && mnz1996_ledger::bundle::from_hex(&x.token)
-                    .is_ok_and(|t| verify_token(&t, &cp, &roots).is_ok())
+                && mnz1996_ledger::bundle::from_hex(&x.token).is_ok_and(|t| {
+                    if !want_crls {
+                        return verify_token(&t, &cp, &roots).is_ok();
+                    }
+                    let mut all = crls.clone();
+                    for h in &x.crls {
+                        match mnz1996_ledger::bundle::from_hex(h) {
+                            Ok(c) => all.push(c),
+                            Err(_) => return false,
+                        }
+                    }
+                    verify_token_with_crls(&t, &cp, &roots, &all, true).is_ok()
+                })
         });
         if anchored {
             eprintln!(

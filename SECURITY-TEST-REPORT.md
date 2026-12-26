@@ -424,8 +424,9 @@ A local HTTP server in the test answers with tokens from a real `openssl ts` TSA
 | `--fetch-crls`: ldap:// and repeated addresses in the certificate | **Skipped** and fetched once (`fetch_crls_takes_the_lists_the_chain_names`) |
 | `--fetch-crls`: an old CRL, or one that lists the TSA | **Refused**, nothing stored |
 | A certificate that names more than 4 CRL addresses | **Refused**, nothing fetched |
+| `fetch --fetch-crls` or `--crl` after a plain `fetch` stored an anchor without CRLs | **Asked again**: a token with a CRL is stored; a given CRL that revokes the TSA refuses, not "already anchored" (`fetch_with_crls_is_not_satisfied_by_an_anchor_without_them`) |
 | A certificate added to the token's (unsigned) certificate set, off the verified path, naming another CRL address | **Not fetched**; only the signer's and its path's certificates are read (`fetch_crls_ignores_certificates_off_the_path`) |
-| A check that is dropped or loosened (already anchored, same root, status, no address, required evidence, http only, each once, the limit) | **Caught**: 8 mutants caught; that a token is verified before its addresses are read is built into `crl_urls`, which verifies it itself |
+| A check that is dropped or loosened (already anchored, same root, evidence for an existing anchor, its stored and given CRLs, status, no address, required evidence, http only, each once, the limit) | **Caught**: 13 mutants caught; that a token is verified before its addresses are read is built into `crl_urls`, which verifies it itself |
 
 ## 3. Bugs found and fixed
 
@@ -492,6 +493,7 @@ Every fix ships with a regression test, so it cannot silently come back.
 | 57 | Medium | **Each CRL could be checked on a different chain:** the chain was built again for every CRL, so a token carrying two certificates for one intermediate key, each revoked by its own CRL, passed both checks by switching certificates. The chain is now built once and every check is made on it | Automated security review of the commit, then a test | Fixed |
 | 58 | Low | **The evidence window used the TSA certificate's expiry only:** a CRL issued after an intermediate above it expired (which may leave the intermediate off) still counted as evidence. The window now ends when the first certificate of the chain expires | Automated security review of the commit, then a test | Fixed |
 | 59 | Medium | **`fetch --fetch-crls` could be sent to any address:** before it was pushed, it took CRL addresses from every certificate in the token. That set is not signed, so anyone between a plain-HTTP TSA and the log could add a certificate naming an internal address, and `fetch` would request it. Addresses now come only from the certificates the token verified with (the signer's and its path's intermediates) | Automated security review of the change, then a test | Fixed |
+| 60 | Medium | **`fetch` with CRLs could pass over missing or bad evidence:** found after the first push of `fetch`. A plain `fetch` had stored an anchor without CRLs; a later `fetch --fetch-crls` or `--crl` saw it, said "already anchored" and exited 0, so no evidence was stored, and a given CRL that revokes the TSA went unchecked. With CRLs asked for, an anchor now counts only if it verifies with them, required | Automated security review of the pushed commit, then a test | Fixed |
 
 ## 4. OWASP-style API checklist (shieldfy/API-Security-Checklist)
 

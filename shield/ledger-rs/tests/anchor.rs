@@ -1630,3 +1630,75 @@ fn fetch_crls_ignores_certificates_off_the_path() {
         Some(1)
     );
 }
+
+/// An anchor without revocation evidence does not satisfy a run that asks
+/// for it: `fetch --fetch-crls` (or `--crl`) after a plain `fetch` asks the
+/// TSA again and stores a token with CRLs; a CRL that revokes the TSA is
+/// not passed over as "already anchored".
+#[test]
+fn fetch_with_crls_is_not_satisfied_by_an_anchor_without_them() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::Arc;
+    let (l, url) = listen();
+    let eku = format!("{TS_EKU}\ncrlDistributionPoints=URI:{url}/ca.crl");
+    let tsa = Arc::new(Tsa::new("fetch-crl-later", "ec", &eku, false));
+    let posts = Arc::new(AtomicUsize::new(0));
+    let (t, n) = (tsa.clone(), posts.clone());
+    serve_on(
+        l,
+        Arc::new(move |m, p, _, body| match (m, p) {
+            ("GET", "/ca.crl") => (200, t.crl(false, None).0),
+            ("POST", "/tsa") => {
+                n.fetch_add(1, SeqCst);
+                (200, t.stamp(body, true))
+            }
+            _ => (404, Vec::new()),
+        }),
+    );
+    let store = store_with_checkpoint(&tsa.dir.join("log"));
+    let root = tsa.dir.join("ca.pem");
+    let tsa_url = format!("{url}/tsa");
+    let fetch = |extra: &[&str]| {
+        let mut args = vec![
+            "fetch",
+            "--store",
+            &store,
+            "--tsa-url",
+            &tsa_url,
+            "--tsa-root",
+            root.to_str().unwrap(),
+        ];
+        args.extend(extra);
+        let o = run(ANCHOR, &args, None);
+        (
+            o.status.code(),
+            String::from_utf8_lossy(&o.stderr).to_string(),
+        )
+    };
+    let crls = |i: usize| {
+        anchors_of(&store, 1)[i]["crls"]
+            .as_array()
+            .map_or(0, Vec::len)
+    };
+    // plain: an anchor without CRLs
+    let (c, e) = fetch(&[]);
+    assert_eq!(c, Some(0), "{e}");
+    assert_eq!((anchors_of(&store, 1).len(), crls(0)), (1, 0));
+    // asking for evidence: the TSA is asked again, a token with a CRL stored
+    let (c, e) = fetch(&["--fetch-crls"]);
+    assert_eq!(c, Some(0), "{e}");
+    assert!(!e.contains("already anchored"), "{e}");
+    assert_eq!(posts.load(SeqCst), 2);
+    assert_eq!((anchors_of(&store, 1).len(), crls(1)), (2, 1));
+    // now there is evidence: nothing to do
+    let (c, e) = fetch(&["--fetch-crls"]);
+    assert_eq!(c, Some(0), "{e}");
+    assert!(e.contains("already anchored"), "{e}");
+    assert_eq!(posts.load(SeqCst), 2);
+    // a given CRL that revokes the TSA: refused, not "already anchored"
+    let (_, revoked) = tsa.crl(true, None);
+    let (c, e) = fetch(&["--crl", revoked.to_str().unwrap()]);
+    assert_eq!(c, Some(1), "{e}");
+    assert!(e.contains("revoked"), "{e}");
+    assert_eq!(anchors_of(&store, 1).len(), 2);
+}

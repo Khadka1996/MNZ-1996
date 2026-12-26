@@ -1264,7 +1264,10 @@ its pinned `tsa`).
 `fetch` sends the query for the latest checkpoint (or `--counter N`) to a
 TSA over HTTP, checks the reply under the pinned root and stores it. When
 that checkpoint already has an anchor that verifies under the same root, it
-does nothing and exits 0, so it can run from a timer:
+does nothing and exits 0, so it can run from a timer. With `--crl` or
+`--fetch-crls`, an anchor counts only if it also verifies with revocation
+evidence (its stored CRLs and the given ones); otherwise a new token is
+asked for, and a CRL listing the TSA refuses it:
 
 ```bash
 mnz-anchor fetch --store log/ --tsa-url http://YOUR-TSA/ --tsa-root tsa-root.pem
