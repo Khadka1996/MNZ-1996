@@ -51,6 +51,7 @@ use crate::fsutil::{
     read_lines, read_secret, sync_file, truncate_to, Lock,
 };
 use crate::keys::{generate_pkcs11, new_seed_hex, parse_seed, KeySource, LazyKey, Pkcs11Ref};
+use crate::sealed::{Opened, Vault};
 use crate::seen::{Seen, SeenSaved};
 use crate::spill::Spill;
 use crate::{
@@ -80,6 +81,11 @@ pub const EV_HOST_REVOKED: &str = "ledger.host-revoked";
 pub const EV_TORN_WRITE: &str = "ledger.recovered-torn-write";
 /// A standby's copy of the store took over from its primary.
 pub const EV_PROMOTED: &str = "ledger.promoted";
+/// From the next event on, payloads are stored sealed (see
+/// [`crate::sealed`]).
+pub const EV_SEALING: &str = "ledger.sealing";
+/// Keys destroyed: what they sealed can no longer be read.
+pub const EV_ERASED: &str = "ledger.erased";
 /// The log key handed over to a successor; the payload is a
 /// [`WireKeyRotation`] signed by both keys.
 pub const EV_KEY_ROTATED: &str = "ledger.key-rotated";
@@ -199,6 +205,24 @@ impl Submission {
             auth,
         }
     }
+}
+
+/// Payload of a `ledger.erased` event.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct ErasedPayload {
+    tenant: String,
+    host: String,
+    /// the keys of the days before this date (`YYYY-MM-DD`)
+    before: String,
+    keys: Vec<ErasedKey>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct ErasedKey {
+    id: String,
+    day: u64,
 }
 
 /// Payload of an `agent.key` event: the host's next epoch key.
@@ -723,6 +747,12 @@ struct Tracker {
     /// every admin action, with the people who approved it
     #[serde(default)]
     admin_log: Vec<AdminAction>,
+    /// the index of the `ledger.sealing` event: later events are sealed
+    #[serde(default)]
+    sealing_from: Option<usize>,
+    /// keys whose erasure is logged, and the index of its event
+    #[serde(default)]
+    erased: std::collections::BTreeMap<String, usize>,
 }
 
 /// What lets a ledger event count.
@@ -743,7 +773,12 @@ enum Grant {
 fn is_admin_event(typ: &str) -> bool {
     matches!(
         typ,
-        EV_HOST_REGISTERED | EV_HOST_REVOKED | EV_KEY_ROTATED | EV_DECOY_REGISTERED
+        EV_HOST_REGISTERED
+            | EV_HOST_REVOKED
+            | EV_KEY_ROTATED
+            | EV_DECOY_REGISTERED
+            | EV_SEALING
+            | EV_ERASED
     )
 }
 
@@ -756,6 +791,8 @@ fn own_event(req: &AdminRequest) -> Option<&'static str> {
         AdminRequest::NewDecoy { .. } | AdminRequest::SealedDecoy { .. } => {
             Some(EV_DECOY_REGISTERED)
         }
+        AdminRequest::SealRecords {} => Some(EV_SEALING),
+        AdminRequest::Erase { .. } => Some(EV_ERASED),
         _ => None,
     }
 }
@@ -780,6 +817,16 @@ fn does(req: &AdminRequest, e: &Event) -> bool {
                 && p.tenant == *tenant
                 && p.host == *host
                 && p.reason == *reason
+        }),
+        AdminRequest::Erase {
+            tenant,
+            host,
+            before,
+        } => serde_json::from_str::<ErasedPayload>(&e.payload).is_ok_and(|p| {
+            e.event_type == EV_ERASED
+                && p.tenant == *tenant
+                && p.host == *host
+                && p.before == *before
         }),
         other => own_event(other) == Some(e.event_type.as_str()),
     }
@@ -856,13 +903,20 @@ impl Tracker {
         auth: Option<&WireAuth>,
         check_sig: bool,
         stored: &dyn Fn(usize) -> Option<Hash>,
+        kept: Option<&Event>,
     ) -> Option<String> {
         if e.tenant_id == LEDGER_ID && e.host_id == LEDGER_ID {
             let r = self.apply_ledger_event(e, i);
             return r.err().map(|p| format!("event {i}: {p}"));
         }
         let verdict = self.judge(e, auth, false, check_sig, stored);
-        self.apply(e, auth, matches!(verdict, Verdict::Accept { .. }), i);
+        // a sealed event is kept in its sealed form: nothing taken from its
+        // payload or signature stays in the index
+        let (k, a) = match kept {
+            Some(k) => (k, None),
+            None => (e, auth),
+        };
+        self.apply(k, a, matches!(verdict, Verdict::Accept { .. }), i);
         match verdict {
             Verdict::Accept { .. } => None,
             Verdict::AlreadyLogged => Some(format!("event {i}: the same event is logged twice")),
@@ -884,6 +938,11 @@ impl Tracker {
     ) -> Verdict {
         if let Err(r) = check_fields(e) {
             return Verdict::Reject(r);
+        }
+        // the stored form of a sealed payload, sent as a payload: refused,
+        // so that no event the log keeps readable looks sealed
+        if crate::envelope::envelope(&e.payload).is_ok() {
+            return Verdict::Reject("a payload in the form of a sealed one".into());
         }
         let key = (e.tenant_id.clone(), e.host_id.clone());
         if self.revoked.contains(&key) {
@@ -1077,6 +1136,8 @@ impl Tracker {
                     EV_HOST_REGISTERED => "register-host",
                     EV_HOST_REVOKED => "revoke-host",
                     EV_KEY_ROTATED => "rotate-key",
+                    EV_SEALING => "seal-records",
+                    EV_ERASED => "erase",
                     _ => "new-decoy",
                 }
                 .to_string(),
@@ -1188,6 +1249,33 @@ impl Tracker {
             EV_ADMIN_APPROVED => {
                 if let Grant::Approval(c) = &grant {
                     self.take_approval(c, index, e.ingest_time)?;
+                }
+            }
+            EV_SEALING => {
+                if let Some(at) = self.sealing_from {
+                    return Err(format!(
+                        "sealing begins a second time (it began at event {at})"
+                    ));
+                }
+                self.sealing_from = Some(index);
+            }
+            EV_ERASED => {
+                let p: ErasedPayload = serde_json::from_str(&e.payload)
+                    .map_err(|err| format!("bad erasure: {err}"))?;
+                if self.sealing_from.is_none() {
+                    return Err("an erasure in a log that does not seal".into());
+                }
+                let end = crate::sealed::day_of(&p.before)?;
+                for k in &p.keys {
+                    if k.day >= end || crate::sealed::key_id(&p.tenant, &p.host, k.day) != k.id {
+                        return Err(format!(
+                            "erasure of key {}, which is not {}/{}'s for a day before {}",
+                            k.id, p.tenant, p.host, p.before
+                        ));
+                    }
+                }
+                for k in p.keys {
+                    self.erased.entry(k.id).or_insert(index);
                 }
             }
             EV_REJECTED | EV_TORN_WRITE | EV_PROMOTED => {}
@@ -1327,6 +1415,11 @@ type Hook = std::sync::Arc<std::sync::Mutex<BeforePublishing>>;
 pub struct Store {
     dir: PathBuf,
     before_publishing: Option<Hook>,
+    /// the keys of sealed records
+    vault: Vault,
+    /// for tests: the time events are logged at
+    #[cfg(test)]
+    clock: Option<u64>,
     /// `None` when opened for reading: the secret files are left alone
     signer: Option<HybridCheckpointSigner>,
     public: PublicKeys,
@@ -1405,9 +1498,139 @@ fn read_record(ev: &EventFiles, offsets: &Spill<8>, i: usize) -> Result<Record, 
     serde_json::from_str(&line).map_err(|e| format!("event {i}: {e}"))
 }
 
-fn stored_digest(ev: &EventFiles, offsets: &Spill<8>, i: usize) -> Option<Hash> {
-    let r = read_record(ev, offsets, i).ok()?;
-    Some(event_digest(&(&r.event).into(), r.auth.as_ref()))
+fn stored_digest(
+    ev: &EventFiles,
+    offsets: &Spill<8>,
+    vault: &Vault,
+    sealing_from: Option<usize>,
+    i: usize,
+) -> Option<Hash> {
+    digest_of(vault, sealing_from, i, &read_record(ev, offsets, i).ok()?)
+}
+
+/// The digest of logged event `i` as the agent sent it (a re-send of it is
+/// recognised by it); `None` for one whose key is erased.
+fn digest_of(vault: &Vault, sealing_from: Option<usize>, i: usize, r: &Record) -> Option<Hash> {
+    let e: Event = (&r.event).into();
+    if !sealed_slot(sealing_from, i, &e) {
+        return Some(event_digest(&e, r.auth.as_ref()));
+    }
+    match read_sealed(vault, &e) {
+        Read::Opened(p, a) => Some(event_digest(&p, a.as_ref())),
+        _ => None,
+    }
+}
+
+/// Is event `e`, at index `i`, stored sealed in a log that seals after
+/// index `from`? All but the log's own events and agents' key
+/// announcements, which it must read.
+fn sealed_slot(from: Option<usize>, i: usize, e: &Event) -> bool {
+    from.is_some_and(|f| i > f) && crate::envelope::sealable(e)
+}
+
+/// A stored event that is sealed, as the admission rules see it.
+enum Read {
+    /// the event as the agent sent it, and its signature
+    Opened(Event, Option<WireAuth>),
+    /// its key (named) is erased: the event without its payload, and the
+    /// epoch it was signed in (the signature cannot be checked any more)
+    Erased(Event, Option<WireAuth>, String),
+    /// what is wrong
+    Unreadable(String),
+}
+
+fn read_sealed(vault: &Vault, e: &Event) -> Read {
+    let bare = |payload: String| Event {
+        payload,
+        ..e.clone()
+    };
+    match vault.open(e) {
+        Ok(Opened::Open { payload, auth }) => Read::Opened(bare(payload), auth),
+        Ok(Opened::NoKey { erased: true, key }) => {
+            let epoch = crate::sealed::envelope(&e.payload)
+                .ok()
+                .and_then(|v| v.epoch);
+            let auth = epoch.map(|epoch| WireAuth {
+                epoch,
+                sig: String::new(),
+            });
+            Read::Erased(bare(String::new()), auth, key)
+        }
+        Ok(Opened::NoKey { key, erased: false }) => Read::Unreadable(format!(
+            "its key {key} is not in {} and was not erased: the payload cannot be read",
+            crate::sealed::VAULT
+        )),
+        Err(err) => Read::Unreadable(format!("sealed payload: {err}")),
+    }
+}
+
+/// The admission rules over stored event `i` (`e` as the log holds it):
+/// a sealed one is judged as the agent sent it, opened. Returns what is
+/// wrong, and the event as sent (without its payload if that cannot be read).
+fn judge(
+    tracker: &mut Tracker,
+    vault: &Vault,
+    i: usize,
+    e: &Event,
+    auth: Option<&WireAuth>,
+    check_sig: bool,
+    stored: &dyn Fn(usize) -> Option<Hash>,
+) -> (Vec<String>, Event) {
+    if !sealed_slot(tracker.sealing_from, i, e) {
+        let problem = tracker.replay(i, e, auth, check_sig, stored, None);
+        return (problem.into_iter().collect(), e.clone());
+    }
+    let mut problems = Vec::new();
+    if auth.is_some() {
+        problems.push(format!(
+            "event {i}: sealed, but its signature is stored outside its envelope"
+        ));
+    }
+    let (plain, auth, check_sig) = match read_sealed(vault, e) {
+        Read::Opened(p, a) => (p, a, check_sig),
+        // the log's checkpoints covered it; its signature is gone
+        Read::Erased(p, a, key) => {
+            // sealed after its key's erasure was logged: not by this log
+            if let Some(at) = tracker.erased.get(&key) {
+                problems.push(format!(
+                    "event {i}: sealed with key {key}, whose erasure was logged before it \
+                     (event {at})"
+                ));
+            }
+            (p, a, false)
+        }
+        Read::Unreadable(why) => {
+            problems.push(format!("event {i}: {why}"));
+            let epoch = crate::sealed::envelope(&e.payload)
+                .ok()
+                .and_then(|v| v.epoch);
+            let a = epoch.map(|epoch| WireAuth {
+                epoch,
+                sig: String::new(),
+            });
+            (
+                Event {
+                    payload: String::new(),
+                    ..e.clone()
+                },
+                a,
+                false,
+            )
+        }
+    };
+    problems.extend(tracker.replay(i, &plain, auth.as_ref(), check_sig, stored, Some(e)));
+    (problems, plain)
+}
+
+/// What [`Store::events_opened`] shows of an event's payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Payload<'a> {
+    /// stored as it is
+    Plain,
+    /// stored sealed as `sealed` (what the log's tree holds), opened
+    Opened { sealed: &'a str },
+    /// stored sealed as `sealed`, its key erased: the payload is gone
+    Erased { sealed: &'a str },
 }
 
 /// What [`Store::archive`] moved: events `first..end`, `bytes` of
@@ -1535,6 +1758,33 @@ impl Store {
             return Err(format!("{} ends before event {i}", Self::EVENTS));
         }
         Ok(())
+    }
+
+    /// [`Store::events_between`], each payload opened: a sealed one shown
+    /// as the agent sent it, or (its key erased) empty. An event whose key
+    /// is missing, without having been erased, is an error.
+    pub fn events_opened(
+        &self,
+        from: usize,
+        end: usize,
+        mut f: impl FnMut(usize, &Event, Payload<'_>),
+    ) -> Result<(), String> {
+        let sealing = self.tracker.sealing_from;
+        let mut failed = None;
+        self.events_between(from, end, |i, e| {
+            if failed.is_some() {
+                return;
+            }
+            if !sealed_slot(sealing, i, e) {
+                return f(i, e, Payload::Plain);
+            }
+            match read_sealed(&self.vault, e) {
+                Read::Opened(p, _) => f(i, &p, Payload::Opened { sealed: &e.payload }),
+                Read::Erased(p, ..) => f(i, &p, Payload::Erased { sealed: &e.payload }),
+                Read::Unreadable(why) => failed = Some(format!("event {i}: {why}")),
+            }
+        })?;
+        failed.map_or(Ok(()), Err)
     }
 
     /// How many bytes events.jsonl holds.
@@ -1712,6 +1962,9 @@ impl Store {
             save_every: Self::SAVE_EVERY,
             _lock: lock,
             before_publishing,
+            vault: Vault::new(dir),
+            #[cfg(test)]
+            clock: None,
         };
         for (i, l) in cp_lines.iter().enumerate() {
             s.checkpoints
@@ -1828,6 +2081,7 @@ impl Store {
                 )?;
             }
             s.log_owed_alerts()?;
+            s.finish_erasures()?;
             s.finish_rotation()?;
             s.publish_keys()?;
             if !restored || s.ledger.size() > s.from_snapshot {
@@ -2176,12 +2430,16 @@ impl Store {
             return self.replay_problems.clone();
         }
         let (mut tracker, mut i, mut out) = (Tracker::on_disk(&self.dir), 0, Vec::new());
-        let stored = |j: usize| stored_digest(&self.events, &self.offsets, j);
+        let (events, offsets, vault) = (&self.events, &self.offsets, &self.vault);
         let read = self.events.for_each_from(0, MAX_LINE, |_, l| {
             if i < self.ledger.size() {
                 let rec: Record = serde_json::from_str(l).map_err(|e| e.to_string())?;
                 let e: Event = (&rec.event).into();
-                out.extend(tracker.replay(i, &e, rec.auth.as_ref(), true, &stored));
+                let sealing = tracker.sealing_from;
+                let stored = |j: usize| stored_digest(events, offsets, vault, sealing, j);
+                let (problems, _) =
+                    judge(&mut tracker, vault, i, &e, rec.auth.as_ref(), true, &stored);
+                out.extend(problems);
                 i += 1;
             }
             Ok(())
@@ -2263,24 +2521,33 @@ impl Store {
     /// Re-run the admission rules over a stored record.
     fn replay(&mut self, i: usize, rec: Record, offset: u64, check_sig: bool) {
         let e: Event = (&rec.event).into();
-        let stored = |j: usize| stored_digest(&self.events, &self.offsets, j);
-        let problem = self
-            .tracker
-            .replay(i, &e, rec.auth.as_ref(), check_sig, &stored);
-        self.replay_problems.extend(problem);
-        self.index_event(&e, offset);
+        let sealing = self.tracker.sealing_from;
+        let (events, offsets, vault) = (&self.events, &self.offsets, &self.vault);
+        let stored = |j: usize| stored_digest(events, offsets, vault, sealing, j);
+        let (problems, plain) = judge(
+            &mut self.tracker,
+            vault,
+            i,
+            &e,
+            rec.auth.as_ref(),
+            check_sig,
+            &stored,
+        );
+        self.replay_problems.extend(problems);
+        self.index_event(&e, &plain, offset);
     }
 
-    /// Add an event (already on disk at `offset`) to the in-memory index.
-    fn index_event(&mut self, e: &Event, offset: u64) {
+    /// Add an event (already on disk at `offset`, as `stored`) to the
+    /// in-memory index; `plain` is it as the agent sent it.
+    fn index_event(&mut self, stored: &Event, plain: &Event, offset: u64) {
         let i = self.ledger.size();
-        if let Some(a) = self.tracker.seq.check(i, e) {
+        if let Some(a) = self.tracker.seq.check(i, plain) {
             self.seq_anomalies.push(a);
         }
-        self.ledger.append(e);
+        self.ledger.append(stored);
         self.offsets.push(offset.to_be_bytes());
         self.offsets.spill();
-        self.watch_decoys(i, e);
+        self.watch_decoys(i, plain);
     }
 
     /// Logged event `i`, read back from events.jsonl.
@@ -2303,11 +2570,25 @@ impl Store {
     /// vouches for a re-send (which is then judged as a replay).
     fn stored_digest(&self, i: usize) -> Option<Hash> {
         let r = self.read_record(i).ok()?;
-        Some(event_digest(&(&r.event).into(), r.auth.as_ref()))
+        digest_of(&self.vault, self.tracker.sealing_from, i, &r)
     }
 
     fn write_record(&mut self, rec: Record) -> Result<(), String> {
         self.usable()?;
+        let plain: Event = (&rec.event).into();
+        let i = self.ledger.size();
+        let rec = if sealed_slot(self.tracker.sealing_from, i, &plain) {
+            let payload = self.vault.seal(&plain, rec.auth.as_ref())?;
+            Record {
+                event: WireEvent::from(&Event {
+                    payload,
+                    ..plain.clone()
+                }),
+                auth: None,
+            }
+        } else {
+            rec
+        };
         let line = serde_json::to_string(&rec).map_err(|e| e.to_string())?;
         let path = self.events.live_path();
         let live_len = self.events_len - self.events.base()?;
@@ -2320,13 +2601,12 @@ impl Store {
         let offset = self.events_len;
         self.events_len += line.len() as u64 + 1;
         let e: Event = (&rec.event).into();
-        let i = self.ledger.size();
         if e.tenant_id == LEDGER_ID {
             self.tracker.apply_ledger_event(&e, i)?;
         } else {
             self.tracker.apply(&e, rec.auth.as_ref(), true, i);
         }
-        self.index_event(&e, offset);
+        self.index_event(&e, &plain, offset);
         Ok(())
     }
 
@@ -2382,7 +2662,7 @@ impl Store {
         self.log_owed_alerts()?;
         let (verdict, who) = match &parsed {
             Ok(sub) => {
-                let e = sub.event(now_secs());
+                let e = sub.event(self.now());
                 let v = match check(sub) {
                     Err(r) => Verdict::Reject(r),
                     Ok(()) => self
@@ -2871,6 +3151,106 @@ impl Store {
     /// the checkpoint is not written.
     pub fn set_before_publishing(&mut self, f: Option<BeforePublishing>) {
         self.before_publishing = f.map(|f| std::sync::Arc::new(std::sync::Mutex::new(f)));
+    }
+
+    /// The time events are logged at now.
+    fn now(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(t) = self.clock {
+            return t;
+        }
+        now_secs()
+    }
+
+    /// From now on, store each event's payload sealed (see
+    /// [`crate::sealed`]). Returns the index of the first sealed event.
+    /// There is no going back.
+    pub fn seal_records(&mut self) -> Result<usize, String> {
+        if let Some(at) = self.tracker.sealing_from {
+            return Err(format!("this store seals already, from event {}", at + 1));
+        }
+        self.may_log(EV_SEALING)?;
+        let p = serde_json::json!({
+            "cipher": "XChaCha20-Poly1305",
+            "keys": "one per tenant, host and UTC day",
+        });
+        self.append_ledger_event(EV_SEALING, "info", &p.to_string())?;
+        Ok(self.ledger.size())
+    }
+
+    /// Whether this store seals, and from which event on.
+    pub fn sealing_from(&self) -> Option<usize> {
+        self.tracker.sealing_from.map(|at| at + 1)
+    }
+
+    /// Erase what `tenant`/`host` logged on the days (UTC) before `before`
+    /// (`YYYY-MM-DD`, at most today): log which keys go, then destroy them.
+    /// Their events stay in the log, their payloads unreadable by anyone.
+    pub fn erase(
+        &mut self,
+        tenant: &str,
+        host: &str,
+        before: &str,
+    ) -> Result<Vec<crate::sealed::KeyInfo>, String> {
+        if self.tracker.sealing_from.is_none() {
+            return Err(
+                "this store does not seal its records (seal-records): nothing in it can be erased"
+                    .into(),
+            );
+        }
+        let end = crate::sealed::day_of(before)?;
+        if end > self.now() / crate::sealed::DAY {
+            return Err(format!(
+                "{before} is after today: only days that are over are erased"
+            ));
+        }
+        let (keys, _) = self.vault.keys()?;
+        let gone: Vec<_> = keys
+            .into_iter()
+            .filter(|k| k.tenant == tenant && k.host == host && k.day < end)
+            .collect();
+        if gone.is_empty() {
+            return Err(format!(
+                "{tenant}/{host} has no key for a day before {before}"
+            ));
+        }
+        self.may_log(EV_ERASED)?;
+        let p = ErasedPayload {
+            tenant: tenant.into(),
+            host: host.into(),
+            before: before.into(),
+            keys: gone
+                .iter()
+                .map(|k| ErasedKey {
+                    id: k.id.clone(),
+                    day: k.day,
+                })
+                .collect(),
+        };
+        let p = serde_json::to_string(&p).map_err(|e| e.to_string())?;
+        // logged first: after a crash in between, opening finishes it
+        self.append_ledger_event(EV_ERASED, "warn", &p)?;
+        let ids: Vec<String> = gone.iter().map(|k| k.id.clone()).collect();
+        self.vault.erase(&ids)?;
+        Ok(gone)
+    }
+
+    /// Destroy the keys whose erasure is logged and that are still there
+    /// (a crash came between).
+    fn finish_erasures(&mut self) -> Result<(), String> {
+        let (keys, _) = self.vault.keys()?;
+        let left: Vec<String> = keys
+            .into_iter()
+            .map(|k| k.id)
+            .filter(|id| self.tracker.erased.contains_key(id))
+            .collect();
+        self.vault.erase(&left)
+    }
+
+    /// For tests: log events at time `t` from now on.
+    #[cfg(test)]
+    pub(crate) fn set_clock(&mut self, t: u64) {
+        self.clock = Some(t);
     }
 
     /// This store, a standby's copy, takes over from its primary: log that
@@ -3481,6 +3861,32 @@ impl Store {
             ..Default::default()
         };
         r.problems.extend(ev.admission_problems());
+        match self.vault.keys() {
+            Err(e) => r.problems.push(format!("{}: {e}", crate::sealed::VAULT)),
+            Ok((keys, stones)) => {
+                for id in stones
+                    .iter()
+                    .filter(|id| !ev.tracker.erased.contains_key(*id))
+                {
+                    r.problems.push(format!(
+                        "key {id} is erased, but the log has no erasure of it"
+                    ));
+                }
+                for k in keys
+                    .iter()
+                    .filter(|k| ev.tracker.erased.contains_key(&k.id))
+                {
+                    r.warnings.push(format!(
+                        "key {} ({}/{}, {}) is logged as erased but still there: opening the \
+                         store to write destroys it",
+                        k.id,
+                        k.tenant,
+                        k.host,
+                        crate::sealed::date_of(k.day)
+                    ));
+                }
+            }
+        }
         if let Some(l) = &ev.tracker.roster_log {
             if *l != to_hex(&self.log_id()) {
                 r.problems.push(format!(
@@ -7204,6 +7610,483 @@ mod tests {
             let mut other = propose(&a, &[9u8; 32], revoke("web-1"), now_secs() + 60).unwrap();
             crate::approval::approve(&mut other, &b).unwrap();
             assert!(s.approve_admin(&other).unwrap_err().contains("another log"));
+        }
+    }
+
+    // ----------------------------- sealed records -----------------------------
+
+    mod sealing {
+        use super::*;
+        use crate::sealed::{date_of, DAY};
+
+        /// Every file of the store but its keys, as bytes.
+        fn store_files(d: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+            let mut out = Vec::new();
+            let mut todo = vec![d.to_path_buf()];
+            while let Some(dir) = todo.pop() {
+                for e in std::fs::read_dir(&dir).unwrap() {
+                    let p = e.unwrap().path();
+                    if p.is_dir() {
+                        if p.file_name().unwrap() != crate::sealed::VAULT {
+                            todo.push(p);
+                        }
+                    } else {
+                        out.push((p.clone(), std::fs::read(&p).unwrap()));
+                    }
+                }
+            }
+            out
+        }
+
+        fn holds(d: &Path, what: &str) -> Vec<PathBuf> {
+            store_files(d)
+                .into_iter()
+                .filter(|(_, b)| b.windows(what.len()).any(|w| w == what.as_bytes()))
+                .map(|(p, _)| p)
+                .collect()
+        }
+
+        fn sig_of(line: &str) -> String {
+            let s: Submission = serde_json::from_str(line).unwrap();
+            s.auth.unwrap().sig
+        }
+
+        fn shown(s: &Store) -> Vec<(String, &'static str)> {
+            let mut v = Vec::new();
+            s.events_opened(0, usize::MAX, |_, e, p| {
+                if e.tenant_id == "acme" {
+                    let how = match p {
+                        Payload::Plain => "plain",
+                        Payload::Opened { .. } => "opened",
+                        Payload::Erased { .. } => "erased",
+                    };
+                    v.push((e.payload.clone(), how));
+                }
+            })
+            .unwrap();
+            v
+        }
+
+        /// Opened again from its files alone: no saved index, no note that
+        /// lets signatures go unchecked.
+        fn from_scratch(d: &Path) -> Store {
+            let _ = std::fs::remove_dir_all(d.join(Store::INDEX));
+            let _ = std::fs::remove_file(d.join(Store::REPLAYED));
+            Store::open(d, false).unwrap()
+        }
+
+        #[test]
+        fn sealed_payloads_are_in_no_file_and_shown_to_readers() {
+            let d = tmpdir("sealed");
+            Store::init(&d).unwrap();
+            let mut s = Store::open(&d, true).unwrap();
+            let s0 = [5u8; 32];
+            s.register_host("acme", "web-1", &to_hex(&agent_public_key(&s0)))
+                .unwrap();
+            s.submit(&signed_line(&s0, 0, 0, "log.line", "before sealing"), true)
+                .unwrap();
+            assert_eq!(s.sealing_from(), None);
+            let first = s.seal_records().unwrap();
+            assert_eq!(s.sealing_from(), Some(first));
+            assert!(s.seal_records().unwrap_err().contains("already"));
+            let l1 = signed_line(&s0, 0, 1, "log.line", "user=alice");
+            assert_eq!(
+                s.submit(&l1, true).unwrap(),
+                Outcome::Accepted { gap: None }
+            );
+            // an exact re-send is known; the same number saying else is not
+            assert_eq!(s.submit(&l1, true).unwrap(), Outcome::AlreadyLogged);
+            let other = signed_line(&s0, 0, 1, "log.line", "user=mallory");
+            assert!(matches!(
+                s.submit(&other, true).unwrap(),
+                Outcome::Rejected(_)
+            ));
+            // an agent's next key stays readable: the log reads it
+            let s1 = crate::ratchet_seed(&s0);
+            let next = to_hex(&agent_public_key(&s1));
+            let ann = serde_json::to_string(&AgentKeyPayload {
+                epoch: 1,
+                ed25519: next.clone(),
+            })
+            .unwrap();
+            let l2 = signed_line(&s0, 0, 2, AGENT_KEY_EVENT, &ann);
+            assert_eq!(
+                s.submit(&l2, true).unwrap(),
+                Outcome::Accepted { gap: None }
+            );
+            let l3 = signed_line(&s1, 1, 3, "log.line", "user=bob");
+            assert_eq!(
+                s.submit(&l3, true).unwrap(),
+                Outcome::Accepted { gap: None }
+            );
+            s.checkpoint().unwrap();
+            drop(s);
+            assert!(!holds(&d, "before sealing").is_empty());
+            assert!(!holds(&d, &next).is_empty());
+            for secret in ["alice", "mallory", "bob", &sig_of(&l1), &sig_of(&l3)] {
+                assert_eq!(holds(&d, secret), Vec::<PathBuf>::new(), "{secret}");
+            }
+            let s = Store::open(&d, false).unwrap();
+            assert_eq!(
+                shown(&s),
+                [
+                    ("before sealing".to_string(), "plain"),
+                    ("user=alice".into(), "opened"),
+                    (ann.clone(), "plain"),
+                    ("user=bob".into(), "opened"),
+                ]
+            );
+            // what the tree holds: the sealed form
+            let mut stored = Vec::new();
+            s.events_from(first, |_, e| stored.push(e.payload.clone()))
+                .unwrap();
+            // alice's line, the log's note that mallory's was refused (its
+            // own event: readable, naming the line by its hash only), the
+            // announcement, bob's line
+            assert_eq!(stored.len(), 4);
+            assert!(crate::sealed::envelope(&stored[0]).is_ok());
+            assert!(stored[1].contains("line_sha3") && !stored[1].contains("mallory"));
+            assert_eq!(stored[2], ann);
+            assert!(crate::sealed::envelope(&stored[3]).is_ok());
+            assert!(s.verify().problems.is_empty(), "{:?}", s.verify());
+            // read from the files alone, every signature checked again
+            let r = from_scratch(&d).verify();
+            assert!(r.problems.is_empty(), "{r:?}");
+            // a re-send is still known after that
+            let mut s = Store::open(&d, true).unwrap();
+            assert_eq!(s.submit(&l1, true).unwrap(), Outcome::AlreadyLogged);
+        }
+
+        #[test]
+        fn a_sealed_event_changed_or_its_key_lost_is_found() {
+            let d = tmpdir("sealed-broken");
+            Store::init(&d).unwrap();
+            let mut s = Store::open(&d, true).unwrap();
+            s.seal_records().unwrap();
+            for n in 0..3 {
+                s.submit(&plain(n, "secret"), false).unwrap();
+            }
+            s.checkpoint().unwrap();
+            drop(s);
+            // the key lost (not erased): every reader says so
+            let vault = d.join(crate::sealed::VAULT);
+            let key = std::fs::read_dir(&vault)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let saved = std::fs::read(&key).unwrap();
+            std::fs::remove_file(&key).unwrap();
+            let r = from_scratch(&d).verify();
+            assert!(
+                r.problems.iter().any(|p| p.contains("was not erased")),
+                "{r:?}"
+            );
+            let e = Store::open(&d, false)
+                .unwrap()
+                .events_opened(0, usize::MAX, |_, _, _| {})
+                .unwrap_err();
+            assert!(e.contains("was not erased"), "{e}");
+            std::fs::write(&key, &saved).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            assert!(from_scratch(&d).verify().problems.is_empty());
+            // a tombstone the log knows nothing of
+            let id = key.file_stem().unwrap().to_str().unwrap().to_string();
+            std::fs::write(vault.join(format!("{id}.erased")), b"").unwrap();
+            let r = Store::open(&d, false).unwrap().verify();
+            assert!(
+                r.problems
+                    .iter()
+                    .any(|p| p.contains("has no erasure of it")),
+                "{r:?}"
+            );
+        }
+
+        #[test]
+        fn an_erased_day_cannot_be_read_and_the_log_still_proves_it() {
+            let d = tmpdir("erase");
+            Store::init(&d).unwrap();
+            let mut s = Store::open(&d, true).unwrap();
+            let s0 = [5u8; 32];
+            s.register_host("acme", "web-1", &to_hex(&agent_public_key(&s0)))
+                .unwrap();
+            assert!(s
+                .erase("acme", "web-1", "2020-01-01")
+                .unwrap_err()
+                .contains("does not seal"));
+            s.seal_records().unwrap();
+            let day = 20_000u64;
+            s.set_clock(day * DAY + 100);
+            let l0 = signed_line(&s0, 0, 0, "log.line", "user=alice");
+            s.submit(&l0, true).unwrap();
+            s.submit(
+                &signed_line(&s0, 0, 1, "log.line", "user=alice again"),
+                true,
+            )
+            .unwrap();
+            let at = s.size() as usize - 2;
+            s.set_clock((day + 1) * DAY + 100);
+            s.submit(&signed_line(&s0, 0, 2, "log.line", "user=carol"), true)
+                .unwrap();
+            let c = s.checkpoint().unwrap().checkpoint.counter;
+            let proof = |s: &Store| s.prove(Some(c), Some(at as u64), None).unwrap().to_json();
+            let before = proof(&s);
+            // only days that are over
+            let e = s.erase("acme", "web-1", &date_of(day + 2)).unwrap_err();
+            assert!(e.contains("after today"), "{e}");
+            let e = s.erase("acme", "web-1", "2026-02-30").unwrap_err();
+            assert!(e.contains("YYYY-MM-DD"), "{e}");
+            let e = s.erase("acme", "web-2", &date_of(day + 1)).unwrap_err();
+            assert!(e.contains("no key"), "{e}");
+            let gone = s.erase("acme", "web-1", &date_of(day + 1)).unwrap();
+            assert_eq!(gone.len(), 1);
+            assert_eq!(gone[0].day, day);
+            assert!(s
+                .erase("acme", "web-1", &date_of(day + 1))
+                .unwrap_err()
+                .contains("no key"));
+            s.checkpoint().unwrap();
+            // gone from every reader; the other day is still there
+            let want = [
+                (String::new(), "erased"),
+                (String::new(), "erased"),
+                ("user=carol".to_string(), "opened"),
+            ];
+            assert_eq!(shown(&s), want);
+            // and the proof of it is what it was
+            assert_eq!(proof(&s), before);
+            assert!(s.verify().problems.is_empty(), "{:?}", s.verify());
+            let r = from_scratch(&d);
+            assert!(r.verify().problems.is_empty(), "{:?}", r.verify());
+            assert_eq!(shown(&r), want);
+            drop(r);
+            // sent again, it is not taken: nothing can tell it is the same
+            assert!(matches!(s.submit(&l0, true).unwrap(), Outcome::Rejected(_)));
+            // nothing is sealed under an erased key again
+            s.set_clock(day * DAY + 200);
+            let e = s
+                .submit(&signed_line(&s0, 0, 3, "log.line", "late"), true)
+                .unwrap_err();
+            assert!(e.contains("erased"), "{e}");
+            // the log names who and what
+            let erased: Vec<String> = {
+                let mut v = Vec::new();
+                s.events_from(0, |_, e| {
+                    if e.event_type == EV_ERASED {
+                        v.push(e.payload.clone());
+                    }
+                })
+                .unwrap();
+                v
+            };
+            assert_eq!(erased.len(), 1);
+            assert!(erased[0].contains(&gone[0].id) && erased[0].contains("web-1"));
+        }
+
+        #[test]
+        fn an_event_cannot_hide_behind_an_erased_key() {
+            let d = tmpdir("erase-hide");
+            Store::init(&d).unwrap();
+            let mut s = Store::open(&d, true).unwrap();
+            let s0 = [5u8; 32];
+            s.register_host("acme", "web-1", &to_hex(&agent_public_key(&s0)))
+                .unwrap();
+            s.seal_records().unwrap();
+            let day = 20_000u64;
+            s.set_clock(day * DAY + 100);
+            s.submit(&signed_line(&s0, 0, 0, "log.line", "user=alice"), true)
+                .unwrap();
+            let at = s.size() as usize - 1;
+            // a payload in the form of a sealed one is not taken from an agent
+            let mut stored = String::new();
+            s.events_from(at, |_, e| stored = e.payload.clone())
+                .unwrap();
+            let posing = signed_line(&s0, 0, 1, "log.line", &stored);
+            assert!(
+                matches!(s.submit(&posing, true).unwrap(), Outcome::Rejected(r) if r.contains("sealed"))
+            );
+            s.set_clock((day + 1) * DAY + 100);
+            s.erase("acme", "web-1", &date_of(day + 1)).unwrap();
+            s.checkpoint().unwrap();
+            drop(s);
+            assert!(from_scratch(&d).verify().problems.is_empty());
+            // whoever can write the files adds events after the last
+            // checkpoint, unsigned, under the erased key
+            let events = d.join(Store::EVENTS);
+            let text = std::fs::read_to_string(&events).unwrap();
+            let line: serde_json::Value =
+                serde_json::from_str(text.lines().nth(at).unwrap()).unwrap();
+            let add = |seq: u64, ingest: u64| {
+                let mut l = line.clone();
+                l["event"]["seq_no"] = seq.into();
+                l["event"]["ingest_time"] = ingest.into();
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&events)
+                    .unwrap();
+                std::io::Write::write_all(&mut f, format!("{l}\n").as_bytes()).unwrap();
+            };
+            // after its erasure was logged
+            add(5, day * DAY + 200);
+            let r = from_scratch(&d).verify();
+            assert!(
+                r.problems
+                    .iter()
+                    .any(|p| p.contains("erasure was logged before it")),
+                "{r:?}"
+            );
+            // on another day, whose key is not the one it names
+            std::fs::write(&events, &text).unwrap();
+            add(5, (day + 1) * DAY + 200);
+            let r = from_scratch(&d).verify();
+            assert!(
+                r.problems.iter().any(|p| p.contains("not its own")),
+                "{r:?}"
+            );
+            // sealed under a key it holds (a day not erased), with a forged
+            // agent signature inside; or with a signature beside it
+            let vault = crate::sealed::Vault::new(&d);
+            let e = Event {
+                version: 1,
+                tenant_id: "acme".into(),
+                host_id: "web-1".into(),
+                seq_no: 5,
+                agent_time: 105,
+                ingest_time: (day + 3) * DAY,
+                event_type: "log.line".into(),
+                severity: "info".into(),
+                payload: "user=mallory".into(),
+            };
+            let forged = WireAuth {
+                epoch: 0,
+                sig: to_hex(&agent_sign(&[9; 32], &e, 0)),
+            };
+            for (inside, beside, want) in [
+                (Some(&forged), None, "signature"),
+                (None, Some(forged.clone()), "outside its envelope"),
+            ] {
+                std::fs::write(&events, &text).unwrap();
+                let sealed = Event {
+                    payload: vault.seal(&e, inside).unwrap(),
+                    ..e.clone()
+                };
+                let rec = Record {
+                    event: WireEvent::from(&sealed),
+                    auth: beside,
+                };
+                let line = serde_json::to_string(&rec).unwrap() + "\n";
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&events)
+                    .unwrap();
+                std::io::Write::write_all(&mut f, line.as_bytes()).unwrap();
+                let r = from_scratch(&d).verify();
+                assert!(r.problems.iter().any(|p| p.contains(want)), "{want}: {r:?}");
+            }
+        }
+
+        #[test]
+        fn an_erasure_cut_short_is_finished_on_opening() {
+            let d = tmpdir("erase-crash");
+            Store::init(&d).unwrap();
+            let mut s = Store::open(&d, true).unwrap();
+            s.seal_records().unwrap();
+            s.set_clock(20_000 * DAY);
+            s.submit(&plain(0, "secret"), false).unwrap();
+            let (keys, _) = s.vault.keys().unwrap();
+            // logged, then a crash before the key went
+            let p = ErasedPayload {
+                tenant: "t".into(),
+                host: "h".into(),
+                before: date_of(20_001),
+                keys: vec![ErasedKey {
+                    id: keys[0].id.clone(),
+                    day: 20_000,
+                }],
+            };
+            s.append_ledger_event(EV_ERASED, "warn", &serde_json::to_string(&p).unwrap())
+                .unwrap();
+            drop(s);
+            let r = Store::open(&d, false).unwrap().verify();
+            assert!(r.problems.is_empty(), "{r:?}");
+            assert!(
+                r.warnings.iter().any(|w| w.contains("still there")),
+                "{r:?}"
+            );
+            let s = Store::open(&d, true).unwrap();
+            assert_eq!(s.vault.keys().unwrap().0, vec![]);
+            assert!(s
+                .verify()
+                .warnings
+                .iter()
+                .all(|w| !w.contains("still there")));
+            assert!(holds(&d, "secret").is_empty());
+        }
+
+        #[test]
+        fn an_erasure_must_name_keys_of_its_host_and_days() {
+            let d = tmpdir("erase-wrong");
+            Store::init(&d).unwrap();
+            let mut s = Store::open(&d, true).unwrap();
+            s.seal_records().unwrap();
+            let wrong = |id: String, day: u64| ErasedPayload {
+                tenant: "t".into(),
+                host: "h".into(),
+                before: date_of(20_001),
+                keys: vec![ErasedKey { id, day }],
+            };
+            for p in [
+                // another host's key
+                wrong(crate::sealed::key_id("t", "other", 20_000), 20_000),
+                // a day not before the date
+                wrong(crate::sealed::key_id("t", "h", 20_001), 20_001),
+            ] {
+                let mut t = Tracker {
+                    sealing_from: Some(0),
+                    ..Default::default()
+                };
+                let e = Event {
+                    version: 1,
+                    tenant_id: LEDGER_ID.into(),
+                    host_id: LEDGER_ID.into(),
+                    seq_no: 0,
+                    agent_time: 0,
+                    ingest_time: 0,
+                    event_type: EV_ERASED.into(),
+                    severity: "warn".into(),
+                    payload: serde_json::to_string(&p).unwrap(),
+                };
+                let err = t.apply_ledger_event(&e, 1).unwrap_err();
+                assert!(err.contains("which is not"), "{err}");
+                // in a log that does not seal, none at all
+                let mut plain = Tracker::default();
+                let err = plain.apply_ledger_event(&e, 1).unwrap_err();
+                assert!(err.contains("does not seal"), "{err}");
+            }
+            // sealing begins once
+            let mut t = Tracker {
+                sealing_from: Some(0),
+                ..Default::default()
+            };
+            let again = Event {
+                version: 1,
+                tenant_id: LEDGER_ID.into(),
+                host_id: LEDGER_ID.into(),
+                seq_no: 0,
+                agent_time: 0,
+                ingest_time: 0,
+                event_type: EV_SEALING.into(),
+                severity: "info".into(),
+                payload: "{}".into(),
+            };
+            let err = t.apply_ledger_event(&again, 1).unwrap_err();
+            assert!(err.contains("second time"), "{err}");
+            drop(s);
         }
     }
 }

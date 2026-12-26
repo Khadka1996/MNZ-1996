@@ -273,7 +273,10 @@ pub fn role_of(req: &AdminRequest) -> Option<Role> {
         | AdminRequest::CancelJoin { .. } => Some(Role::Hosts),
         AdminRequest::RotateKey { .. } => Some(Role::Keys),
         AdminRequest::NewDecoy { .. } | AdminRequest::SealedDecoy { .. } => Some(Role::Decoys),
-        AdminRequest::Archive { .. } | AdminRequest::CompressArchive {} => Some(Role::Storage),
+        AdminRequest::Archive { .. }
+        | AdminRequest::CompressArchive {}
+        | AdminRequest::SealRecords {}
+        | AdminRequest::Erase { .. } => Some(Role::Storage),
         AdminRequest::SetRoster { .. } => Some(Role::Roster),
         AdminRequest::Checkpoint {} | AdminRequest::Approved { .. } => None,
     }
@@ -290,6 +293,8 @@ pub fn op_name(req: &AdminRequest) -> &'static str {
         AdminRequest::NewDecoy { .. } | AdminRequest::SealedDecoy { .. } => "new-decoy",
         AdminRequest::Archive { .. } => "archive",
         AdminRequest::CompressArchive {} => "compress-archive",
+        AdminRequest::SealRecords {} => "seal-records",
+        AdminRequest::Erase { .. } => "erase",
         AdminRequest::SetRoster { .. } => "set-roster",
         AdminRequest::Checkpoint {} => "checkpoint",
         AdminRequest::Approved { .. } => "approved",

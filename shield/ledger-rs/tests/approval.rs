@@ -419,3 +419,58 @@ fn what_is_shown_is_what_is_signed_and_a_decoy_stays_secret() {
     assert!(ok(&["show", p(&bare)]).contains("not in this file"));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn sealing_and_erasing_take_the_storage_approvals() {
+    let d = tmp("sealing");
+    let store = d.join("store");
+    let s = p(&store);
+    ok(&["init", "--store", s]);
+    let (alice, ea) = admin(&d, "alice", "hosts,keys,decoys,storage,roster");
+    let (bob, eb) = admin(&d, "bob", "hosts,keys,decoys,storage,roster");
+    let rf = roster_file(&d, &[&ea, &eb]);
+    let prop = d.join("roster.prop");
+    let args = ["set-roster", "--store", s, "--roster", p(&rf), "--propose"];
+    ok(&[&args[..], &[p(&prop), "--admin-key", p(&alice)]].concat());
+    ok(&["approve", p(&prop), "--admin-key", p(&bob), "--yes"]);
+    ok(&["submit", "--store", s, p(&prop)]);
+
+    // neither is done by one person alone
+    assert!(fails(&["seal-records", "--store", s]).contains("needs approvals"));
+    let erase = [
+        "erase",
+        "--store",
+        s,
+        "--tenant",
+        "acme",
+        "--host",
+        "web-1",
+        "--before",
+        "2026-01-01",
+    ];
+    assert!(fails(&erase).contains("needs approvals"));
+    let sp = d.join("seal.prop");
+    ok(&[
+        "seal-records",
+        "--store",
+        s,
+        "--propose",
+        p(&sp),
+        "--admin-key",
+        p(&alice),
+    ]);
+    assert!(fails(&["submit", "--store", s, p(&sp)]).contains("needs 2 approvals"));
+    assert!(ok(&["show", p(&sp)]).contains("seal-records"));
+    ok(&["approve", p(&sp), "--admin-key", p(&bob), "--yes"]);
+    assert!(ok(&["submit", "--store", s, p(&sp)]).contains("approved by alice, bob"));
+    // an approved erasure is still refused on its merits: nothing was logged
+    let ep = d.join("erase.prop");
+    ok(&[&erase[..], &["--propose", p(&ep), "--admin-key", p(&alice)]].concat());
+    assert!(ok(&["show", p(&ep)]).contains("2026-01-01"));
+    ok(&["approve", p(&ep), "--admin-key", p(&bob), "--yes"]);
+    assert!(fails(&["submit", "--store", s, p(&ep)]).contains("no key"));
+    let log = ok(&["admin-log", "--store", s]);
+    assert!(log.contains("seal-records\talice, bob"), "{log}");
+    ok(&["verify-store", "--store", s]);
+    let _ = std::fs::remove_dir_all(&d);
+}

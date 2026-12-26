@@ -11,6 +11,8 @@
 //!   mnz-ledger checkpoint    --store DIR
 //!   mnz-ledger archive       --store DIR --keep N
 //!   mnz-ledger compress-archive --store DIR
+//!   mnz-ledger seal-records  --store DIR      (from now on, payloads stored encrypted)
+//!   mnz-ledger erase         --store DIR --tenant T --host H --before YYYY-MM-DD
 //!   mnz-ledger prove         --store DIR [--counter C] [--index I] [--from-size M]
 //!   mnz-ledger add-cosig     --store DIR [FILE|-]
 //!   mnz-ledger verify-store  --store DIR
@@ -109,6 +111,8 @@ USAGE:
   mnz-ledger checkpoint    --store DIR
   mnz-ledger archive       --store DIR --keep N
   mnz-ledger compress-archive --store DIR
+  mnz-ledger seal-records  --store DIR      (from now on, payloads stored encrypted)
+  mnz-ledger erase         --store DIR --tenant T --host H --before YYYY-MM-DD
   mnz-ledger prove         --store DIR [--counter C] [--index I] [--from-size M]
   mnz-ledger add-cosig     --store DIR [FILE|-]
   mnz-ledger verify-store  --store DIR
@@ -210,6 +214,7 @@ fn main() {
             "roster",
             "name",
             "roles",
+            "before",
         ],
         &["require-auth", "yes"],
     )
@@ -313,6 +318,16 @@ fn main() {
                 .unwrap_or_else(|e| die(2, e));
             run_admin(dir, &a, AdminRequest::Archive { keep })
         }
+        "seal-records" => run_admin(dir, &a, AdminRequest::SealRecords {}),
+        "erase" => run_admin(
+            dir,
+            &a,
+            AdminRequest::Erase {
+                tenant: a.req("tenant").unwrap_or_else(|e| die(2, e)).into(),
+                host: a.req("host").unwrap_or_else(|e| die(2, e)).into(),
+                before: a.req("before").unwrap_or_else(|e| die(2, e)).into(),
+            },
+        ),
         "compress-archive" => {
             // the slow part, outside the writer; it only switches files
             Store::prepare_compressed(dir).unwrap_or_else(|e| die(2, e));
@@ -1152,7 +1167,7 @@ fn search(
     let from = usize::try_from(from).map_err(|_| "size overflow")?;
     let mut found = Vec::new();
     let mut more = 0;
-    s.events_from(from, |i, e| {
+    s.events_opened(from, usize::MAX, |i, e, _| {
         for x in rules.event(&mut w, i, e, now) {
             if found.len() < MAX_SEEN_PER_ROUND {
                 found.push(x);
@@ -1430,11 +1445,11 @@ impl Export<'_> {
                 .saturating_add(self.batch)
                 .min(usize::try_from(size).unwrap_or(usize::MAX));
             let (mut recs, mut bytes, mut full) = (Vec::new(), 0, false);
-            s.events_between(from, end, |i, e| {
+            s.events_opened(from, end, |i, e, p| {
                 if full {
                     return;
                 }
-                let r = otlp::log_record(i as u64, e, cover.as_ref());
+                let r = otlp::log_record_of(i as u64, e, p, cover.as_ref());
                 let n = r.to_string().len() + 1;
                 if !recs.is_empty() && bytes + n > OTLP_MAX_BODY {
                     full = true;

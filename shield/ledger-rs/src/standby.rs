@@ -100,6 +100,12 @@ pub(crate) fn copied(rel: &str) -> bool {
     !(name == "lock" || name.ends_with(".lock") || name.ends_with(".tmp"))
 }
 
+/// A file whose bytes must not outlive it (a sealing key): written over
+/// before it is removed or replaced.
+fn secret(rel: &str) -> bool {
+    rel.split('/').next() == Some(crate::sealed::VAULT)
+}
+
 /// A path the standby writes: relative, of plain names, and copied.
 fn valid(rel: &str) -> bool {
     let plain = |p: &str| {
@@ -556,12 +562,7 @@ impl Standby {
         if st.join(READY).exists() {
             self.apply()?;
         }
-        match fs::remove_file(st.join(JOURNAL)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                Err(format!("{}: {e}", st.join(JOURNAL).display()))
-            }
-            _ => Ok(()),
-        }
+        crate::sealed::wipe(&st.join(JOURNAL))
     }
 
     /// Serve one connection from the primary, until it ends.
@@ -584,7 +585,7 @@ impl Standby {
             // what came before an error goes (it may hold the keys)
             let st = self.staging();
             if !st.join(READY).exists() {
-                let _ = fs::remove_file(st.join(JOURNAL));
+                let _ = crate::sealed::wipe(&st.join(JOURNAL));
             }
         }
         if let Err(e) = &out {
@@ -666,11 +667,9 @@ impl Standby {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&st, fs::Permissions::from_mode(0o700)).map_err(|e| err(&st, e))?;
         }
+        // the journal of a copy may hold keys
         let p = st.join(JOURNAL);
-        match fs::remove_file(&p) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(err(&p, e)),
-            _ => {}
-        }
+        crate::sealed::wipe(&p)?;
         private_options().open(&p).map_err(|e| err(&p, e))
     }
 
@@ -698,6 +697,7 @@ impl Standby {
             match op {
                 Op::Append { path, at, len } => self.append(&path, at, len, &mut j)?,
                 Op::Put { path, len, mode } => self.put(&path, len, mode, &mut j)?,
+                Op::Remove { path } if secret(&path) => crate::sealed::wipe(&self.dir.join(path))?,
                 Op::Remove { path } => {
                     let p = self.dir.join(&path);
                     match fs::remove_file(&p) {
@@ -713,7 +713,7 @@ impl Standby {
         let ready = st.join(READY);
         fs::remove_file(&ready).map_err(|e| format!("{}: {e}", ready.display()))?;
         sync_parent(&ready);
-        let _ = fs::remove_file(&jp);
+        let _ = crate::sealed::wipe(&jp);
         Ok(())
     }
 
@@ -755,7 +755,12 @@ impl Standby {
             p.file_name().and_then(|n| n.to_str()).unwrap_or("x")
         ));
         let err = |q: &Path, e: std::io::Error| format!("{}: {e}", q.display());
-        let _ = fs::remove_file(&tmp);
+        // left by a copy cut short
+        if secret(rel) {
+            crate::sealed::wipe(&tmp)?;
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
         let mut f = private_options().open(&tmp).map_err(|e| err(&tmp, e))?;
         copy_exactly(from, &mut f, len).map_err(|e| format!("{rel}: {e}"))?;
         #[cfg(unix)]
@@ -768,6 +773,9 @@ impl Standby {
         let _ = mode;
         f.sync_all().map_err(|e| err(&tmp, e))?;
         drop(f);
+        if secret(rel) {
+            crate::sealed::wipe(&p)?;
+        }
         fs::rename(&tmp, &p).map_err(|e| err(&p, e))?;
         sync_parent(&p);
         Ok(())
@@ -1491,5 +1499,75 @@ mod tests {
         assert_eq!(types.last().map(String::as_str), Some("ledger.promoted"));
         let r = s.verify();
         assert!(r.problems.is_empty(), "{:?}", r.problems);
+    }
+
+    /// Whether `p` (another name of a file since removed) holds zeros only.
+    fn zeros(p: &Path, len: usize) -> bool {
+        let b = fs::read(p).unwrap();
+        b.len() == len && b.iter().all(|&x| x == 0)
+    }
+
+    #[test]
+    fn a_key_erased_or_replaced_on_the_primary_is_written_over_here_too() {
+        let p = Pair::new("standby-wipe-keys");
+        let vault = p.primary.join(crate::sealed::VAULT);
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(vault.join("k1.key"), b"SECRET-ONE").unwrap();
+        fs::write(vault.join("k2.key"), b"SECRET-TWO").unwrap();
+        fs::write(p.primary.join("plain.json"), b"{\"a\":1}").unwrap();
+        let mut m = p.mirror();
+        m.sync().unwrap();
+        // other names of the standby's files: they show what the disk keeps
+        let side = p.standby.parent().unwrap().join("side");
+        fs::create_dir_all(&side).unwrap();
+        for f in ["vault/k1.key", "vault/k2.key", "plain.json"] {
+            let n = f.replace('/', "-");
+            fs::hard_link(p.standby.join(f), side.join(n)).unwrap();
+        }
+        // what a copy of it cut short left
+        let tmp = p.standby.join("vault/k1.key.standby.tmp");
+        fs::write(&tmp, b"SECRET-ON").unwrap();
+        fs::hard_link(&tmp, side.join("tmp")).unwrap();
+        fs::write(vault.join("k1.key"), b"OTHER-ONE!").unwrap();
+        fs::remove_file(vault.join("k2.key")).unwrap();
+        fs::remove_file(p.primary.join("plain.json")).unwrap();
+        m.sync().unwrap();
+        assert!(p.same());
+        assert!(zeros(&side.join("vault-k1.key"), 10), "replaced");
+        assert!(zeros(&side.join("vault-k2.key"), 10), "removed");
+        assert!(zeros(&side.join("tmp"), 9), "left by a copy cut short");
+        // a file that is not a key is only removed
+        assert_eq!(fs::read(side.join("plain.json")).unwrap(), b"{\"a\":1}");
+    }
+
+    #[test]
+    fn a_journal_is_written_over_before_it_goes() {
+        let p = Pair::new("standby-wipe-journal");
+        let st = p.standby.join(STAGING);
+        let side = p.standby.parent().unwrap().join("side");
+        fs::create_dir_all(&side).unwrap();
+        let sb = p.sb.lock().unwrap();
+        let put: &[u8] =
+            b"{\"op\":\"put\",\"path\":\"vault/k.key\",\"len\":6,\"mode\":384}\nSECRET";
+        let journal = |n: usize| {
+            drop(sb.new_journal().unwrap());
+            fs::write(st.join(JOURNAL), put).unwrap();
+            let l = side.join(format!("j{n}"));
+            fs::hard_link(st.join(JOURNAL), &l).unwrap();
+            l
+        };
+        // dropped for the next copy
+        let a = journal(0);
+        let b = journal(1);
+        assert!(zeros(&a, put.len()));
+        // a copy cut short, dropped when the standby starts
+        sb.recover().unwrap();
+        assert!(zeros(&b, put.len()));
+        // a whole copy, applied
+        let c = journal(2);
+        fs::write(st.join(READY), b"").unwrap();
+        sb.recover().unwrap();
+        assert_eq!(fs::read(p.standby.join("vault/k.key")).unwrap(), b"SECRET");
+        assert!(zeros(&c, put.len()));
     }
 }

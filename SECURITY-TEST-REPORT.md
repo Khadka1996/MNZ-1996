@@ -337,6 +337,28 @@ reference litewitness (`shield/interop/c2sp-interop.sh`).
 | Read the store's keys from the standby's journal or folder as another user | **Closed**: the folder must be mode 0700 (else refused), the journal is 0600 and removed after a failed copy (`the_journal_is_its_owners_alone_and_goes_with_a_failed_copy`, `a_standby_folder_others_may_open_is_refused`) |
 | Crash the server during a key rotation, so that opening the store signs the handover checkpoint, then promote the standby | **No fork**: opening copies that checkpoint to the standby first, or signs nothing and does not start (`a_rotation_finished_on_opening_is_shown_to_the_hook_before_it_is_signed`, `a_server_whose_standby_cannot_be_reached_signs_nothing_on_opening`) |
 
+### 2k. Sealed records and erasure
+
+| Attack or failure | Outcome |
+|---|---|
+| Read a sealed payload or its agent signature from any file of the store but the keys (events, archives, checkpoints, the saved index) | **Not there**: every file was searched for the payload and the signature (`sealed_payloads_are_in_no_file_and_shown_to_readers`) |
+| Move a sealed payload to another event, change its number, host, times, type or severity, its epoch or its text, or open it with another host's key | **Does not open** (`an_envelope_on_another_event_or_changed_does_not_open`); and the tree's leaf no longer matches |
+| Put one day's key file in the place of another's | **Refused**: a key file names its tenant, host and day (`a_key_file_put_in_the_place_of_another_is_refused`) |
+| Erase, then read the day back, or recover the key's bytes through another name of its file | **Gone**: readers show the payload erased, the key file was written over with zeros before it was removed (`an_erased_key_opens_nothing_and_is_not_made_again`) |
+| After an erasure, check the old proofs and the log | **Unchanged**: the same bundle for the erased event, `verify-store` clean, also from the files alone (`an_erased_day_cannot_be_read_and_the_log_still_proves_it`) |
+| Erase today, a day to come, a host with no keys, or in a store that does not seal | **Refused** (same test) |
+| Seal or erase without the roster's approvals | **Refused**; with two storage approvals they go through, and the log names both (`sealing_and_erasing_take_the_storage_approvals`) |
+| Seal again under an erased key (the clock set back) | **Refused**, nothing written (`an_erased_day_cannot_be_read_and_the_log_still_proves_it`) |
+| Send an erased event again | **Refused** as a replay: nothing can tell it is the same |
+| Lose a key without erasing it, or leave a tombstone the log has no erasure for | **Reported** by `verify-store`; readers stop at the event (`a_sealed_event_changed_or_its_key_lost_is_found`) |
+| Crash between logging an erasure and destroying the key | **Finished** when the store is opened to write; reported until then (`an_erasure_cut_short_is_finished_on_opening`) |
+| Log an erasure that names another host's key, or a day not before its date | **Refused** when the log is read (`an_erasure_must_name_keys_of_its_host_and_days`) |
+| Wycheproof XChaCha20-Poly1305 (315 cases: changed tags and texts, wrong nonce sizes) | **All as published**: valid ones seal to the exact bytes and open, invalid ones do not open (`wycheproof_xchacha20_poly1305`) |
+| Erase on the server, then read the key from the standby's disk (another name of its file, a journal that carried it, a copy cut short) | **Gone there too**: the standby writes over a key file it removes or replaces, and over every journal it drops (`a_key_erased_or_replaced_on_the_primary_is_written_over_here_too`, `a_journal_is_written_over_before_it_goes`) |
+| Give a plain event a "sealed form" in the SIEM (its own payload), so that its body is no longer what is proven; or a sealed form naming another host's or day's key, or on an agent's key announcement | **Refused** by `mnz-verify --record`: a sealed form is an envelope naming its own event's key (`a_sealed_event_goes_out_with_its_sealed_form_beside_its_body`). An agent's payload in the form of a sealed one is refused when sent (`an_event_cannot_hide_behind_an_erased_key`) |
+| Write events into the store's files after its last checkpoint, unsigned, sealed under a key already erased (whose signature is never checked), or naming another day's key | **Reported** by `verify-store`: sealed after its key's erasure was logged, or with a key that is not its own (`an_event_cannot_hide_behind_an_erased_key`) |
+| Export a sealed event to a SIEM, then change its body there | **Not proven, and said so**: the record matches its proof by its sealed form, and `mnz-verify --record` notes that the body beside it is not covered; a changed sealed form does not match (`a_sealed_event_goes_out_readable_and_its_proof_covers_the_sealed_form`) |
+
 ## 3. Bugs found and fixed
 
 Every fix ships with a regression test, so it cannot silently come back.

@@ -38,6 +38,8 @@ pub mod cli;
 pub mod decoy;
 #[cfg(feature = "tools")]
 pub mod enroll;
+#[cfg(feature = "bundle")]
+pub mod envelope;
 #[cfg(feature = "tools")]
 mod events;
 #[cfg(feature = "tools")]
@@ -60,6 +62,8 @@ pub mod otlp;
 mod proofs;
 #[cfg(feature = "tools")]
 pub mod rules;
+#[cfg(feature = "tools")]
+pub mod sealed;
 #[cfg(feature = "tools")]
 mod seen;
 #[cfg(feature = "tools")]

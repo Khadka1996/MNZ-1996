@@ -1164,3 +1164,85 @@ service:
         assert_eq!(o.status.code(), Some(1), "changed record {i}: {}", err(&o));
     }
 }
+
+#[test]
+fn a_sealed_event_goes_out_readable_and_its_proof_covers_the_sealed_form() {
+    let s = Setup::new("sealed");
+    ok(LEDGER, &["seal-records", "--store", p(&s.store)], "");
+    s.log("secret one\nsecret two\n");
+    s.checkpoint();
+    let stored = fs::read_to_string(s.store.join("events.jsonl")).unwrap();
+    assert!(!stored.contains("secret"));
+    let c = Collector::start(vec![]);
+    let o = s.export(&c.url, &[]);
+    assert!(o.status.success(), "{}", err(&o));
+    let recs = c.got()[0].records();
+    let lines: Vec<&Value> = recs
+        .iter()
+        .filter(|r| {
+            r["body"]["stringValue"]
+                .as_str()
+                .is_some_and(|b| b.starts_with("secret"))
+        })
+        .collect();
+    assert_eq!(lines.len(), 2, "{recs:?}");
+    let rec = lines[1].clone();
+    let sealed = attr(&rec, "mnz.sealed").unwrap();
+    assert!(sealed["stringValue"]
+        .as_str()
+        .unwrap()
+        .contains("\"sealed\":1"));
+    // the auditor checks it against the log, with no key
+    let keys: Value =
+        serde_json::from_str(&ok(LEDGER, &["pubkey", "--store", p(&s.store)], "")).unwrap();
+    let policy = s.dir.join("policy.json");
+    fs::write(&policy, json!({ "log_keys": keys["log_keys"] }).to_string()).unwrap();
+    let i = index(&rec);
+    let bundle = s.dir.join("bundle.json");
+    let b = ok(
+        LEDGER,
+        &["prove", "--store", p(&s.store), "--index", &i.to_string()],
+        "",
+    );
+    assert!(!b.contains("secret"));
+    fs::write(&bundle, b).unwrap();
+    let check = |r: &Value| {
+        let f = s.dir.join("record.json");
+        fs::write(&f, r.to_string()).unwrap();
+        let a = [
+            "verify",
+            p(&bundle),
+            "--trust",
+            p(&policy),
+            "--record",
+            p(&f),
+        ];
+        run(VERIFY, &a, "")
+    };
+    let o = check(&rec);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(err(&o).contains("not the body"), "{}", err(&o));
+    // the body changed in the SIEM: the proof cannot tell, and says so
+    let mut body = rec.clone();
+    body["body"]["stringValue"] = json!("nothing happened");
+    let o = check(&body);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(err(&o).contains("not the body"), "{}", err(&o));
+    // the sealed form changed: not the event the log holds
+    let mut changed = rec.clone();
+    for a in changed["attributes"].as_array_mut().unwrap() {
+        if a["key"] == "mnz.sealed" {
+            let t = a["value"]["stringValue"]
+                .as_str()
+                .unwrap()
+                .replace("\"sealed\":1", "\"sealed\":1 ");
+            a["value"]["stringValue"] = json!(t);
+        }
+    }
+    changed["attributes"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|a| a["key"] != "mnz.leaf_hash");
+    let o = check(&changed);
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+}

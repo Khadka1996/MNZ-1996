@@ -161,3 +161,23 @@ x509-cert and der for anchors. They become optional dependencies of the
 `net` feature. rcgen's CSR parser was not taken, because it needs
 `x509-parser` and the crates under it, none of them in the tree; the host
 sends its raw public key with a signature instead.
+
+## Decision record: XChaCha20-Poly1305 for sealed records (2026-12-25)
+
+`mnz-ledger seal-records` stores payloads encrypted so that destroying a key
+erases them (src/sealed.rs). An AEAD is Tier A: taken from a vetted library,
+never written here, and checked against the Wycheproof vectors
+(`tests/wycheproof.rs`, all 315 XChaCha20-Poly1305 cases). The tools use
+RustCrypto's **chacha20poly1305** (0.10.1, MIT/Apache-2.0, which, as its README
+says, received a security audit by NCC Group, of an earlier version, with no
+significant findings), pure Rust like sha3, ed25519-dalek and fips204, with `default-features = false,
+features = ["alloc"]`; nonces come from `getrandom`, already used for keys.
+XChaCha20's 24-byte nonce is random, so no counter has to survive a crash,
+and two seals never share a nonce in practice. It adds eight crates:
+`chacha20poly1305`, `aead`, `chacha20` (0.9; the 0.10 also in the lock file
+comes with proptest, a test dependency), `cipher`, `poly1305`,
+`universal-hash`, `inout` and `opaque-debug`.
+
+Rejected: AES-256-GCM from aws-lc-rs, which is in the tree but kept for
+TLS and X.509, and whose 12-byte random nonce limits how much one key may
+seal; RustCrypto's 0.11 releases, which are new.

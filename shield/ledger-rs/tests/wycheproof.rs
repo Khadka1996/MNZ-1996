@@ -1,7 +1,9 @@
 //! Wycheproof (C2SP) adversarial test vectors, run against the exact
 //! functions that verify every checkpoint signature (`verify_ed25519_sig`,
 //! `verify_mldsa65_sig`) and every C2SP ML-DSA-44 cosignature
-//! (`c2sp::verify_mldsa44_sig`, and seeded ML-DSA-44 key generation).
+//! (`c2sp::verify_mldsa44_sig`, and seeded ML-DSA-44 key generation), and
+//! the XChaCha20-Poly1305 that seals stored records (`sealed::seal_bytes`,
+//! `sealed::open_bytes`).
 //!
 //! Vectors are pinned copies; see ../../testvectors/wycheproof/README.md for
 //! the upstream commit and SHA-256 of each file (checked in CI).
@@ -251,4 +253,55 @@ fn wycheproof_mldsa44_seeded_keygen() {
     }
     eprintln!("ml-dsa-44 seeded keygen: {keys} keys matched, {sigs} reference signatures verified");
     assert!(keys >= 20 && sigs > 30);
+}
+
+/// XChaCha20-Poly1305 seals stored records (`sealed::seal_bytes`,
+/// `sealed::open_bytes`). A valid case must seal to exactly the published
+/// ciphertext and tag and open back to the message; an invalid one (a
+/// changed tag or ciphertext, a nonce of the wrong size) must not open.
+#[cfg(feature = "tools")]
+#[test]
+fn wycheproof_xchacha20_poly1305() {
+    use mnz1996_ledger::sealed::{open_bytes, seal_bytes};
+    let doc = load(
+        "xchacha20_poly1305_test.json",
+        include_str!("../../testvectors/wycheproof/xchacha20_poly1305_test.json"),
+    );
+    assert_eq!(doc["algorithm"], "XCHACHA20-POLY1305");
+    let t = run(
+        "xchacha20_poly1305",
+        &doc,
+        |_, c| {
+            let key: [u8; 32] = hex(c["key"].as_str().unwrap()).try_into().unwrap();
+            let (iv, aad) = (
+                hex(c["iv"].as_str().unwrap()),
+                hex(c["aad"].as_str().unwrap()),
+            );
+            let msg = hex(c["msg"].as_str().unwrap());
+            let sealed = [
+                hex(c["ct"].as_str().unwrap()),
+                hex(c["tag"].as_str().unwrap()),
+            ]
+            .concat();
+            let opened = open_bytes(&key, &iv, &aad, &sealed);
+            match opened {
+                Ok(m) => {
+                    // it opened: it must be the case's message, and sealing
+                    // that message must give the case's bytes
+                    assert_eq!(m, msg, "tcId {}", c["tcId"]);
+                    assert_eq!(seal_bytes(&key, &iv, &aad, &msg).unwrap(), sealed);
+                    true
+                }
+                Err(_) => {
+                    // a valid case never gets here (asserted by run)
+                    if iv.len() != 24 {
+                        assert!(seal_bytes(&key, &iv, &aad, &msg).is_err());
+                    }
+                    false
+                }
+            }
+        },
+        false,
+    );
+    assert_eq!((t.valid, t.invalid), (246, 69));
 }

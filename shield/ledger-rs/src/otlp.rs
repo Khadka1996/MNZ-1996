@@ -22,6 +22,12 @@ pub const SEVERITY: &str = "mnz.severity";
 /// newest checkpoint covering it when it was sent.
 pub const LOG_INDEX: &str = "mnz.log_index";
 pub const LEAF_HASH: &str = "mnz.leaf_hash";
+/// A sealed event's payload as the log stores it (see [`crate::sealed`]):
+/// what its leaf hash is over. The body is then the opened payload, which
+/// the proof does not cover.
+pub const SEALED: &str = "mnz.sealed";
+/// Set (true) when a sealed event's key is erased: there is no body.
+pub const ERASED: &str = "mnz.erased";
 pub const CHECKPOINT_COUNTER: &str = "mnz.checkpoint_counter";
 pub const CHECKPOINT_SIZE: &str = "mnz.checkpoint_size";
 pub const CHECKPOINT_ROOT: &str = "mnz.checkpoint_root";
@@ -75,9 +81,43 @@ fn nanos(secs: u64) -> Option<String> {
 /// One OTLP log record: the event, field for field (the body is the
 /// payload), and where the log holds it.
 pub fn log_record(index: u64, e: &Event, cover: Option<&Covering>) -> Value {
+    record(index, e, None, false, cover)
+}
+
+/// [`log_record`] of an event as [`crate::store::Store::events_opened`]
+/// shows it: a sealed one carries its sealed form, which its leaf hash is
+/// over ([`SEALED`]), and its opened payload as the body; one whose key is
+/// erased has no body ([`ERASED`]).
+#[cfg(feature = "tools")]
+pub fn log_record_of(
+    index: u64,
+    e: &Event,
+    p: crate::store::Payload<'_>,
+    cover: Option<&Covering>,
+) -> Value {
+    use crate::store::Payload;
+    match p {
+        Payload::Plain => record(index, e, None, false, cover),
+        Payload::Opened { sealed } => record(index, e, Some(sealed), false, cover),
+        Payload::Erased { sealed } => record(index, e, Some(sealed), true, cover),
+    }
+}
+
+fn record(
+    index: u64,
+    e: &Event,
+    sealed: Option<&str>,
+    erased: bool,
+    cover: Option<&Covering>,
+) -> Value {
+    let stored = sealed.map(|s| Event {
+        payload: s.to_string(),
+        ..e.clone()
+    });
+    let leaf = stored.as_ref().unwrap_or(e).leaf_hash();
     let mut a = vec![
         (LOG_INDEX, int(index)),
-        (LEAF_HASH, text(&to_hex(&e.leaf_hash()))),
+        (LEAF_HASH, text(&to_hex(&leaf))),
         (VERSION, int(e.version)),
         (TENANT, text(&e.tenant_id)),
         (HOST, text(&e.host_id)),
@@ -87,6 +127,12 @@ pub fn log_record(index: u64, e: &Event, cover: Option<&Covering>) -> Value {
         (EVENT_TYPE, text(&e.event_type)),
         (SEVERITY, text(&e.severity)),
     ];
+    if let Some(s) = sealed {
+        a.push((SEALED, text(s)));
+    }
+    if erased {
+        a.push((ERASED, text("true")));
+    }
     if let Some(c) = cover.filter(|c| index < c.size) {
         a.push((CHECKPOINT_COUNTER, int(c.counter)));
         a.push((CHECKPOINT_SIZE, int(c.size)));
@@ -101,7 +147,9 @@ pub fn log_record(index: u64, e: &Event, cover: Option<&Covering>) -> Value {
     }
     r.insert("severityNumber".into(), severity_number(&e.severity).into());
     r.insert("severityText".into(), e.severity.clone().into());
-    r.insert("body".into(), text(&e.payload));
+    if !erased {
+        r.insert("body".into(), text(&e.payload));
+    }
     r.insert(
         "attributes".into(),
         a.into_iter()
@@ -138,6 +186,12 @@ pub struct Exported {
     pub log_key: Option<Hash>,
     /// fields that are not MNZ's (the SIEM's own), by name: not checked
     pub unchecked: Vec<String>,
+    /// for a sealed event (whose `event` is as the log stores it, sealed):
+    /// its body, the payload opened, which the proof does not cover; `None`
+    /// when its key is erased
+    pub opened: Option<String>,
+    /// a sealed event whose key is erased
+    pub erased: bool,
 }
 
 /// A name taken from a record, safe to print: anything but visible ASCII
@@ -245,7 +299,10 @@ pub fn parse_record(t: &str) -> Result<Exported, String> {
             let k = a["key"].as_str().ok_or("an attribute without a key")?;
             put(k, one_value(k, a.get("value"), true)?)?;
         }
-        put("body", one_value("body", o.get("body"), false)?)?;
+        // an erased sealed event has none
+        if let Some(b) = o.get("body") {
+            put("body", one_value("body", Some(b), false)?)?;
+        }
         for (k, val) in o {
             if k != "attributes" && k != "body" {
                 put(k, val.clone())?;
@@ -276,6 +333,20 @@ pub fn parse_record(t: &str) -> Result<Exported, String> {
         parsed.ok_or_else(|| format!("{name}: not a whole number"))
     };
     let n = |name: &str| -> Result<u64, String> { num(name, get(name)?) };
+    let has = |name: &str| f.contains_key(&norm(name));
+    let erased = match has(ERASED) {
+        true if s(ERASED)? == "true" => true,
+        true => return Err(format!("{ERASED}: only ever \"true\"")),
+        false => false,
+    };
+    // sealed: the leaf is over the sealed form, the body is beside it
+    let (payload, opened) = match (has(SEALED), erased, has("body")) {
+        (true, false, true) => (s(SEALED)?, Some(s("body")?)),
+        (true, true, false) => (s(SEALED)?, None),
+        (true, true, true) => return Err("an erased event has no body".into()),
+        (false, true, _) => return Err(format!("{ERASED} without {SEALED}")),
+        _ => (s("body")?, None),
+    };
     let event = Event {
         version: n(VERSION)?,
         tenant_id: s(TENANT)?,
@@ -285,10 +356,13 @@ pub fn parse_record(t: &str) -> Result<Exported, String> {
         ingest_time: n(INGEST_TIME)?,
         event_type: s(EVENT_TYPE)?,
         severity: s(SEVERITY)?,
-        payload: s("body")?,
+        payload,
     };
+    // a sealed form must be one: an envelope with its own event's key
+    if has(SEALED) {
+        crate::envelope::of_event(&event).map_err(|e| format!("{SEALED}: {e}"))?;
+    }
     let index = n(LOG_INDEX)?;
-    let has = |name: &str| f.contains_key(&norm(name));
     if has(LEAF_HASH) {
         let claimed = hash32(&s(LEAF_HASH)?).map_err(|e| format!("{LEAF_HASH}: {e}"))?;
         if claimed != event.leaf_hash() {
@@ -375,6 +449,8 @@ pub fn parse_record(t: &str) -> Result<Exported, String> {
         CHECKPOINT_SIZE,
         CHECKPOINT_ROOT,
         LOG_KEY,
+        SEALED,
+        ERASED,
         "body",
         "timeUnixNano",
         "time_unix_nano",
@@ -402,6 +478,8 @@ pub fn parse_record(t: &str) -> Result<Exported, String> {
         checkpoint,
         log_key,
         unchecked,
+        opened,
+        erased,
     })
 }
 
@@ -447,6 +525,15 @@ pub fn check_record(b: &Bundle, r: &Exported) -> Result<Vec<String>, String> {
     }
     let cp = &b.checkpoint;
     let mut notes = Vec::new();
+    if r.opened.is_some() {
+        notes.push(format!(
+            "the event is sealed: the proof covers its sealed form ({SEALED}), not the body \
+             beside it, which only the key could check"
+        ));
+    }
+    if r.erased {
+        notes.push("the event is sealed and its key is erased: it has no body".into());
+    }
     if let Some(c) = &r.checkpoint {
         if c.counter == cp.counter {
             if c.size != cp.size || to_hex(&c.root) != cp.root.to_ascii_lowercase() {
@@ -714,6 +801,8 @@ mod tests {
             checkpoint: None,
             log_key: None,
             unchecked: Vec::new(),
+            opened: None,
+            erased: false,
         }
     }
 
@@ -1299,6 +1388,19 @@ mod tests {
             notes.iter().any(|n| n.contains("service_name")),
             "{notes:?}"
         );
+        // a sealed event: the body beside it is not what is proven
+        r.unchecked.clear();
+        r.log_key = None;
+        r.opened = Some("what the key opened".into());
+        let notes = check_record(&b, &r).unwrap();
+        assert!(
+            notes.iter().any(|n| n.contains("not the body")),
+            "{notes:?}"
+        );
+        r.opened = None;
+        r.erased = true;
+        let notes = check_record(&b, &r).unwrap();
+        assert!(notes.iter().any(|n| n.contains("erased")), "{notes:?}");
     }
 
     #[test]
@@ -1327,5 +1429,90 @@ mod tests {
         assert!(check_record(&b, &rec)
             .unwrap_err()
             .contains("proves no event"));
+    }
+
+    #[cfg(feature = "tools")]
+    #[test]
+    fn a_sealed_event_goes_out_with_its_sealed_form_beside_its_body() {
+        use crate::store::Payload;
+        let e = ev();
+        let own = crate::envelope::key_id(&e.tenant_id, &e.host_id, e.ingest_time / 86_400);
+        let sealed = &format!(r#"{{"sealed":1,"key":"{own}","nonce":"0b","text":"AA=="}}"#);
+        let stored = Event {
+            payload: sealed.into(),
+            ..e.clone()
+        };
+        let set = |r: &Value, key: &str, v: Option<Value>| {
+            let mut r = r.clone();
+            let attrs = r["attributes"].as_array_mut().unwrap();
+            attrs.retain(|a| a["key"] != key);
+            if let Some(v) = v {
+                attrs.push(json!({ "key": key, "value": v }));
+            }
+            r
+        };
+        let r = log_record_of(9, &e, Payload::Opened { sealed }, None);
+        assert_eq!(r["body"], json!({ "stringValue": e.payload }));
+        let back = parse_record(&r.to_string()).unwrap();
+        // the event as the log holds it, whose leaf the record names
+        assert_eq!(back.event, stored);
+        assert_eq!(back.opened.as_deref(), Some(e.payload.as_str()));
+        assert!(!back.erased);
+        // the sealed form changed: found; the body is not what the proof covers
+        let changed = set(
+            &r,
+            SEALED,
+            Some(json!({ "stringValue": sealed.replace("AA", "AB") })),
+        );
+        assert!(parse_record(&changed.to_string())
+            .unwrap_err()
+            .contains(LEAF_HASH));
+        // its key erased: no body
+        let bare = Event {
+            payload: String::new(),
+            ..e.clone()
+        };
+        let r = log_record_of(9, &bare, Payload::Erased { sealed }, None);
+        assert!(r.get("body").is_none());
+        let back = parse_record(&r.to_string()).unwrap();
+        assert_eq!(back.event, stored);
+        assert!(back.erased && back.opened.is_none());
+        // a body on an erased event, erased without its sealed form, or
+        // erased as anything but "true": refused
+        let mut with_body = r.clone();
+        with_body["body"] = json!({ "stringValue": "x" });
+        assert!(parse_record(&with_body.to_string()).is_err());
+        assert!(parse_record(&set(&r, SEALED, None).to_string()).is_err());
+        let plain_erased = set(&set(&with_body, SEALED, None), LEAF_HASH, None);
+        assert!(parse_record(&plain_erased.to_string()).is_err());
+        let odd = set(&r, ERASED, Some(json!({ "stringValue": "yes" })));
+        assert!(parse_record(&odd.to_string()).is_err());
+        // a plain event given a "sealed form" (its own payload) in the SIEM,
+        // so that its body is no longer what is proven: refused
+        let plain = log_record(9, &e, None);
+        let posing = set(&plain, SEALED, Some(json!({ "stringValue": e.payload })));
+        let err = parse_record(&posing.to_string()).unwrap_err();
+        assert!(err.contains(SEALED), "{err}");
+        // a sealed form naming another host's or day's key, or on an event
+        // that is never sealed: refused
+        let other = crate::envelope::key_id(&e.tenant_id, "web-2", e.ingest_time / 86_400);
+        let theirs = sealed.replace(&own, &other);
+        let moved = log_record_of(9, &e, Payload::Opened { sealed: &theirs }, None);
+        assert!(parse_record(&moved.to_string())
+            .unwrap_err()
+            .contains("not its own"));
+        let key = Event {
+            event_type: crate::AGENT_KEY_EVENT.into(),
+            ..e.clone()
+        };
+        let r = log_record_of(9, &key, Payload::Opened { sealed }, None);
+        assert!(parse_record(&r.to_string())
+            .unwrap_err()
+            .contains("never sealed"));
+        // an event not sealed goes out as before
+        assert_eq!(
+            log_record_of(9, &e, Payload::Plain, None),
+            log_record(9, &e, None)
+        );
     }
 }

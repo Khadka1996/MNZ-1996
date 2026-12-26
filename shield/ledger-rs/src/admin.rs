@@ -51,6 +51,15 @@ pub enum AdminRequest {
     },
     // a struct variant: serde ignores deny_unknown_fields on unit variants
     Checkpoint {},
+    /// From now on, store payloads sealed (see [`crate::sealed`]).
+    SealRecords {},
+    /// Destroy the keys of what `tenant`/`host` logged on the days before
+    /// `before` (`YYYY-MM-DD`).
+    Erase {
+        tenant: String,
+        host: String,
+        before: String,
+    },
     /// Move all but the newest `keep` events to `archive/`.
     Archive {
         keep: u64,
@@ -346,6 +355,49 @@ fn act(s: &mut Store, req: &AdminRequest) -> AdminReply {
         AdminRequest::SealedDecoy { .. } => {
             AdminReply::fail("a sealed decoy is made only from an approved proposal".into())
         }
+        AdminRequest::SealRecords {} => match s.seal_records() {
+            Ok(i) => AdminReply::ok(
+                format!(
+                    "events from {i} on are stored sealed (XChaCha20-Poly1305, one key per \
+                     tenant, host and UTC day, in {}/): `erase` destroys a day's keys",
+                    crate::sealed::VAULT
+                ),
+                None,
+            ),
+            Err(e) => AdminReply::fail(e),
+        },
+        AdminRequest::Erase {
+            tenant,
+            host,
+            before,
+        } => match s.erase(tenant, host, before) {
+            Ok(keys) => {
+                let day = |d: Option<u64>| crate::sealed::date_of(d.unwrap_or(0));
+                let (lo, hi) = (
+                    day(keys.iter().map(|k| k.day).min()),
+                    day(keys.iter().map(|k| k.day).max()),
+                );
+                let days = if lo == hi {
+                    lo
+                } else {
+                    format!("{lo} to {hi}")
+                };
+                let n = keys.len();
+                let what = format!(
+                    "erased {n} key{} of {tenant}/{host} ({days}): what they sealed can no \
+                     longer be read",
+                    if n == 1 { "" } else { "s" }
+                );
+                match s.checkpoint() {
+                    Ok(c) => AdminReply::ok(
+                        format!("{what}; checkpoint {} records it", c.checkpoint.counter),
+                        None,
+                    ),
+                    Err(e) => AdminReply::fail(format!("{what}, but the checkpoint failed: {e}")),
+                }
+            }
+            Err(e) => AdminReply::fail(e),
+        },
         AdminRequest::CompressArchive {} => match s.compress_archive() {
             Ok(c) if c.files == 0 => AdminReply::ok("nothing to compress".into(), None),
             Ok(c) => AdminReply::ok(
@@ -541,6 +593,25 @@ mod tests {
             read_request(&br#"{"op":"compress-archive"}"#[..]).unwrap(),
             AdminRequest::CompressArchive {}
         );
+        assert_eq!(
+            read_request(&br#"{"op":"seal-records"}"#[..]).unwrap(),
+            AdminRequest::SealRecords {}
+        );
+        assert_eq!(
+            read_request(&br#"{"op":"erase","tenant":"t","host":"h","before":"2026-01-01"}"#[..])
+                .unwrap(),
+            AdminRequest::Erase {
+                tenant: "t".into(),
+                host: "h".into(),
+                before: "2026-01-01".into()
+            }
+        );
+        for bad in [
+            &br#"{"op":"erase","tenant":"t","host":"h"}"#[..],
+            br#"{"op":"seal-records","from":0}"#,
+        ] {
+            assert!(read_request(bad).is_err(), "{bad:?}");
+        }
         for bad in [
             &br#"{"op":"delete-everything"}"#[..],
             br#"{"op":"checkpoint","x":1}"#,

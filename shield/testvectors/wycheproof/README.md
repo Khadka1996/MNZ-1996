@@ -5,7 +5,8 @@ run by [`../../ledger-rs/tests/wycheproof.rs`](../../ledger-rs/tests/wycheproof.
 against the exact functions that verify every checkpoint signature
 (`verify_ed25519_sig`, `verify_mldsa65_sig`) and every C2SP ML-DSA-44
 cosignature (`c2sp::verify_mldsa44_sig`, plus seeded ML-DSA-44 key
-generation).
+generation), and the XChaCha20-Poly1305 functions that seal and open
+stored records (`sealed::seal_bytes`, `sealed::open_bytes`).
 
 | File | Upstream path | Cases |
 |---|---|---|
@@ -14,6 +15,7 @@ generation).
 | `mldsa_65_sign_seed_test.json` | `testvectors_v1/mldsa_65_sign_seed_test.json` | 105 (39 seed→key groups) |
 | `mldsa_44_verify_test.json` | `testvectors_v1/mldsa_44_verify_test.json` | 180 |
 | `mldsa_44_sign_seed_test.json` | `testvectors_v1/mldsa_44_sign_seed_test.json` | 86 (28 seed→key groups) |
+| `xchacha20_poly1305_test.json` | `testvectors_v1/xchacha20_poly1305_test.json` | 315 |
 
 - **Pinned upstream commit:** `c0cfeee0654850a5f407628a00381e6e685227cd`
 - **Integrity:** `SHA256SUMS` in this folder; CI runs `sha256sum -c SHA256SUMS`.
@@ -25,7 +27,8 @@ Re-fetch and compare (anyone can reproduce):
 ```bash
 C=c0cfeee0654850a5f407628a00381e6e685227cd
 for f in ed25519_test.json mldsa_65_verify_test.json mldsa_65_sign_seed_test.json \
-         mldsa_44_verify_test.json mldsa_44_sign_seed_test.json; do
+         mldsa_44_verify_test.json mldsa_44_sign_seed_test.json \
+         xchacha20_poly1305_test.json; do
   curl -sSfL "https://raw.githubusercontent.com/C2SP/wycheproof/$C/testvectors_v1/$f" | sha256sum
 done
 ```

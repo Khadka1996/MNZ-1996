@@ -1007,6 +1007,44 @@ mnz-ledger admin-log --store log/                         # every admin action a
 | Joins | with a roster, a join token must be approved (`join-token --propose`, then `submit --ca ROOT.pem`, which prints the token), for no longer than a token can last. The first roster removes the tokens made before it, and a revocation ends an approval given for the host. The host's enrolment in the log names who approved its token |
 | Checked where | where the log is read: the running server, a command that opens the store itself, and `verify-store` reach the same verdict. An admin event written into the log by hand, without approvals, does not count (a "revoked" host stays enrolled), and `verify-store` reports it |
 
+### Sealed records: erasing what a host logged
+
+An append-only log cannot delete an event, and a law or a contract may say
+that what a person did must be erased after a time. `mnz-ledger seal-records`
+makes a store keep each event's payload encrypted, under a key for its
+tenant, host and UTC day; `mnz-ledger erase` destroys a day's keys. What they
+sealed can then be read by nobody, this program included, while every
+checkpoint, proof, witness cosignature and anchor stays valid: the log's tree
+holds the sealed form, never the payload.
+
+```bash
+mnz-ledger seal-records --store log/          # logged; from the next event on (no going back)
+mnz-ledger erase --store log/ --tenant acme --host web-1 --before 2026-12-01
+                                              # the days before 1 December: logged, then the keys go
+```
+
+| Property | How |
+|---|---|
+| What is sealed | each event's payload and its agent signature, with XChaCha20-Poly1305 (RustCrypto, checked against the Wycheproof vectors) and a random 24-byte nonce. Not sealed: tenant, host, number, times, type and severity, the log's own events, and agents' key announcements (the log must read them) |
+| Keys | one per tenant, host and UTC day of `ingest_time`, 32 random bytes, in `vault/` (mode 0600, the folder 0700). The standby copy has them too; when the server erases one, the standby writes over it too, and over every copy file (journal) it drops, since those carried keys |
+| What the proof covers | the sealed form. A bundle proves it; `mnz-verify` needs no key. The sealed text is bound to its event (number, host, times, type): moved to another, it does not open. A sealed form names its own event's key (its tenant, host and day), or it is refused, by the store and by `mnz-verify --record` alike; an agent cannot send a payload in that form |
+| Readers | `alerts` rules and `export-otlp` see payloads opened. An exported sealed event carries its sealed form (`mnz.sealed`, what its leaf hash is over) beside the readable body, which the proof does not cover; one whose key is erased has no body (`mnz.erased`) |
+| Erasing | for days that are over (`--before` today at most): the erasure is logged first (which keys, whose, which days), the key files are written over and removed, and a tombstone stays, so a lost key is told apart from an erased one; a checkpoint signs it. After a crash in between, opening the store finishes it. With a roster, `erase` needs the storage approvals |
+| After erasing | the events stay in the log, their payloads unreadable (an event sealed under a key after that key's erasure was logged is reported: it was not sealed by this log); their agent signatures cannot be checked any more (they were checked when logged, and the log's checkpoints covered them). Sent again, such an event is refused as a replay. Nothing is sealed again with an erased key |
+| Checked | `verify-store` reports a sealed event whose key is missing and was not erased, a tombstone the log has no erasure for, and an erased key still there |
+
+Limits: this erases from this store and its standby only. Copies made before
+(backups of `vault/`, a SIEM that received the payloads through
+`export-otlp`, a host's own files) keep what they have, and must be dealt
+with apart: keep `vault/` out of backups of the events, or back it up apart
+and expire it. A key file written over on a flash disk or a journaling or
+copy-on-write file system may survive on the medium; for that, put the store
+on an encrypted volume whose key you control. The keys sit next to the data:
+this is erasure, not secrecy from whoever can read the store's disk. One key
+covers a host's whole day, so erasing one event alone is not possible. Agent
+signatures inside sealed events are not checked by the SIEM or by
+`mnz-verify`, which see only the sealed form.
+
 ### Agent keys sealed by a TPM
 
 `mnz-agent init --tpm` (or `mnz-agent seal` for an agent that exists) keeps

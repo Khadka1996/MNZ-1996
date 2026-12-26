@@ -1580,3 +1580,80 @@ fn archived_files_are_compressed() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("nothing to compress"));
     let _ = fs::remove_dir_all(&d);
 }
+
+#[test]
+fn sealed_records_are_stored_encrypted_and_proven_without_their_key() {
+    let w = World::new("sealed");
+    ok(LEDGER, &["seal-records", "--store", p(&w.store)], None);
+    // three lines: the agent announces its next key after two (--epoch-events 2)
+    w.log_lines(&[
+        "sshd: accepted publickey for alice",
+        "sudo: alice : COMMAND=/bin/ls",
+        "sshd: accepted publickey for carol",
+    ]);
+    let report = w.ship();
+    assert!(report.contains("rejected 0"), "{report}");
+    assert!(w.witness_round().status.success());
+    assert!(w.verify_store().status.success());
+    // the agent signed each line; neither the line nor its signature is
+    // anywhere but in the keys' folder
+    let ev = fs::read_to_string(w.events_file()).unwrap();
+    assert!(!ev.contains("alice") && !ev.contains("carol"), "{ev}");
+    assert!(ev.contains("agent.key"), "key announcements stay readable");
+    // an auditor proves a sealed event with no key at all
+    let keys: serde_json::Value =
+        serde_json::from_str(&ok(LEDGER, &["pubkey", "--store", p(&w.store)], None)).unwrap();
+    let last: u64 = ev.lines().count() as u64 - 1;
+    let b: serde_json::Value = serde_json::from_str(&ok(
+        LEDGER,
+        &[
+            "prove",
+            "--store",
+            p(&w.store),
+            "--index",
+            &last.to_string(),
+        ],
+        None,
+    ))
+    .unwrap();
+    let policy = serde_json::json!({
+        "log_keys": keys["log_keys"],
+        "witnesses": { "keys": [w.witness_key], "threshold": 1 },
+    });
+    let o = verify_with(&w.base, &b, &policy);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!b.to_string().contains("alice"));
+    // only days that are over can be erased, and only keys there are
+    let today = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        / 86_400;
+    let erase = |before: u64| {
+        run(
+            LEDGER,
+            &[
+                "erase",
+                "--store",
+                p(&w.store),
+                "--tenant",
+                "acme",
+                "--host",
+                "web-1",
+                "--before",
+                &mnz1996_ledger::sealed::date_of(before),
+            ],
+            None,
+        )
+    };
+    let o = erase(today + 1);
+    assert_eq!(code(&o), 1);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("after today"));
+    let o = erase(today);
+    assert_eq!(code(&o), 1);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("no key"));
+    // sealing is for good
+    let o = run(LEDGER, &["seal-records", "--store", p(&w.store)], None);
+    assert_eq!(code(&o), 1);
+    let _ = fs::remove_dir_all(&w.base);
+}
