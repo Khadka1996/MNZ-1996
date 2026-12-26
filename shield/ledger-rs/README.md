@@ -1252,10 +1252,11 @@ its pinned `tsa`).
 | Case | Result |
 |---|---|
 | A CRL lists the TSA certificate, or an intermediate CA's above it | the token is refused, required or not, also beside a clean list. Conservative: RFC 3161 keeps tokens made before a revocation valid unless the key was compromised, which a CRL does not reliably say |
-| `require_crl`, and CRLs issued from the stamp until the TSA certificate expired speak for every certificate of its chain below the root (the TSA's and each intermediate's), listing none | counted |
+| `require_crl`, and CRLs issued from the stamp until the first certificate of the chain expired speak for every certificate of it below the root (the TSA's and each intermediate's), listing none | counted |
 | `require_crl`, and no such CRLs: none, only older ones, only ones issued after the certificate expired (a CA may leave expired certificates off), only another issuer's, or none for an intermediate | not counted |
 | A CRL in the issuer's name with a bad signature, or not a CRL | the token is refused |
 | Another issuer's CRL | says nothing; ignored |
+| A token carrying two certificates for one intermediate | the chain is built once, and every CRL is checked against that one chain |
 
 OCSP is not used; a CRL older than its next update is still read (what
 counts is when it was issued, not whether it is current). A CRL shows only

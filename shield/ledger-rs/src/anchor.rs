@@ -19,8 +19,9 @@
 //!   and was valid at the time it stamped;
 //! * with CRLs ([`verify_token_with_crls`]): none lists a certificate of
 //!   the chain (the TSA's, or an intermediate CA's), and, when required,
-//!   CRLs issued from the stamp until the TSA certificate expired speak for
-//!   every one of them below the root. A listed certificate refuses every token, also ones
+//!   CRLs issued from the stamp until the first certificate of the chain
+//!   expired speak for every one of them below the root (one chain, built
+//!   once, for every check). A listed certificate refuses every token, also ones
 //!   made before its revocation: RFC 3161 keeps those valid unless the key
 //!   was compromised, which a CRL does not reliably say. OCSP is not used.
 //!
@@ -317,8 +318,8 @@ pub fn read_crls(bytes: &[u8]) -> Result<Vec<Vec<u8>>, String> {
 /// [`verify_token`], with revocation: every CRL in `crls` (DER) is applied
 /// to each certificate of the chain it speaks for, and one that lists any
 /// refuses the token; with `require_crl`, CRLs issued from the stamp until
-/// the TSA certificate expired must speak for each below the root. A CRL
-/// from another issuer says nothing.
+/// the first certificate of the path expired must speak for each below the
+/// root. A CRL from another issuer says nothing. All of it on one path.
 pub fn verify_token_with_crls(
     token: &[u8],
     cp: &Checkpoint,
@@ -475,11 +476,34 @@ pub fn verify_token_with_crls(
         .iter()
         .map(|c| CertificateDer::from(c.as_slice()))
         .collect();
+    // the path, built once: every revocation check below is made on these
+    // same certificates, so no CRL can be passed by building another path
+    // (through a second certificate for an intermediate, say)
+    let path: Vec<Vec<u8>> = ee
+        .verify_for_usage(
+            webpki::ALL_VERIFICATION_ALGS,
+            &anchors,
+            &intermediates,
+            UnixTime::since_unix_epoch(gen_time),
+            KeyUsage::required(EKU_TIME_STAMPING),
+            None,
+            None,
+        )
+        .map(|p| {
+            p.intermediate_certificates()
+                .map(|c| c.der().to_vec())
+                .collect()
+        })
+        .map_err(|e| format!("the TSA certificate is not trusted for time stamping then: {e:?}"))?;
+    let on_path: Vec<CertificateDer> = path
+        .iter()
+        .map(|c| CertificateDer::from(c.as_slice()))
+        .collect();
     let verify = |rev: Option<webpki::RevocationOptions<'_>>| {
         ee.verify_for_usage(
             webpki::ALL_VERIFICATION_ALGS,
             &anchors,
-            &intermediates,
+            &on_path,
             UnixTime::since_unix_epoch(gen_time),
             KeyUsage::required(EKU_TIME_STAMPING),
             rev,
@@ -487,16 +511,25 @@ pub fn verify_token_with_crls(
         )
         .map(|_| ())
     };
-    verify(None)
-        .map_err(|e| format!("the TSA certificate is not trusted for time stamping then: {e:?}"))?;
-    // evidence is a list issued from the stamp until the TSA certificate
-    // expired: a CA may leave an expired certificate off later lists
-    let not_after = signer
+    // evidence is a list issued from the stamp until the first certificate
+    // of the path expired: a CA may leave an expired certificate off later
+    // lists
+    let mut not_after = signer
         .tbs_certificate
         .validity
         .not_after
         .to_unix_duration()
         .as_secs();
+    for der in &path {
+        let c = x509_cert::Certificate::from_der(der).map_err(|e| e.to_string())?;
+        not_after = not_after.min(
+            c.tbs_certificate
+                .validity
+                .not_after
+                .to_unix_duration()
+                .as_secs(),
+        );
+    }
     fn options<'a>(
         list: &'a [&'a webpki::CertRevocationList<'a>],
         status: webpki::UnknownStatusPolicy,
@@ -548,8 +581,9 @@ pub fn verify_token_with_crls(
             };
         if !enough {
             return Err(
-                "no CRL, issued from the stamp until the TSA certificate expired, speaks \
-                 for every certificate of its chain below the root (one each is required)"
+                "no CRL, issued from the stamp until the first certificate of the TSA's \
+                 chain expired, speaks for every certificate of it below the root (one \
+                 each is required)"
                     .into(),
             );
         }

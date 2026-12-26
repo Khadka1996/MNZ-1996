@@ -400,14 +400,15 @@ CRLs made with `openssl ca -gencrl` (revocation reason keyCompromise) for a real
 | Attack or failure | Outcome |
 |---|---|
 | A token from a TSA whose certificate the issuer's CRL lists | **Refused**, with the CRL given alone, required or not, and beside a clean CRL in either order (`revocation_lists_refuse_a_revoked_tsa_and_can_be_required`) |
-| An auditor requires revocation evidence; the bundle has none, an older CRL, a CRL issued after the TSA certificate expired, or another CA's CRL | **Not counted** |
+| An auditor requires revocation evidence; the bundle has none, an older CRL, a CRL issued after the TSA certificate or an intermediate above it expired (`revocation_evidence_ends_when_the_first_certificate_expires`), or another CA's CRL | **Not counted** |
 | A CRL with a changed signature, one in the CA's name signed by another key, garbage, or one over 256 KiB | **Refused** |
 | Through an intermediate CA: the root's CRL lists the intermediate | **Refused**, alone, beside the intermediate's clean CRL, or after the root's clean one (`revocation_lists_cover_the_intermediate_ca_too`) |
 | Through an intermediate CA, a CRL is required, and only the TSA certificate's or only the intermediate's is given | **Not counted**: every certificate below the root needs one |
 | Evidence only from CRLs the bundle carries (a TSA key stolen later could backdate a token and carry an old one) | **Counted, with a note** asking for a current CRL the auditor fetched itself; with one pinned, a listed certificate refuses the token |
 | An anchor whose CRLs make its line longer than the store reads back | **Refused** when added; nothing is written, so the store still opens |
 | `mnz-anchor add --crl` / `add-crl` with a list that names the TSA certificate | **Refused**, nothing stored; a bundle made later fails an auditor who requires a CRL (`anchors_carry_revocation_evidence_an_auditor_can_require`) |
-| A check that is dropped or loosened (status, evidence window, required flag, stored and carried CRLs, CLI flags, chain depth, line size, the note) | **Caught**: 22 mutants caught |
+| Two certificates for one intermediate key in the token, each revoked by its own CRL | **Refused**: every CRL is checked against one chain, built once (`revocation_lists_apply_to_one_path`) |
+| A check that is dropped or loosened (status, evidence window, required flag, stored and carried CRLs, CLI flags, chain depth, line size, the note, the one chain, the earliest expiry) | **Caught**: 24 mutants caught |
 
 ## 3. Bugs found and fixed
 
@@ -471,6 +472,8 @@ Every fix ships with a regression test, so it cannot silently come back.
 | 54 | Medium | **A large CRL could stop the store from opening:** `mnz-anchor add --crl` took CRLs up to 1 MiB and stored them as hex beside the token, which made a line longer than the store reads back (1 MiB). Only the operator adds anchors. Too long a line is now refused before anything is written, and one CRL is at most 256 KiB | Automated security review of the commit, then a test | Fixed |
 | 55 | Medium | **A revoked intermediate CA was not noticed:** CRLs were checked only for the TSA's own certificate, so a CRL from the root listing the intermediate CA above it did not refuse the token, and a required CRL was met without one for the intermediate. Every certificate of the chain is checked now | Automated security review of the commit, then a test | Fixed |
 | 56 | Low | **Bundle-carried CRLs were trusted silently:** a CRL shows only that a certificate was not revoked when it was issued, so a TSA key stolen later could backdate a token and carry an old, clean CRL. `mnz-verify` now says when the evidence is only from the bundle and asks for a current CRL the auditor fetched itself (which refuses a listed certificate). A known limit, documented | Automated security review of the commit | Documented, noted |
+| 57 | Medium | **Each CRL could be checked on a different chain:** the chain was built again for every CRL, so a token carrying two certificates for one intermediate key, each revoked by its own CRL, passed both checks by switching certificates. The chain is now built once and every check is made on it | Automated security review of the commit, then a test | Fixed |
+| 58 | Low | **The evidence window used the TSA certificate's expiry only:** a CRL issued after an intermediate above it expired (which may leave the intermediate off) still counted as evidence. The window now ends when the first certificate of the chain expires | Automated security review of the commit, then a test | Fixed |
 
 ## 4. OWASP-style API checklist (shieldfy/API-Security-Checklist)
 

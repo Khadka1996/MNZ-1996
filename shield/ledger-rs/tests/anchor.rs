@@ -193,6 +193,12 @@ impl Tsa {
     /// Re-issue the TSA certificate from an intermediate CA (root ->
     /// intermediate -> TSA). `send_intermediate`: whether tokens carry it.
     fn via_intermediate(&self, send_intermediate: bool) {
+        self.via_intermediate_for(send_intermediate, "2");
+    }
+
+    /// Same, the intermediate valid for `int_days` days (the TSA certificate
+    /// for 2).
+    fn via_intermediate_for(&self, send_intermediate: bool, int_days: &str) {
         let o = |args: &[&str]| openssl(&self.dir, args);
         o(&[
             "genpkey",
@@ -231,7 +237,7 @@ impl Tsa {
             "-extfile",
             "int.cnf",
             "-days",
-            "2",
+            int_days,
             "-out",
             "int.pem",
         ]);
@@ -258,6 +264,34 @@ impl Tsa {
             "ca.pem"
         };
         fs::copy(self.dir.join(chain), self.dir.join("chain.pem")).unwrap();
+    }
+
+    /// A second certificate for the same intermediate key and name (as a
+    /// CA re-issues one), sent in the token beside the first.
+    fn reissue_intermediate(&self) {
+        openssl(
+            &self.dir,
+            &[
+                "x509",
+                "-req",
+                "-in",
+                "int.csr",
+                "-CA",
+                "ca.pem",
+                "-CAkey",
+                "ca-key.pem",
+                "-CAcreateserial",
+                "-extfile",
+                "int.cnf",
+                "-days",
+                "2",
+                "-out",
+                "int2.pem",
+            ],
+        );
+        let both = fs::read_to_string(self.dir.join("int.pem")).unwrap()
+            + &fs::read_to_string(self.dir.join("int2.pem")).unwrap();
+        fs::write(self.dir.join("chain.pem"), both).unwrap();
     }
 
     fn roots(&self) -> Vec<Vec<u8>> {
@@ -426,6 +460,56 @@ fn revocation_lists_cover_the_intermediate_ca_too() {
         let e = check(&crls, req).unwrap_err();
         assert!(e.contains("revoked"), "{e}");
     }
+}
+
+/// Two certificates for one intermediate key in the token, each revoked
+/// by its own CRL: every check is made on one path, so neither CRL can be
+/// passed by switching to the other certificate.
+#[test]
+fn revocation_lists_apply_to_one_path() {
+    let tsa = Tsa::new("crl-twopaths", "ec", TS_EKU, false);
+    tsa.via_intermediate(true);
+    tsa.reissue_intermediate();
+    let c = cp(1);
+    let token = token_from_response(&tsa.stamp(&request(&c).unwrap(), true)).unwrap();
+    let roots = tsa.roots();
+    let check = |crls: &[Vec<u8>], req: bool| verify_token_with_crls(&token, &c, &roots, crls, req);
+    check(&[], false).unwrap();
+    let (a, _) = tsa.crl_from("ca", Some("int.pem"), None);
+    // a fresh database: the next CRL lists only the second certificate
+    fs::write(tsa.dir.join("ca-index.txt"), "").unwrap();
+    let (b, _) = tsa.crl_from("ca", Some("int2.pem"), None);
+    let e = check(&[a, b], false).unwrap_err();
+    assert!(e.contains("revoked"), "{e}");
+}
+
+/// The intermediate expires a day before the TSA certificate: a CRL issued
+/// in between is no evidence (it may leave the expired intermediate off).
+#[test]
+fn revocation_evidence_ends_when_the_first_certificate_expires() {
+    let tsa = Tsa::new("crl-window", "ec", TS_EKU, false);
+    tsa.via_intermediate_for(true, "1");
+    let c = cp(1);
+    let token = token_from_response(&tsa.stamp(&request(&c).unwrap(), true)).unwrap();
+    let roots = tsa.roots();
+    let check = |crls: &[Vec<u8>], req: bool| verify_token_with_crls(&token, &c, &roots, crls, req);
+    let later = |h: u32| {
+        let o = Command::new("date")
+            .args(["-u", "-d", &format!("+{h} hours"), "+%Y%m%d%H%M%SZ"])
+            .output()
+            .unwrap();
+        String::from_utf8(o.stdout).unwrap().trim().to_string()
+    };
+    // both issued now: evidence
+    let (by_int, _) = tsa.crl_from("int", None, None);
+    let (by_root, _) = tsa.crl_from("ca", None, None);
+    check(&[by_int, by_root], true).unwrap();
+    // both issued after the intermediate expired, before the TSA's did
+    let t = later(36);
+    let (by_int, _) = tsa.crl_from("int", None, Some(&t));
+    let (by_root, _) = tsa.crl_from("ca", None, Some(&t));
+    let e = check(&[by_int, by_root], true).unwrap_err();
+    assert!(e.contains("no CRL"), "{e}");
 }
 
 #[test]
