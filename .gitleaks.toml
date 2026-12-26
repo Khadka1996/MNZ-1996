@@ -1,4 +1,4 @@
-# gitleaks configuration: default rules, plus ONE narrow exception.
+# gitleaks configuration: default rules, plus a few narrow exceptions.
 #
 # shield/testvectors/wycheproof/ holds unmodified, SHA-256-pinned copies of the
 # public C2SP Wycheproof test vectors. They deliberately contain published
@@ -9,6 +9,11 @@
 # of torchwood v0.11.0's litewitness test script; it embeds that project's
 # published test witness key (OpenSSH) and test ML-DSA-44 seed. Same reason.
 #
+# shield/ledger-rs/tests/fixtures/v0.1.1/ is a small log, witness and agent
+# made by the v0.1.1 release programs, for the upgrade test
+# (tests/failure_cases.rs). Its keys were made for that test only and are
+# published on purpose; the rule fires on the witness's public key.
+#
 # Every other path is still scanned with the full default rule set.
 [extend]
 useDefault = true
@@ -18,4 +23,5 @@ description = "Public test vectors (pinned by SHA256SUMS)"
 paths = [
   '''^shield/testvectors/wycheproof/[^/]+\.json$''',
   '''^shield/testvectors/torchwood/mldsa\.txt$''',
+  '''^shield/ledger-rs/tests/fixtures/v0\.1\.1/''',
 ]

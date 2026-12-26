@@ -991,8 +991,14 @@ impl Tracker {
         match (self.hosts.get(&key), auth) {
             (Some(k), Some(a)) => {
                 if a.epoch != k.epoch {
+                    let why = if a.epoch > k.epoch {
+                        ": the host is ahead of this log (its earlier events never arrived, \
+                         or the store was restored from an older backup)"
+                    } else {
+                        ""
+                    };
                     return Verdict::Reject(format!(
-                        "signed with epoch {} but the host is at epoch {}",
+                        "signed with epoch {} but the host is at epoch {}{why}",
                         a.epoch, k.epoch
                     ));
                 }
@@ -1980,8 +1986,26 @@ impl Store {
         let (signer, key_location, c2sp, public) = match PublicKeys::load(&dir.join(Self::PUBLIC))?
         {
             Some(public) if !write => (None, "not read".to_string(), None, public),
-            _ => {
-                let (signer, at) = KeysFile::load(&dir.join(Self::KEYS))?;
+            readable => {
+                let keys = dir.join(Self::KEYS);
+                let gone = matches!(std::fs::metadata(&keys),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+                // a store is there (not a mistyped --store), without its key
+                if gone && (readable.is_some() || dir.join(Self::CHECKPOINTS).exists()) {
+                    let still = if readable.is_some() {
+                        "this store can still be read, checked and proven from, but it "
+                    } else {
+                        "this store "
+                    };
+                    return Err(format!(
+                        "{}: the log's signing key is missing: {still}cannot take events \
+                         or sign checkpoints. Put keys.json back from its offline backup \
+                         (it cannot be made again); if it is lost for good, see \
+                         FAILURE-CASES.md",
+                        keys.display()
+                    ));
+                }
+                let (signer, at) = KeysFile::load(&keys)?;
                 let c2sp = match dir.join(Self::C2SP_KEYS) {
                     p if p.exists() => Some(C2spKeysFile::load(&p)?),
                     _ => None,
@@ -3080,7 +3104,11 @@ impl Store {
             .hosts
             .contains_key(&(tenant.to_string(), host.to_string()))
         {
-            return Err(format!("host {tenant}/{host} is already registered"));
+            return Err(format!(
+                "host {tenant}/{host} is already registered; to give it a new key \
+                 (its agent state was lost or stolen), revoke it first: \
+                 mnz-ledger revoke-host --tenant {tenant} --host {host} --reason TEXT"
+            ));
         }
         if self.tracker.keys_used.contains(&pk) {
             return Err(

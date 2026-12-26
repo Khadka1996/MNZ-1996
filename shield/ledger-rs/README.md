@@ -422,6 +422,7 @@ mnz-agent run --state agent.json --file /var/log/auth.log --follow --heartbeat 6
 mnz-ledger prove --store log/ --from-size "$(mnz-witness size --dir w/)" \
   | mnz-witness observe --dir w/ - | mnz-ledger add-cosig --store log/ -
 mnz-ledger verify-store --store log/                 # full self-audit
+mnz-ledger verify-store --store log/ --witness-head head.json   # after a restore (below)
 mnz-ledger silence --store log/ --max-silence 300    # hosts that went quiet
 mnz-ledger clock   --store log/                      # hosts whose clock is wrong
 mnz-ledger alerts  --store log/ --state alerts.json --exec ./notify.sh --every 60
@@ -774,7 +775,10 @@ checkpoint.
 
 The witness keeps **every** checkpoint it accepted (`history.jsonl`, checked
 on start), so the log cannot later re-sign an old counter with different
-content without being caught.
+content without being caught. If `state.json` is lost, the witness takes its
+last checkpoint from `history.jsonl`. If `history.jsonl` itself is lost, the
+witness refuses to start: it could no longer tell a rewritten log, and would
+put its key on one (FAILURE-CASES.md).
 
 #### Honeytokens: fake credentials that report their use
 
@@ -961,6 +965,26 @@ folder. Something done on the server just as the standby went away unseen
 (nothing had been sent since) is done there but answered as not done: an
 event is then "already logged" when sent again, a join token is used up. A
 key in a PKCS#11 token must be in a token the standby can use too.
+
+### Backups, and restoring one
+
+Back up a stopped store (`cp -a`), or rely on the standby: a store copied
+file by file while it runs has files from different moments, and fails
+`verify-store`. A restored store can always be read and proven from. Before it
+writes again, check it against each witness's latest head:
+
+```bash
+mnz-witness head --dir w/ > head.json
+mnz-ledger verify-store --store log/ --witness-head head.json
+#   witness head: checkpoint 7 (size 1204) is here, as countersigned by the witness
+#   => STORE OK
+```
+
+A store older than what a witness countersigned is refused (exit 1): if it
+signed again, its checkpoint would contradict the witness's, which is the
+evidence of a rewrite. Its events after the backup are lost to this log
+unless the standby or a newer copy has them. The cases, and what to do, are in
+[FAILURE-CASES.md](../../FAILURE-CASES.md).
 
 ### Joining a host: one command, certificates renewed on their own
 

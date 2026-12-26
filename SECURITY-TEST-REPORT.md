@@ -442,6 +442,26 @@ An auditor's policy decides what counts, so a wrong one fails open. `mnz-verify 
 | The policy made, used on a real log with its witness | **Verified**; requiring a second witness that never saw the log, **not verified** (`a_policy_from_trust_verifies_a_real_log_with_its_witness`) |
 | A check that is dropped or loosened | **Caught**: 14 mutants caught |
 
+### 2q. Failure cases: backups, lost keys, upgrades
+
+What an operator meets when something goes wrong, run with the real programs (`tests/failure_cases.rs`). The full table, with the earlier tests for full disks, crashes, the standby and revocation, is [FAILURE-CASES.md](FAILURE-CASES.md).
+
+| Case | Outcome |
+|---|---|
+| A store restored from a backup older than what a witness countersigned | **Refused** by `verify-store --witness-head` (exit 1), which says to write nothing to it; nothing in it changed |
+| A store whose checkpoint differs from the witness's (written to after the restore), or that lacks it but has later ones | **Refused** the same way: not the log the witness saw |
+| A head whose witness signature does not verify | **Input error** (exit 2) |
+| A copy of a stopped store, newer than the witness's head | **Goes on**; the witness accepts its next checkpoint |
+| A copy made file by file while the store grew | **Not taken as good**: `verify-store` fails |
+| Hosts sending to a restored, older store | **Refused**, with the reason: the host is ahead of this log |
+| `keys.json` lost | **Writing stops**, with what to do; events untouched; reading and proofs go on. A folder that is not a store is not taken for one |
+| A host's agent state lost | **Said, with how to enrol again**; re-enrolment after `revoke-host` works |
+| A witness's `state.json` lost | **Rebuilt from its history**: a contradicting checkpoint is still convicted (bug 62) |
+| A witness's `history.jsonl` lost | **Refuses to start**: it could no longer tell a rewritten log (bug 62) |
+| A log, witness and agent made by the v0.1.1 release programs | **Read, checked and extended** by this build; the v0.1.1 witness accepts the new checkpoint |
+| A real proof file cut short, or with bytes after it | **Not verified**, no crash |
+| A check that is dropped or loosened | **Caught**: 15 mutants caught |
+
 ## 3. Bugs found and fixed
 
 Every fix ships with a regression test, so it cannot silently come back.
@@ -509,6 +529,7 @@ Every fix ships with a regression test, so it cannot silently come back.
 | 59 | Medium | **`fetch --fetch-crls` could be sent to any address:** before it was pushed, it took CRL addresses from every certificate in the token. That set is not signed, so anyone between a plain-HTTP TSA and the log could add a certificate naming an internal address, and `fetch` would request it. Addresses now come only from the certificates the token verified with (the signer's and its path's intermediates) | Automated security review of the change, then a test | Fixed |
 | 60 | Medium | **`fetch` with CRLs could pass over missing or bad evidence:** found after the first push of `fetch`. A plain `fetch` had stored an anchor without CRLs; a later `fetch --fetch-crls` or `--crl` saw it, said "already anchored" and exited 0, so no evidence was stored, and a given CRL that revokes the TSA went unchecked. With CRLs asked for, an anchor now counts only if it verifies with them, required | Automated security review of the pushed commit, then a test | Fixed |
 | 61 | Medium | **`mnz-verify trust` refused the safer pin after a key rotation:** before release, it refused a rotated log's current keys and told the auditor to pin the first keys instead. KEY-MANAGEMENT.md advises the opposite for an auditor without witnesses (re-pin, so a stolen retired key cannot show a rival chain). The current keys are now accepted, and a policy without witnesses comes with a warning of what it cannot catch | Automated security review of the pushed commit, then a test | Fixed |
+| 62 | Medium | **A witness that lost `state.json` countersigned a rewritten log:** found while writing the failure-case tests. With its state file gone, a witness took any checkpoint as its first, even one contradicting a checkpoint in its own `history.jsonl`; with both gone, likewise, so its key went on a rewritten log. The state is now rebuilt from the history, `init` makes an empty history, and a witness whose history is missing refuses to start and says why (`a_witness_that_lost_its_state_file_still_knows_what_it_countersigned`, `a_witness_that_lost_its_record_refuses_to_countersign`; 3 mutants caught) | Failure-case tests |
 
 ## 4. OWASP-style API checklist (shieldfy/API-Security-Checklist)
 
@@ -544,6 +565,11 @@ today. It is adopted as the acceptance checklist for the ingest API
   log-key rotation, CRL only (no OCSP), one standby promoted by hand). A compromised host *before* events reach the log, colluding
   insiders, and kernel-level attackers are outside what the ledger alone can
   stop (THREAT-MODEL.md, "Residual loopholes").
+- **The C2SP witness forgets a log whose head file is deleted** (open,
+  found with bug 62): `mnz-witness c2sp-serve` keeps one file per log in
+  `heads/`; without it, the log is taken as new, and a rewritten tree from
+  size 0 would be cosigned. Keep the witness folder backed up, and let no one
+  else write to it.
 - Known, reviewed: duplicate crate versions (two RustCrypto generations, from
   `fips204` 0.5). Not vulnerabilities; tracked in `deny.toml`.
 

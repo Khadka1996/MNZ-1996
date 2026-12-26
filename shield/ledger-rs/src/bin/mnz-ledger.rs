@@ -15,7 +15,7 @@
 //!   mnz-ledger erase         --store DIR --tenant T --host H --before YYYY-MM-DD
 //!   mnz-ledger prove         --store DIR [--counter C] [--index I] [--from-size M]
 //!   mnz-ledger add-cosig     --store DIR [FILE|-]
-//!   mnz-ledger verify-store  --store DIR
+//!   mnz-ledger verify-store  --store DIR [--witness-head HEAD.json]
 //!   mnz-ledger silence       --store DIR --max-silence SECS [--now UNIX]
 //!   mnz-ledger clock         --store DIR [--max-skew SECS] [--max-delay SECS]
 //!   mnz-ledger alerts        --store DIR [--state FILE] [--exec PROGRAM] [--log FILE]
@@ -116,7 +116,7 @@ USAGE:
   mnz-ledger erase         --store DIR --tenant T --host H --before YYYY-MM-DD
   mnz-ledger prove         --store DIR [--counter C] [--index I] [--from-size M]
   mnz-ledger add-cosig     --store DIR [FILE|-]
-  mnz-ledger verify-store  --store DIR
+  mnz-ledger verify-store  --store DIR [--witness-head HEAD.json]   (after a restore)
   mnz-ledger silence       --store DIR --max-silence SECS [--now UNIX]
   mnz-ledger clock         --store DIR [--max-skew SECS] [--max-delay SECS]
   mnz-ledger alerts        --store DIR [--state FILE] [--exec PROGRAM] [--log FILE]
@@ -206,6 +206,47 @@ fn c2sp_transport(url: &str, ca: Option<&str>, timeout: u64) -> C2spPost {
     )
 }
 
+/// `verify-store --witness-head FILE`: does this store hold what the
+/// witness countersigned? Ok: a line to print; Err: a problem. A head that
+/// cannot be used is an input error (exit 2).
+fn witness_head_check(s: &Store, file: &str) -> Result<String, String> {
+    use mnz1996_ledger::witness::{compare_head, HeadCheck, WitnessHead};
+    let mut text = String::new();
+    std::fs::File::open(file)
+        .and_then(|f| f.take(1 << 20).read_to_string(&mut text))
+        .unwrap_or_else(|e| die(2, format!("{file}: {e}")));
+    let h: WitnessHead = serde_json::from_str(&text).unwrap_or_else(|e| {
+        die(
+            2,
+            format!("{file}: not a witness head (mnz-witness head): {e}"),
+        )
+    });
+    let what = compare_head(&h, s.checkpoints()).unwrap_or_else(|e| die(2, format!("{file}: {e}")));
+    let then = "do not write to it: its next checkpoint would contradict the witness's, \
+                which is the evidence of a rewrite. Get the missing events from the standby \
+                or a newer copy; see FAILURE-CASES.md";
+    match what {
+        HeadCheck::Holds { counter, size } => Ok(format!(
+            "witness head: checkpoint {counter} (size {size}) is here, as countersigned by the witness"
+        )),
+        HeadCheck::Older { last, head: (c, n) } => {
+            let ends = match last {
+                Some((lc, ls)) => format!("ends at checkpoint {lc} (size {ls})"),
+                None => "has no checkpoint".to_string(),
+            };
+            Err(format!(
+                "this store {ends}: it is older than what the witness countersigned \
+                 (checkpoint {c}, size {n}). It lacks events the witness saw; {then}"
+            ))
+        }
+        HeadCheck::Differs { counter } => Err(format!(
+            "checkpoint {counter} here differs from the one the witness countersigned: \
+             this is not the log the witness saw (a restored backup written to since, a \
+             rewrite, or the head of another log's witness); {then}"
+        )),
+    }
+}
+
 fn main() {
     // args_os: non-UTF-8 arguments are a clean error, never a panic.
     let argv = std::env::args_os().collect(); // nosemgrep
@@ -248,6 +289,7 @@ fn main() {
             "rules-from",
             "alerts-state",
             "endpoint",
+            "witness-head",
             "from",
             "batch",
             "service-name",
@@ -401,7 +443,11 @@ fn main() {
         }
         "verify-store" => {
             let s = Store::open(dir, false).unwrap_or_else(|e| die(1, format!("FAIL: {e}")));
-            let r = s.verify();
+            let mut r = s.verify();
+            let head = a.get("witness-head").map(|f| witness_head_check(&s, f));
+            if let Some(Err(p)) = head.as_ref() {
+                r.problems.push(p.clone());
+            }
             eprintln!(
                 "mnz-ledger verify-store: {} events, {} checkpoints",
                 r.events, r.checkpoints
@@ -415,6 +461,9 @@ fn main() {
             }
             for w in &r.warnings {
                 eprintln!("  warn: {w}");
+            }
+            if let Some(Ok(held)) = &head {
+                eprintln!("  {held}");
             }
             for p in &r.problems {
                 eprintln!("  FAIL: {p}");

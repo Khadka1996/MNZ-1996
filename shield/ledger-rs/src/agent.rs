@@ -243,6 +243,14 @@ impl Agent {
     }
 
     pub fn open(path: &Path) -> Result<Agent, String> {
+        if matches!(std::fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            return Err(format!(
+                "{}: no agent state here. If it was lost, its keys are gone with it: \
+                 make a new one (mnz-agent init) and enrol the host again \
+                 (mnz-ledger revoke-host, then register-host with the new key)",
+                path.display()
+            ));
+        }
         let text = read_secret(path)?;
         let mut st: StateFile =
             serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;

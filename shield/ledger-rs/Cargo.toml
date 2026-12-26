@@ -159,6 +159,10 @@ required-features = ["tools"]
 name = "trust_policy"
 required-features = ["tools"]
 
+[[test]]
+name = "failure_cases"
+required-features = ["tools"]
+
 # Scale benchmark (README "Scale"); needs the store.
 [[example]]
 name = "scale"

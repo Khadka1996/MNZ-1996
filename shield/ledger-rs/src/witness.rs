@@ -15,7 +15,9 @@
 //!
 //! Directory layout: `witness.key` (seed or PKCS#11 token reference, mode
 //! 0600), `config.json` (pinned log key-ID), `state.json` (last accepted
-//! checkpoint), `history.jsonl` (every accepted checkpoint),
+//! checkpoint), `history.jsonl` (every accepted checkpoint; made empty by
+//! `init`, so a missing one means the record was lost, and the witness
+//! refuses to start; a lost `state.json` is rebuilt from it),
 //! `rotations.jsonl` (every log key rotation followed).
 
 use std::path::{Path, PathBuf};
@@ -221,6 +223,55 @@ fn verify_head_signatures(h: &WitnessHead) -> Result<Checkpoint, String> {
     Ok(cp)
 }
 
+/// How a log's own checkpoints stand against a witness's signed head.
+#[derive(Debug, PartialEq, Eq)]
+pub enum HeadCheck {
+    /// The log holds the very checkpoint the witness countersigned.
+    Holds { counter: u64, size: u64 },
+    /// The log ends before it: a restored backup, missing what the witness
+    /// saw. `last` is the log's own last checkpoint (counter, size).
+    Older {
+        last: Option<(u64, u64)>,
+        head: (u64, u64),
+    },
+    /// The log has a checkpoint with that counter, but another one.
+    Differs { counter: u64 },
+}
+
+/// Compare a log's checkpoints with a witness's head (`mnz-witness head`),
+/// whose signatures, the log's and the witness's, must verify: after a
+/// restore, before anything writes, so that a store older than what a
+/// witness countersigned is not made to contradict it. The witness key is
+/// not pinned here: the operator gives the head of their own witness.
+pub fn compare_head(h: &WitnessHead, log: &[StoredCheckpoint]) -> Result<HeadCheck, String> {
+    verify_head_signatures(h)?;
+    let want = &h.checkpoint.checkpoint;
+    let head = (want.counter, want.size);
+    if let Some(have) = log.iter().find(|c| c.checkpoint.counter == want.counter) {
+        return Ok(if have.checkpoint == *want {
+            HeadCheck::Holds {
+                counter: want.counter,
+                size: want.size,
+            }
+        } else {
+            HeadCheck::Differs {
+                counter: want.counter,
+            }
+        });
+    }
+    let last = log
+        .iter()
+        .map(|c| (c.checkpoint.counter, c.checkpoint.size))
+        .max();
+    Ok(match last {
+        // a gap where the head's checkpoint should be: not this log
+        Some((n, _)) if n > want.counter => HeadCheck::Differs {
+            counter: want.counter,
+        },
+        _ => HeadCheck::Older { last, head },
+    })
+}
+
 /// Result of comparing this witness's view with a peer's head.
 #[derive(Debug)]
 pub enum Gossip {
@@ -315,6 +366,12 @@ impl Witness {
         })
         .map_err(|e| e.to_string())?;
         atomic_write(&dir.join("config.json"), cfg.as_bytes(), false)?;
+        // the record of what this witness countersigned: from now on, its
+        // absence means it was lost (see `open`)
+        let history = dir.join("history.jsonl");
+        if !history.exists() {
+            atomic_write(&history, b"", false)?;
+        }
         Ok((public, ml_public))
     }
 
@@ -344,7 +401,20 @@ impl Witness {
             Err(e) => return Err(format!("state.json: {e}")),
         };
         let mut history = Vec::new();
-        let lines = crate::fsutil::read_lines(&dir.join("history.jsonl"), crate::store::MAX_LINE)?;
+        let record = dir.join("history.jsonl");
+        if matches!(std::fs::metadata(&record), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(format!(
+                "{}: missing: this witness has lost its record of what it countersigned. \
+                 It could no longer tell a rewritten log, and would put its key on one. \
+                 Put its folder back from a backup; if that is gone, make a new witness \
+                 (mnz-witness init: a new key) and give auditors its key. (A witness made \
+                 by v0.1.1 that never countersigned anything has no history.jsonl yet: \
+                 create it empty.)",
+                record.display()
+            ));
+        }
+        let lines = crate::fsutil::read_lines(&record, crate::store::MAX_LINE)?;
         for (i, l) in lines.lines.iter().enumerate() {
             let sc: StoredCheckpoint = serde_json::from_str(l)
                 .map_err(|e| format!("history.jsonl line {}: {e}", i + 1))?;
@@ -357,6 +427,8 @@ impl Witness {
                 history.push(st.clone()); // state written, history line lost in a crash
             }
         }
+        // state.json lost: the newest checkpoint in the history is the state
+        let state = state.or_else(|| history.last().cloned());
         let log_key_id = hash32(&cfg.log_key_id)?;
         let mut schedule = KeySchedule::new(log_key_id);
         let mut rotations = Vec::new();

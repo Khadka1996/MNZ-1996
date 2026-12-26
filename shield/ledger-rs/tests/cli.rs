@@ -84,6 +84,20 @@ fn hostile_inputs_exit_cleanly_never_panic() {
     }
 }
 
+/// A real proof file damaged on the way (cut short, or with something
+/// after it) is not verified, and is not a crash.
+#[test]
+fn a_damaged_proof_file_is_not_verified() {
+    let good = sample(false);
+    assert_eq!(run(&verify_args(), &good), 0);
+    for cut in [1, good.len() / 2, good.len() - 2] {
+        assert_eq!(run(&verify_args(), &good[..cut]), 1, "cut at {cut}");
+    }
+    let mut more = good.clone();
+    more.extend(b"{}");
+    assert_eq!(run(&verify_args(), &more), 1, "something after it");
+}
+
 #[cfg(unix)]
 #[test]
 fn non_utf8_arguments_do_not_panic() {
