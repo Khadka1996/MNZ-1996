@@ -410,6 +410,23 @@ CRLs made with `openssl ca -gencrl` (revocation reason keyCompromise) for a real
 | Two certificates for one intermediate key in the token, each revoked by its own CRL | **Refused**: every CRL is checked against one chain, built once (`revocation_lists_apply_to_one_path`) |
 | A check that is dropped or loosened (status, evidence window, required flag, stored and carried CRLs, CLI flags, chain depth, line size, the note, the one chain, the earliest expiry) | **Caught**: 24 mutants caught |
 
+### 2o. Automatic time-stamping (`mnz-anchor fetch`)
+
+A local HTTP server in the test answers with tokens from a real `openssl ts` TSA, or with failures.
+
+| Attack or failure | Outcome |
+|---|---|
+| Run again with no new checkpoint | **Nothing done**, exit 0; the TSA is not asked (`fetch_anchors_the_latest_checkpoint_once`) |
+| The checkpoint has an anchor, but only under another TSA root | **Asked again**; that anchor does not count |
+| A reply for another checkpoint, from an unpinned TSA, not a token, a status other than 200, or no TSA listening | **Refused** (exit 1) or I/O error (exit 2); nothing stored (`fetch_stores_nothing_from_a_bad_or_absent_tsa`) |
+| An `https://` TSA address | **Refused** before any connection |
+| `--fetch-crls` with a reply that does not verify | **Refused**; none of the CRL addresses in it is fetched |
+| `--fetch-crls`: ldap:// and repeated addresses in the certificate | **Skipped** and fetched once (`fetch_crls_takes_the_lists_the_chain_names`) |
+| `--fetch-crls`: an old CRL, or one that lists the TSA | **Refused**, nothing stored |
+| A certificate that names more than 4 CRL addresses | **Refused**, nothing fetched |
+| A certificate added to the token's (unsigned) certificate set, off the verified path, naming another CRL address | **Not fetched**; only the signer's and its path's certificates are read (`fetch_crls_ignores_certificates_off_the_path`) |
+| A check that is dropped or loosened (already anchored, same root, status, no address, required evidence, http only, each once, the limit) | **Caught**: 8 mutants caught; that a token is verified before its addresses are read is built into `crl_urls`, which verifies it itself |
+
 ## 3. Bugs found and fixed
 
 Every fix ships with a regression test, so it cannot silently come back.
@@ -474,6 +491,7 @@ Every fix ships with a regression test, so it cannot silently come back.
 | 56 | Low | **Bundle-carried CRLs were trusted silently:** a CRL shows only that a certificate was not revoked when it was issued, so a TSA key stolen later could backdate a token and carry an old, clean CRL. `mnz-verify` now says when the evidence is only from the bundle and asks for a current CRL the auditor fetched itself (which refuses a listed certificate). A known limit, documented | Automated security review of the commit | Documented, noted |
 | 57 | Medium | **Each CRL could be checked on a different chain:** the chain was built again for every CRL, so a token carrying two certificates for one intermediate key, each revoked by its own CRL, passed both checks by switching certificates. The chain is now built once and every check is made on it | Automated security review of the commit, then a test | Fixed |
 | 58 | Low | **The evidence window used the TSA certificate's expiry only:** a CRL issued after an intermediate above it expired (which may leave the intermediate off) still counted as evidence. The window now ends when the first certificate of the chain expires | Automated security review of the commit, then a test | Fixed |
+| 59 | Medium | **`fetch --fetch-crls` could be sent to any address:** before it was pushed, it took CRL addresses from every certificate in the token. That set is not signed, so anyone between a plain-HTTP TSA and the log could add a certificate naming an internal address, and `fetch` would request it. Addresses now come only from the certificates the token verified with (the signer's and its path's intermediates) | Automated security review of the change, then a test | Fixed |
 
 ## 4. OWASP-style API checklist (shieldfy/API-Security-Checklist)
 

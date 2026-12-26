@@ -2,6 +2,8 @@
 //!
 //!   mnz-anchor request --store DIR [--counter C] --out REQ.tsq
 //!   mnz-anchor add     --store DIR --tsa-root ROOT.pem [--crl CRL] [RESP.tsr|-]
+//!   mnz-anchor fetch   --store DIR --tsa-url http://TSA/PATH --tsa-root ROOT.pem
+//!                      [--counter C] [--crl CRL] [--fetch-crls] [--timeout SECS]
 //!   mnz-anchor add-crl --store DIR --tsa-root ROOT.pem --counter C CRL
 //!   mnz-anchor pin     --tsa-root ROOT.pem [--require-crl]
 //!
@@ -11,7 +13,17 @@
 //!   curl -sS -H 'Content-Type: application/timestamp-query' \
 //!        --data-binary @REQ.tsq https://TSA/URL > RESP.tsr
 //!
-//! (this tool makes no network connections itself). add checks the reply
+//! or let `fetch` do it: it sends the query for the latest checkpoint (or
+//! `--counter`) to the TSA over HTTP, checks the reply as `add` does and
+//! stores it. A checkpoint already anchored by a pinned root is left alone,
+//! so `fetch` can run from a timer. The TSA's reply is signed and checked
+//! against `--tsa-root`, so plain HTTP adds no trust; https:// is not
+//! supported. The store is locked only to read the checkpoint and to store
+//! the token, never while waiting on the TSA. `--fetch-crls` also fetches
+//! the http:// CRLs the token's certificates name (at most 4), once the
+//! token has verified, and requires them as evidence (see below).
+//!
+//! `request`, `add`, `add-crl` and `pin` make no network connections. add checks the reply
 //! against the TSA root you trust, finds the checkpoint it covers, and
 //! stores the token in the log; `mnz-ledger prove` then puts it in bundles.
 //! It can run while `mnz-ingest` holds the store. pin prints the TSA roots
@@ -38,10 +50,12 @@ use std::path::Path;
 use std::process::exit;
 
 use mnz1996_ledger::anchor::{
-    imprint, pem_certs, read_crls, request, token_from_response, verify_token_with_crls, MAX_CRL,
+    crl_urls, imprint, pem_certs, read_crls, request, token_from_response, verify_token,
+    verify_token_with_crls, MAX_CRL,
 };
 use mnz1996_ledger::bundle::{to_hex, WireTrustedTsa};
 use mnz1996_ledger::cli::Args;
+use mnz1996_ledger::http1::Endpoint;
 use mnz1996_ledger::store::{Store, StoredAnchor};
 
 const USAGE: &str = "mnz-anchor — RFC 3161 timestamp anchors for checkpoints
@@ -49,6 +63,8 @@ const USAGE: &str = "mnz-anchor — RFC 3161 timestamp anchors for checkpoints
 USAGE:
   mnz-anchor request --store DIR [--counter C] --out REQ.tsq
   mnz-anchor add     --store DIR --tsa-root ROOT.pem [--crl CRL] [RESP.tsr|-]
+  mnz-anchor fetch   --store DIR --tsa-url http://TSA/PATH --tsa-root ROOT.pem
+                     [--counter C] [--crl CRL] [--fetch-crls] [--timeout SECS]
   mnz-anchor add-crl --store DIR --tsa-root ROOT.pem --counter C CRL
   mnz-anchor pin     --tsa-root ROOT.pem [--require-crl]
 ";
@@ -103,8 +119,10 @@ fn main() {
     let argv = std::env::args_os().collect(); // nosemgrep
     let a = Args::parse(
         argv,
-        &["store", "counter", "out", "tsa-root", "crl"],
-        &["require-crl"],
+        &[
+            "store", "counter", "out", "tsa-root", "crl", "tsa-url", "timeout",
+        ],
+        &["require-crl", "fetch-crls"],
     )
     .unwrap_or_else(|e| die(2, format!("{e}\n\n{USAGE}")));
     match a.command.as_str() {
@@ -164,6 +182,7 @@ fn main() {
                 if added { "" } else { " (already stored)" }
             );
         }
+        "fetch" => fetch(&a),
         "add-crl" => {
             let dir = a.req("store").unwrap_or_else(|e| die(2, e));
             let roots = roots(&a);
@@ -242,4 +261,110 @@ fn main() {
         }
         other => die(2, format!("unknown command '{other}'\n\n{USAGE}")),
     }
+}
+
+/// `mnz-anchor fetch`: ask the TSA for a token over the checkpoint, check
+/// it, and store it.
+fn fetch(a: &Args) {
+    let dir = Path::new(a.req("store").unwrap_or_else(|e| die(2, e)));
+    let url = a.req("tsa-url").unwrap_or_else(|e| die(2, e));
+    if url.starts_with("https://") {
+        die(
+            2,
+            "--tsa-url: https:// is not supported; the TSA's reply is signed and checked \
+             against --tsa-root, so give its http:// address",
+        );
+    }
+    let ep = Endpoint::parse(url).unwrap_or_else(|e| die(2, format!("--tsa-url: {e}")));
+    let roots = roots(a);
+    let timeout = std::time::Duration::from_secs(
+        a.u64_opt("timeout")
+            .unwrap_or_else(|e| die(2, e))
+            .unwrap_or(30)
+            .max(1),
+    );
+    let mut crls = a.get("crl").map(crls_in).unwrap_or_default();
+    // the checkpoint, and whether a pinned root already anchors it; the
+    // store is not held while the TSA is asked
+    let cp = {
+        let s = Store::open_for_cosigs(dir).unwrap_or_else(|e| die(2, e));
+        let counter = a.u64_opt("counter").unwrap_or_else(|e| die(2, e));
+        let sc = match counter {
+            None => s.checkpoints().last(),
+            Some(c) => s.checkpoints().iter().find(|x| x.checkpoint.counter == c),
+        }
+        .unwrap_or_else(|| die(1, "no such checkpoint"));
+        let cp = sc.checkpoint.to_checkpoint().unwrap_or_else(|e| die(2, e));
+        let anchored = s.anchors().iter().any(|x| {
+            x.counter == cp.counter
+                && mnz1996_ledger::bundle::from_hex(&x.token)
+                    .is_ok_and(|t| verify_token(&t, &cp, &roots).is_ok())
+        });
+        if anchored {
+            eprintln!(
+                "checkpoint {} is already anchored by this TSA root; nothing to do",
+                cp.counter
+            );
+            return;
+        }
+        cp
+    };
+    let query = request(&cp).unwrap_or_else(|e| die(2, e));
+    let r = ep
+        .request_typed(
+            "POST",
+            "",
+            Some((&query, "application/timestamp-query")),
+            timeout,
+        )
+        .unwrap_or_else(|e| die(2, format!("{url}: {e}")));
+    if r.status != 200 {
+        die(2, format!("{url}: the TSA answered HTTP {}", r.status));
+    }
+    let token = token_from_response(&r.body).unwrap_or_else(|e| die(1, format!("REFUSED: {e}")));
+    if a.flag("fetch-crls") {
+        // crl_urls verifies the token first and reads only the certificates
+        // it verified with: nothing is fetched for a token that fails
+        let urls =
+            crl_urls(&token, &cp, &roots).unwrap_or_else(|e| die(1, format!("REFUSED: {e}")));
+        if urls.is_empty() {
+            die(
+                1,
+                "--fetch-crls: the TSA's certificates name no http:// CRL; give one with --crl",
+            );
+        }
+        for u in urls {
+            let ep = Endpoint::parse(&u).unwrap_or_else(|e| die(1, format!("CRL {u}: {e}")));
+            let r = ep
+                .request("GET", "", None, timeout)
+                .unwrap_or_else(|e| die(2, format!("CRL {u}: {e}")));
+            if r.status != 200 {
+                die(2, format!("CRL {u}: HTTP {}", r.status));
+            }
+            if r.body.len() > MAX_CRL {
+                die(1, format!("CRL {u}: larger than {MAX_CRL} bytes"));
+            }
+            crls.extend(read_crls(&r.body).unwrap_or_else(|e| die(1, format!("CRL {u}: {e}"))));
+        }
+    }
+    let st = verify_token_with_crls(&token, &cp, &roots, &crls, !crls.is_empty())
+        .unwrap_or_else(|e| die(1, format!("REFUSED: {e}")));
+    let mut s = Store::open_for_cosigs(dir).unwrap_or_else(|e| die(2, e));
+    s.add_anchor(StoredAnchor {
+        counter: cp.counter,
+        token: to_hex(&token),
+        crls: crls.iter().map(|c| to_hex(c)).collect(),
+    })
+    .unwrap_or_else(|e| die(2, e));
+    eprintln!(
+        "checkpoint {}: anchored by {} at {}{}",
+        cp.counter,
+        st.tsa,
+        st.gen_time,
+        if crls.is_empty() {
+            String::new()
+        } else {
+            format!(", with {} CRL(s) as revocation evidence", crls.len())
+        }
+    );
 }

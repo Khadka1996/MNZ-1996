@@ -82,7 +82,7 @@ and the [README's honest limits](shield/ledger-rs/README.md#honest-limits-of-the
 | Signed approvals and rosters | administrators (offline files) | `src/approval.rs` |
 | Local admin socket | the store's owner | `src/admin.rs` |
 | Log files, journal entries, syslog messages | anything that writes logs on the host | `src/sources.rs`, `src/agent.rs` |
-| TSA replies and CRLs | the TSA, its CA | `src/anchor.rs` |
+| TSA replies and CRLs (files, or over HTTP with `mnz-anchor fetch`) | the TSA, its CA, anyone on the network path | `src/anchor.rs`, `src/bin/mnz-anchor.rs` |
 | Collector responses | the OpenTelemetry Collector | `src/otlp.rs` |
 | Detection rules | the operator | `src/rules.rs` |
 

@@ -327,6 +327,20 @@ pub fn verify_token_with_crls(
     crls: &[Vec<u8>],
     require_crl: bool,
 ) -> Result<Stamp, String> {
+    verify_chain(token, cp, roots, crls, require_crl).map(|(stamp, _)| stamp)
+}
+
+/// [`verify_token_with_crls`], also giving the certificates the token was
+/// verified with: the signer's, then the intermediates of its path to the
+/// pinned root (DER). Certificates the token carries off that path are not
+/// among them.
+fn verify_chain(
+    token: &[u8],
+    cp: &Checkpoint,
+    roots: &[Vec<u8>],
+    crls: &[Vec<u8>],
+    require_crl: bool,
+) -> Result<(Stamp, Vec<Vec<u8>>), String> {
     if token.len() > MAX_TOKEN {
         return Err(format!("token larger than {MAX_TOKEN} bytes"));
     }
@@ -588,10 +602,62 @@ pub fn verify_token_with_crls(
             );
         }
     }
-    Ok(Stamp {
+    let stamp = Stamp {
         gen_time: gen_time.as_secs(),
         tsa: signer.tbs_certificate.subject.to_string(),
-    })
+    };
+    Ok((stamp, std::iter::once(signer_der).chain(path).collect()))
+}
+
+/// Most CRL addresses taken from one token (`mnz-anchor fetch --fetch-crls`).
+pub const MAX_CRL_URLS: usize = 4;
+
+/// The `http://` CRL distribution points named by the certificates a token
+/// over `cp` was verified with under `roots` (the signer's and its path's
+/// intermediates), in order, each once. The token is verified first, and
+/// certificates it carries off that path are ignored: the certificate set
+/// is not signed, so anyone between a plain-HTTP TSA and us could add one
+/// naming an address of their choosing. Other schemes (ldap://, https://)
+/// are left out; more than [`MAX_CRL_URLS`] is refused.
+pub fn crl_urls(token: &[u8], cp: &Checkpoint, roots: &[Vec<u8>]) -> Result<Vec<String>, String> {
+    use x509_cert::ext::pkix::crl::dp::DistributionPoint;
+    use x509_cert::ext::pkix::name::{DistributionPointName, GeneralName};
+    use x509_cert::ext::pkix::CrlDistributionPoints;
+    let (_, chain) = verify_chain(token, cp, roots, &[], false)?;
+    let mut urls: Vec<String> = Vec::new();
+    for der in &chain {
+        let c = x509_cert::Certificate::from_der(der).map_err(|e| e.to_string())?;
+        for ext in c.tbs_certificate.extensions.iter().flatten() {
+            if ext.extn_id != <CrlDistributionPoints as der::oid::AssociatedOid>::OID {
+                continue;
+            }
+            let dps = CrlDistributionPoints::from_der(ext.extn_value.as_bytes())
+                .map_err(|e| format!("bad CRL distribution points: {e}"))?;
+            for DistributionPoint {
+                distribution_point, ..
+            } in dps.0
+            {
+                let Some(DistributionPointName::FullName(names)) = distribution_point else {
+                    continue;
+                };
+                for n in names {
+                    if let GeneralName::UniformResourceIdentifier(u) = n {
+                        let u = u.to_string();
+                        if u.starts_with("http://") && !urls.contains(&u) {
+                            urls.push(u);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if urls.len() > MAX_CRL_URLS {
+        return Err(format!(
+            "the token's certificates name {} CRLs, more than {MAX_CRL_URLS}",
+            urls.len()
+        ));
+    }
+    Ok(urls)
 }
 
 /// All certificates in a PEM file, as DER (for pinning TSA roots).

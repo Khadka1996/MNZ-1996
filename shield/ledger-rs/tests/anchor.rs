@@ -1231,3 +1231,402 @@ fn anchors_carry_revocation_evidence_an_auditor_can_require() {
     let (code, out) = verify(&b);
     assert_eq!(code, Some(1), "{out}");
 }
+
+// ======================= mnz-anchor fetch: a TSA over HTTP =======================
+
+type Handler = dyn Fn(&str, &str, Option<&str>, &[u8]) -> (u16, Vec<u8>) + Send + Sync;
+
+/// A listening socket and its http:// address.
+fn listen() -> (std::net::TcpListener, String) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    (l, url)
+}
+
+/// Answer every request on `l` with `h(method, path, content type, body)`,
+/// one at a time, until the test ends.
+fn serve_on(l: std::net::TcpListener, h: std::sync::Arc<Handler>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(s) = s else { continue };
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            if r.read_line(&mut line).is_err() {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let (m, p) = (
+                parts.next().unwrap_or("").to_string(),
+                parts.next().unwrap_or("").to_string(),
+            );
+            let (mut len, mut ty) = (0usize, None);
+            loop {
+                let mut h = String::new();
+                if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                    break;
+                }
+                let (k, v) = h.split_once(':').unwrap_or((&h, ""));
+                match k.trim().to_ascii_lowercase().as_str() {
+                    "content-length" => len = v.trim().parse().unwrap_or(0),
+                    "content-type" => ty = Some(v.trim().to_string()),
+                    _ => {}
+                }
+            }
+            let mut body = vec![0u8; len];
+            if r.read_exact(&mut body).is_err() {
+                continue;
+            }
+            let (status, out) = h(&m, &p, ty.as_deref(), &body);
+            let mut w = s;
+            let _ = write!(
+                w,
+                "HTTP/1.1 {status} X\r\nContent-Type: application/octet-stream\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                out.len()
+            );
+            let _ = w.write_all(&out);
+        }
+    });
+}
+
+/// A store with one checkpoint, in `dir`.
+fn store_with_checkpoint(dir: &Path) -> String {
+    let store = dir.to_str().unwrap().to_string();
+    ok(LEDGER, &["init", "--store", &store]);
+    ok(LEDGER, &["checkpoint", "--store", &store]);
+    store
+}
+
+fn anchors_of(store: &str, counter: u64) -> Vec<serde_json::Value> {
+    let b: serde_json::Value = serde_json::from_str(&ok(
+        LEDGER,
+        &["prove", "--store", store, "--counter", &counter.to_string()],
+    ))
+    .unwrap();
+    b["anchors"].as_array().cloned().unwrap_or_default()
+}
+
+/// `mnz-anchor fetch` asks the TSA for the latest checkpoint, checks the
+/// reply and stores it; run again, it does nothing until there is a new
+/// checkpoint (so it can run from a timer).
+#[test]
+fn fetch_anchors_the_latest_checkpoint_once() {
+    let tsa = std::sync::Arc::new(Tsa::new("fetch", "ec", TS_EKU, false));
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (l, url) = listen();
+    let (t, n) = (tsa.clone(), asked.clone());
+    serve_on(
+        l,
+        std::sync::Arc::new(move |m, p, ty, body| {
+            assert_eq!(
+                (m, p, ty),
+                ("POST", "/tsa", Some("application/timestamp-query"))
+            );
+            n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (200, t.stamp(body, true))
+        }),
+    );
+    let store = store_with_checkpoint(&tsa.dir.join("log"));
+    let root = tsa.dir.join("ca.pem");
+    let tsa_url = format!("{url}/tsa");
+    let fetch = || {
+        run(
+            ANCHOR,
+            &[
+                "fetch",
+                "--store",
+                &store,
+                "--tsa-url",
+                &tsa_url,
+                "--tsa-root",
+                root.to_str().unwrap(),
+            ],
+            None,
+        )
+    };
+    let said = |o: &std::process::Output| String::from_utf8_lossy(&o.stderr).to_string();
+    let o = fetch();
+    assert!(o.status.success(), "{}", said(&o));
+    assert!(said(&o).contains("checkpoint 1: anchored"), "{}", said(&o));
+    assert_eq!(anchors_of(&store, 1).len(), 1);
+    // again: already anchored, the TSA is not asked
+    let o = fetch();
+    assert!(o.status.success(), "{}", said(&o));
+    assert!(said(&o).contains("already anchored"), "{}", said(&o));
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(anchors_of(&store, 1).len(), 1);
+    // a new checkpoint is anchored
+    ok(LEDGER, &["checkpoint", "--store", &store]);
+    let o = fetch();
+    assert!(said(&o).contains("checkpoint 2: anchored"), "{}", said(&o));
+    assert_eq!(anchors_of(&store, 2).len(), 1);
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let o = run(LEDGER, &["verify-store", "--store", &store], None);
+    assert!(o.status.success(), "{}", said(&o));
+    // an anchor under another root does not count: that TSA is asked
+    let other = Tsa::new("fetch-other-root", "ec", TS_EKU, false);
+    let o = run(
+        ANCHOR,
+        &[
+            "fetch",
+            "--store",
+            &store,
+            "--tsa-url",
+            &tsa_url,
+            "--tsa-root",
+            other.dir.join("ca.pem").to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(o.status.code(), Some(1), "{}", said(&o));
+    assert!(!said(&o).contains("already anchored"), "{}", said(&o));
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+/// Nothing is stored unless the reply verifies for this checkpoint under the
+/// pinned root; failures to reach the TSA are I/O errors (exit 2).
+#[test]
+fn fetch_stores_nothing_from_a_bad_or_absent_tsa() {
+    let tsa = std::sync::Arc::new(Tsa::new("fetch-bad", "ec", TS_EKU, false));
+    let other = Tsa::new("fetch-bad-other", "ec", TS_EKU, false);
+    let mode = std::sync::Arc::new(std::sync::Mutex::new("ok"));
+    let (l, url) = listen();
+    let (t, md) = (tsa.clone(), mode.clone());
+    serve_on(
+        l,
+        std::sync::Arc::new(move |_, _, _, body| match *md.lock().unwrap() {
+            // a token, but for another checkpoint
+            "other" => (200, t.stamp(&request(&cp(99)).unwrap(), true)),
+            "garbage" => (200, b"not a TimeStampResp".to_vec()),
+            "error" => (503, b"busy".to_vec()),
+            _ => (200, t.stamp(body, true)),
+        }),
+    );
+    let empty = tsa.dir.join("empty");
+    let empty = empty.to_str().unwrap().to_string();
+    ok(LEDGER, &["init", "--store", &empty]);
+    let store = store_with_checkpoint(&tsa.dir.join("log"));
+    let root = tsa.dir.join("ca.pem");
+    let fetch = |store: &str, u: &str, root: &Path, extra: &[&str]| {
+        let mut a = vec![
+            "fetch",
+            "--store",
+            store,
+            "--tsa-url",
+            u,
+            "--tsa-root",
+            root.to_str().unwrap(),
+        ];
+        a.extend(extra);
+        let o = run(ANCHOR, &a, None);
+        (
+            o.status.code(),
+            String::from_utf8_lossy(&o.stderr).to_string(),
+        )
+    };
+    let none_stored = || assert!(!Path::new(&store).join("anchors.jsonl").exists());
+    for (m, code) in [("other", 1), ("garbage", 1), ("error", 2)] {
+        *mode.lock().unwrap() = m;
+        let (c, e) = fetch(&store, &url, &root, &[]);
+        assert_eq!(c, Some(code), "{m}: {e}");
+        none_stored();
+    }
+    *mode.lock().unwrap() = "ok";
+    // a root that did not issue the TSA's certificate
+    let (c, e) = fetch(&store, &url, &other.dir.join("ca.pem"), &[]);
+    assert_eq!(c, Some(1), "{e}");
+    none_stored();
+    // --fetch-crls with a certificate that names no CRL
+    let (c, e) = fetch(&store, &url, &root, &["--fetch-crls"]);
+    assert_eq!(c, Some(1), "{e}");
+    assert!(e.contains("no http:// CRL"), "{e}");
+    none_stored();
+    // https://, a closed port, and a log without checkpoints
+    let (c, e) = fetch(&store, "https://127.0.0.1:1/tsa", &root, &[]);
+    assert_eq!(c, Some(2), "{e}");
+    let (dead, dead_url) = listen();
+    drop(dead);
+    let (c, e) = fetch(&store, &dead_url, &root, &["--timeout", "2"]);
+    assert_eq!(c, Some(2), "{e}");
+    let (c, e) = fetch(&empty, &url, &root, &[]);
+    assert_eq!(c, Some(1), "{e}");
+    none_stored();
+}
+
+/// `--fetch-crls`: the CRLs the chain's certificates name are fetched and
+/// stored with the token as evidence; a CRL that lists the TSA refuses it.
+#[test]
+fn fetch_crls_takes_the_lists_the_chain_names() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::{Arc, Mutex};
+    let (l, url) = listen();
+    // an ldap:// name is skipped, the same address twice is fetched once
+    let eku = format!(
+        "{TS_EKU}\ncrlDistributionPoints=URI:ldap://ldap.example/ca,URI:{url}/ca.crl,URI:{url}/ca.crl"
+    );
+    let tsa = Arc::new(Tsa::new("fetch-crl", "ec", &eku, false));
+    // (revoked, last update): each list is made when it is fetched, after
+    // the stamp, as a CA's current list would be
+    let list: Arc<Mutex<(bool, Option<&'static str>)>> = Arc::new(Mutex::new((false, None)));
+    let gets = Arc::new(AtomicUsize::new(0));
+    let (t, served, g) = (tsa.clone(), list.clone(), gets.clone());
+    let t2 = tsa.clone();
+    serve_on(
+        l,
+        Arc::new(move |m, p, _, body| match (m, p) {
+            ("GET", "/ca.crl") => {
+                g.fetch_add(1, SeqCst);
+                let (revoked, last) = *served.lock().unwrap();
+                (200, t.crl(revoked, last).0)
+            }
+            ("POST", "/tsa") => (200, t2.stamp(body, true)),
+            _ => (404, Vec::new()),
+        }),
+    );
+    let store = store_with_checkpoint(&tsa.dir.join("log"));
+    let root = tsa.dir.join("ca.pem");
+    let tsa_url = format!("{url}/tsa");
+    let fetch_with = |store: &str, tsa_url: &str, root: &Path| {
+        let o = run(
+            ANCHOR,
+            &[
+                "fetch",
+                "--store",
+                store,
+                "--tsa-url",
+                tsa_url,
+                "--tsa-root",
+                root.to_str().unwrap(),
+                "--fetch-crls",
+            ],
+            None,
+        );
+        (
+            o.status.code(),
+            String::from_utf8_lossy(&o.stderr).to_string(),
+        )
+    };
+    let fetch = || fetch_with(&store, &tsa_url, &root);
+    // a reply that does not verify: no address in it is fetched
+    let other = Tsa::new("fetch-crl-other", "ec", TS_EKU, false);
+    *list.lock().unwrap() = (false, None);
+    let (c, e) = fetch_with(&store, &tsa_url, &other.dir.join("ca.pem"));
+    assert_eq!(c, Some(1), "{e}");
+    assert_eq!(gets.load(SeqCst), 0);
+    // a list from before the stamp is no evidence
+    *list.lock().unwrap() = (false, Some("20200101000000Z"));
+    let (c, e) = fetch();
+    assert_eq!(c, Some(1), "{e}");
+    assert!(e.contains("no CRL"), "{e}");
+    assert!(anchors_of(&store, 1).is_empty());
+    // a current list: stored with the token, fetched once
+    *list.lock().unwrap() = (false, None);
+    let before = gets.load(SeqCst);
+    let (c, e) = fetch();
+    assert_eq!(c, Some(0), "{e}");
+    assert_eq!(gets.load(SeqCst) - before, 1);
+    let a = anchors_of(&store, 1);
+    assert_eq!(a[0]["crls"].as_array().map(Vec::len), Some(1), "{a:?}");
+    // the TSA revoked: refused, nothing stored for the new checkpoint
+    ok(LEDGER, &["checkpoint", "--store", &store]);
+    *list.lock().unwrap() = (true, None);
+    let (c, e) = fetch();
+    assert_eq!(c, Some(1), "{e}");
+    assert!(e.contains("revoked"), "{e}");
+    assert!(anchors_of(&store, 2).is_empty());
+    // a certificate naming more than four CRLs is refused, nothing fetched
+    let (l, url) = listen();
+    let five: Vec<String> = (1..=5).map(|i| format!("URI:{url}/{i}.crl")).collect();
+    let eku = format!("{TS_EKU}\ncrlDistributionPoints={}", five.join(","));
+    let many = Arc::new(Tsa::new("fetch-crl-many", "ec", &eku, false));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (t, g) = (many.clone(), asked.clone());
+    serve_on(
+        l,
+        Arc::new(move |m, _, _, body| {
+            if m == "GET" {
+                g.fetch_add(1, SeqCst);
+                return (404, Vec::new());
+            }
+            (200, t.stamp(body, true))
+        }),
+    );
+    let many_store = store_with_checkpoint(&many.dir.join("log"));
+    let (c, e) = fetch_with(&many_store, &format!("{url}/tsa"), &many.dir.join("ca.pem"));
+    assert_eq!(c, Some(1), "{e}");
+    assert!(e.contains("more than 4"), "{e}");
+    assert_eq!(asked.load(SeqCst), 0);
+}
+
+/// The certificate set of a token is not signed: anyone on the path to a
+/// plain-HTTP TSA can add certificates. `--fetch-crls` takes addresses only
+/// from the certificates the token was verified with, so an added one cannot
+/// send `fetch` to an address of its choosing.
+#[test]
+fn fetch_crls_ignores_certificates_off_the_path() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::Arc;
+    let (l, url) = listen();
+    let eku = format!("{TS_EKU}\ncrlDistributionPoints=URI:{url}/ca.crl");
+    let tsa = Arc::new(Tsa::new("fetch-crl-stray", "ec", &eku, false));
+    // a stray self-signed certificate naming another address, sent beside
+    // the root in every token
+    openssl(
+        &tsa.dir,
+        &[
+            "req",
+            "-x509",
+            "-new",
+            "-key",
+            "ca-key.pem",
+            "-subj",
+            "/CN=Stray",
+            "-days",
+            "2",
+            "-addext",
+            &format!("crlDistributionPoints=URI:{url}/stray.crl"),
+            "-out",
+            "stray.pem",
+        ],
+    );
+    let both = fs::read_to_string(tsa.dir.join("ca.pem")).unwrap()
+        + &fs::read_to_string(tsa.dir.join("stray.pem")).unwrap();
+    fs::write(tsa.dir.join("chain.pem"), both).unwrap();
+    let stray = Arc::new(AtomicUsize::new(0));
+    let (t, g) = (tsa.clone(), stray.clone());
+    serve_on(
+        l,
+        Arc::new(move |m, p, _, body| match (m, p) {
+            // made when fetched, after the stamp
+            ("GET", "/ca.crl") => (200, t.crl(false, None).0),
+            ("GET", _) => {
+                g.fetch_add(1, SeqCst);
+                (404, Vec::new())
+            }
+            _ => (200, t.stamp(body, true)),
+        }),
+    );
+    let store = store_with_checkpoint(&tsa.dir.join("log"));
+    let o = run(
+        ANCHOR,
+        &[
+            "fetch",
+            "--store",
+            &store,
+            "--tsa-url",
+            &format!("{url}/tsa"),
+            "--tsa-root",
+            tsa.dir.join("ca.pem").to_str().unwrap(),
+            "--fetch-crls",
+        ],
+        None,
+    );
+    let e = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{e}");
+    assert_eq!(stray.load(SeqCst), 0, "fetched an address off the path");
+    assert_eq!(
+        anchors_of(&store, 1)[0]["crls"].as_array().map(Vec::len),
+        Some(1)
+    );
+}

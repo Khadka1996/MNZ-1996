@@ -1215,8 +1215,9 @@ mnz-anchor pin --tsa-root tsa-root.pem                       # {"roots": [...]} 
 #   [ok  ] timestamp anchor (TSA time 1796570000)
 ```
 
-`mnz-anchor` makes no network connections; the query and reply are files.
-`add` runs next to `mnz-ingest` (it takes only the cosignature lock).
+`request`, `add` and `add-crl` make no network connections; the query and
+reply are files. `fetch` (below) does the round trip itself. Both run next to
+`mnz-ingest` (they take only the cosignature lock).
 
 | Check (all of them, or the token is refused) | |
 |---|---|
@@ -1257,6 +1258,51 @@ its pinned `tsa`).
 | A CRL in the issuer's name with a bad signature, or not a CRL | the token is refused |
 | Another issuer's CRL | says nothing; ignored |
 | A token carrying two certificates for one intermediate | the chain is built once, and every CRL is checked against that one chain |
+
+#### Automatic time-stamping: `mnz-anchor fetch`
+
+`fetch` sends the query for the latest checkpoint (or `--counter N`) to a
+TSA over HTTP, checks the reply under the pinned root and stores it. When
+that checkpoint already has an anchor that verifies under the same root, it
+does nothing and exits 0, so it can run from a timer:
+
+```bash
+mnz-anchor fetch --store log/ --tsa-url http://YOUR-TSA/ --tsa-root tsa-root.pem
+#   checkpoint 7: anchored by TSA at 1796570000
+mnz-anchor fetch --store log/ --tsa-url http://YOUR-TSA/ --tsa-root tsa-root.pem --fetch-crls
+#   checkpoint 8: anchored by TSA at 1796570600, with 1 CRL(s) as revocation evidence
+```
+
+```ini
+# /etc/systemd/system/mnz-anchor.service
+[Service]
+Type=oneshot
+User=mnz
+ExecStart=/usr/local/bin/mnz-anchor fetch --store /var/lib/mnz/log \
+  --tsa-url http://YOUR-TSA/ --tsa-root /etc/mnz/tsa-root.pem --fetch-crls
+
+# /etc/systemd/system/mnz-anchor.timer
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=300
+[Install]
+WantedBy=timers.target
+```
+
+or from cron: `17 * * * * mnz /usr/local/bin/mnz-anchor fetch --store /var/lib/mnz/log --tsa-url http://YOUR-TSA/ --tsa-root /etc/mnz/tsa-root.pem`.
+Make checkpoints on their own schedule (`mnz-ledger checkpoint`); `fetch`
+anchors the newest one there is.
+
+| Case | Result |
+|---|---|
+| The TSA cannot be reached, times out (`--timeout`, default 30 s) or answers other than 200 | exit 2, nothing stored |
+| The reply is not a granted token, or does not verify for this checkpoint under the pinned root | exit 1 `REFUSED`, nothing stored; with `--fetch-crls`, no CRL address in it is fetched |
+| `--fetch-crls` | after the token verifies, the CRLs that its certificates name (CRL distribution points, `http://` only, each address once, at most 4) are fetched, checked, and required: none that counts, or one listing a certificate, refuses the token |
+| An `https://` TSA or CRL address | not supported: RFC 3161 tokens are signed, so plain HTTP is how TSAs are usually reached; use `request`/`add` with your own client for others |
+
+The token, not the connection, is what is trusted: a network attacker can
+stop `fetch` but cannot make it store a token the pinned TSA did not sign
+for this checkpoint.
 
 OCSP is not used; a CRL older than its next update is still read (what
 counts is when it was issued, not whether it is current). A CRL shows only
@@ -1435,7 +1481,8 @@ networks. That is an operational step; the protocol is ready for it.
   witnesses actually compare heads, so run several witnesses, gossip often
   and use a threshold. The proof server reads the whole store per request
   (fine for an MVP log, not for a large one).
-- **Anchors** are requested by hand (no schedule) and trust one TSA each:
+- **Anchors** are requested by `mnz-anchor fetch` on a timer you set up, or
+  by hand; there is no daemon. Each anchor trusts one TSA:
   a TSA that lies about time, or whose key is stolen, can backdate a token.
   Pin more than one TSA you trust, or several anchors over time. A token
   shows the checkpoint existed *by* a time, not that the log's events
