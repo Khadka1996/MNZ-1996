@@ -3421,10 +3421,6 @@ mod tests {
                 let _ = c.shutdown(std::net::Shutdown::Both);
             }
         };
-        let back = || {
-            on.store(true, Ordering::SeqCst);
-            std::thread::sleep(COPY_RETRY + Duration::from_millis(300));
-        };
         let far = rcgen::date_time_ymd(2100, 1, 1);
         let peer = Arc::new(chain_valid_until(far, far).1.remove(0));
         let cfg = IngestConfig {
@@ -3434,6 +3430,25 @@ mod tests {
             ..IngestConfig::default()
         };
         let logged: Arc<Mutex<Vec<String>>> = Arc::default();
+        // the standby is back once the writer has copied to it again (it
+        // tries at most every COPY_RETRY, on its own tick): wait for that,
+        // not for a fixed time, which a slow machine can outlast
+        let back = || {
+            let again = || {
+                let l = logged.lock().unwrap();
+                l.iter().filter(|m| m.contains("copied again")).count()
+            };
+            let before = again();
+            on.store(true, Ordering::SeqCst);
+            let until = Instant::now() + Duration::from_secs(30);
+            while again() == before {
+                assert!(
+                    Instant::now() < until,
+                    "the standby was not copied to again"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
         let (tx, rx) = mpsc::channel();
         let st = Store::open(&primary, true).unwrap();
         let w = {
@@ -3533,8 +3548,11 @@ mod tests {
         assert!(String::from_utf8_lossy(&read(&standby, "events.jsonl")).contains(seq1));
         // what other programs write in the store is copied too
         std::fs::write(primary.join("cosigs.jsonl"), b"{}\n").unwrap();
-        std::thread::sleep(COPY_RETRY * 2);
-        assert_eq!(read(&standby, "cosigs.jsonl"), b"{}\n");
+        let until = Instant::now() + Duration::from_secs(30);
+        while read(&standby, "cosigs.jsonl") != b"{}\n" {
+            assert!(Instant::now() < until, "cosigs.jsonl was not copied");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         // other work on the store (a join): answered once the standby has it
         let wrote = |name: &'static str| {
             on_store(&tx, move |s: &mut Store| {
