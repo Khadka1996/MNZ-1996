@@ -10,16 +10,29 @@ EVIDENCE=/var/lib/mnz-witness/evidence
 case "${SSH_ORIGINAL_COMMAND:-}" in
   size) exec /usr/local/bin/mnz-witness size --dir "$W" ;;
   observe)
-    # evidence is kept here too, not only by the log server it accuses
+    # Evidence is kept here too, not only by the log server it accuses.
     out=$(mktemp)
     trap 'rm -f "$out"' EXIT
     rc=0
     /usr/local/bin/mnz-witness observe --dir "$W" - > "$out" || rc=$?
-    if [ "$rc" = 3 ]; then
-      mkdir -p "$EVIDENCE"
-      f="$EVIDENCE/$(date -u +%Y%m%dT%H%M%SZ)-$$.json"
-      cp "$out" "$f"
-      logger -t mnz-witness -p daemon.alert "THE LOG CONTRADICTED ITSELF: evidence in $f" || true
+    # evidence: exit 3, or anything printed with a failure (the witness prints
+    # evidence first, so a client that stops reading its messages and makes it
+    # fail after that cannot have the evidence dropped)
+    if [ "$rc" = 3 ] || { [ "$rc" != 0 ] && [ -s "$out" ]; }; then
+      rc=3
+      # named by its content (the same evidence again makes no new file), at most 1000
+      f="$EVIDENCE/$(sha256sum < "$out" | cut -c1-64).json"
+      if [ -e "$f" ]; then
+        where="evidence in $f"
+      elif [ "$(ls "$EVIDENCE" 2> /dev/null | wc -l)" -ge 1000 ]; then
+        where="evidence could NOT be saved: $EVIDENCE holds 1000 files already"
+      elif mkdir -p "$EVIDENCE" && cp "$out" "$f.tmp" && mv "$f.tmp" "$f"; then
+        where="evidence in $f"
+      else
+        rm -f "$f.tmp"
+        where="evidence could NOT be saved in $EVIDENCE"
+      fi
+      logger -t mnz-witness -p daemon.alert "THE LOG CONTRADICTED ITSELF: $where" || true
     fi
     cat "$out"
     exit "$rc"

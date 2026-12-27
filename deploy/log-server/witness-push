@@ -31,11 +31,16 @@ if [ "${1:-}" = head ]; then
   on_witness head
   exit
 fi
-if [ ! -s "$STORE/checkpoints.jsonl" ]; then
-  echo "no checkpoint yet: nothing to countersign"
-  exit 0
-fi
 size=$(on_witness size)
+if [ ! -s "$STORE/checkpoints.jsonl" ]; then
+  if [ "$size" = 0 ]; then
+    echo "no checkpoint yet: nothing to countersign"
+    exit 0
+  fi
+  alert log-behind-witness \
+    "THE LOG IS BEHIND ITS WITNESS: it has no checkpoint, and the witness countersigned one of size $size. Emptied, or put back from an early backup: do not write to it (FAILURE-CASES.md)"
+  exit 4
+fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 behind=no
@@ -51,11 +56,18 @@ fi
 rc=0
 on_witness observe < "$tmp/proof.json" > "$tmp/answer.json" || rc=$?
 if [ "$rc" = 3 ]; then
-  mkdir -p "$EVIDENCE"
-  f="$EVIDENCE/$(date -u +%Y%m%dT%H%M%SZ)-$$.json"
-  cp "$tmp/answer.json" "$f"
+  # named by its content: the same evidence again makes no new file
+  f="$EVIDENCE/$(sha256sum < "$tmp/answer.json" | cut -c1-64).json"
+  # copied under another name first: a copy cut short is never taken for it
+  if [ -e "$f" ] || { mkdir -p "$EVIDENCE" && cp "$tmp/answer.json" "$f.tmp" && mv "$f.tmp" "$f"; }; then
+    where="evidence in $f"
+  else
+    rm -f "$f.tmp"
+    where="THE EVIDENCE COULD NOT BE SAVED; it follows here"
+  fi
   alert log-contradicted-itself \
-    "THE WITNESS CAUGHT THE LOG CONTRADICTING ITSELF: evidence in $f (check it anywhere: mnz-witness check-evidence FILE)"
+    "THE WITNESS CAUGHT THE LOG CONTRADICTING ITSELF: $where (check it anywhere: mnz-witness check-evidence FILE)"
+  [ -e "$f" ] || cat "$tmp/answer.json" >&2
   exit 3
 fi
 if [ "$behind" = yes ]; then

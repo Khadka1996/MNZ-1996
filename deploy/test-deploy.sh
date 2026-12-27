@@ -214,6 +214,81 @@ done
 grep -q "THE LOG CONTRADICTED ITSELF" "$D/syslog" || fail "the witness did not log it"
 echo "written to and signed again: exit 3, evidence PROVEN, kept on both sides, alerts"
 
+say "the same evidence again: no second file; evidence that cannot be saved is still told"
+rc=0
+"$D/usr/local/lib/mnz/witness-push" > /dev/null 2> /dev/null || rc=$?
+[ "$rc" = 3 ] || fail "witness-push gave $rc, not 3, the second time"
+for side in "$D/var/lib/mnz/evidence" "$D/var/lib/mnz-witness/evidence"; do
+  [ "$(ls "$side" | wc -l)" = 1 ] || fail "the same evidence was kept twice in $side"
+done
+rm -f "$D"/var/lib/mnz/evidence/* "$D"/var/lib/mnz-witness/evidence/*
+chmod 0500 "$D/var/lib/mnz/evidence" "$D/var/lib/mnz-witness/evidence"
+: > "$D/syslog"
+rc=0
+"$D/usr/local/lib/mnz/witness-push" > /dev/null 2> "$D/push.err" || rc=$?
+chmod 0700 "$D/var/lib/mnz/evidence" "$D/var/lib/mnz-witness/evidence"
+[ "$rc" = 3 ] || { cat "$D/push.err"; fail "witness-push gave $rc, not 3, with nowhere to keep evidence"; }
+grep -q '"kind":"log-contradicted-itself"' "$D/syslog" || fail "no alert when the evidence could not be kept"
+grep -q "COULD NOT BE SAVED" "$D/push.err" || fail "witness-push did not say the evidence was not saved"
+grep -q '"equivocation"' "$D/push.err" || fail "the unsaved evidence did not go to the journal"
+grep -q "could NOT be saved" "$D/syslog" || fail "the witness did not log that it could not keep it"
+echo "kept once; with nowhere to keep it: still exit 3, alerts, the evidence in the journal"
+# a copy cut short (a full disk): not taken for saved evidence, now or later
+mkdir -p "$D/halfcp"
+printf '#!/bin/sh\nhead -c 10 "$1" > "$2"\nexit 1\n' > "$D/halfcp/cp"
+chmod 755 "$D/halfcp/cp"
+rm -f "$D"/var/lib/mnz/evidence/* "$D"/var/lib/mnz-witness/evidence/*
+rc=0
+PATH="$D/halfcp:$PATH" "$D/usr/local/lib/mnz/witness-push" > /dev/null 2> "$D/push.err" || rc=$?
+[ "$rc" = 3 ] || fail "witness-push gave $rc, not 3, when the copy was cut short"
+grep -q "COULD NOT BE SAVED" "$D/push.err" || fail "a copy cut short was taken for saved evidence"
+for side in "$D/var/lib/mnz/evidence" "$D/var/lib/mnz-witness/evidence"; do
+  [ -z "$(ls "$side")" ] || fail "a copy cut short was left in $side"
+done
+"$D/usr/local/lib/mnz/witness-push" > /dev/null 2> /dev/null || true
+for side in "$D/var/lib/mnz/evidence" "$D/var/lib/mnz-witness/evidence"; do
+  "$B/mnz-witness" check-evidence "$side"/*.json | grep -q PROVEN || fail "not saved whole afterwards in $side"
+done
+echo "a copy cut short: nothing left under the evidence's name; saved whole on the next run"
+# the witness's stderr closed by the client: the evidence is still kept and returned
+rm -f "$D"/var/lib/mnz-witness/evidence/*
+"$B/mnz-ledger" prove --store "$D/var/lib/mnz/log" > "$D/newest.json"
+rc=0
+SSH_ORIGINAL_COMMAND=observe "$D/usr/local/lib/mnz/witness-ssh" < "$D/newest.json" > "$D/answer.json" 2>&- || rc=$?
+[ "$rc" = 3 ] || fail "witness-ssh gave $rc, not 3, with its stderr closed"
+grep -q '"equivocation"' "$D/answer.json" || fail "witness-ssh did not return the evidence"
+ls "$D"/var/lib/mnz-witness/evidence/*.json > /dev/null 2>&1 || fail "witness-ssh did not keep the evidence"
+echo "the witness's stderr closed: evidence still kept and returned"
+# a full evidence folder on the witness: nothing more kept, still said
+rm -f "$D"/var/lib/mnz-witness/evidence/*
+(cd "$D/var/lib/mnz-witness/evidence" && seq 1000 | sed 's/$/.json/' | xargs touch)
+: > "$D/syslog"
+rc=0
+SSH_ORIGINAL_COMMAND=observe "$D/usr/local/lib/mnz/witness-ssh" < "$D/newest.json" > /dev/null 2> /dev/null || rc=$?
+[ "$rc" = 3 ] || fail "witness-ssh gave $rc, not 3, with a full evidence folder"
+[ "$(ls "$D/var/lib/mnz-witness/evidence" | wc -l)" = 1000 ] || fail "the evidence folder grew past 1000"
+grep -q "holds 1000 files" "$D/syslog" || fail "the witness did not say its evidence folder is full"
+echo "a full evidence folder: nothing more kept, still exit 3 and logged"
+# a witness that prints evidence and then dies (exit 101): still evidence
+rm -f "$D"/var/lib/mnz-witness/evidence/*
+printf '#!/bin/sh\ncat "%s"\nexit 101\n' "$D/answer.json" > "$D/crashing-witness"
+chmod 755 "$D/crashing-witness"
+sed "s#$B/mnz-witness observe#$D/crashing-witness observe#" "$D/usr/local/lib/mnz/witness-ssh" \
+  > "$D/witness-ssh-crash"
+chmod 755 "$D/witness-ssh-crash"
+rc=0
+SSH_ORIGINAL_COMMAND=observe "$D/witness-ssh-crash" < /dev/null > /dev/null 2> /dev/null || rc=$?
+[ "$rc" = 3 ] || fail "witness-ssh gave $rc, not 3, for evidence printed before a crash"
+ls "$D"/var/lib/mnz-witness/evidence/*.json > /dev/null 2>&1 || fail "evidence printed before a crash was not kept"
+echo "evidence printed before a crash: kept, exit 3"
+
+say "the log's checkpoints emptied after the witness countersigned: behind, not new"
+: > "$D/var/lib/mnz/log/checkpoints.jsonl"
+rc=0
+"$D/usr/local/lib/mnz/witness-push" > /dev/null 2> "$D/push.err" || rc=$?
+[ "$rc" = 4 ] || { cat "$D/push.err"; fail "witness-push gave $rc, not 4, for emptied checkpoints"; }
+echo "exit 4"
+
 say "a unit that fails tells someone"
 sh -c "$(exec_start mnz-notify-failure@.service | sed 's/%i/mnz-witness-push.service/g')"
 grep -q '"unit":"mnz-witness-push.service"' "$D/syslog" || fail "notify-failure did not pass it on"
