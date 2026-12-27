@@ -9,7 +9,12 @@
 //! | `c2sp-witness.json` | the witness name and its Ed25519 and ML-DSA-44 seeds (mode 0600) |
 //! | `c2sp-logs` | the logs it witnesses: their verifier keys, one per line (`#` comments) |
 //! | `c2sp-heads/<origin hash>` | per log, the latest checkpoint it cosigned, with its cosignatures |
+//! | `c2sp-heads/<origin hash>.never-cosigned` | per log added by `c2sp-add-log` and not cosigned yet |
 //! | `c2sp-witness.lock` | held while the witness runs, so two processes never share the state |
+//!
+//! A listed log with neither file is a record lost (a deleted head, or a
+//! log listed by hand): the witness does not start, since cosigning from
+//! nothing could cosign a rewritten log.
 //!
 //! The witness cosigns with both keys: ML-DSA-44, as the spec recommends,
 //! and Ed25519, for clients that do not support ML-DSA yet.
@@ -25,7 +30,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::c2sp::{self, Checkpoint, Cosigner, CosignerKey, MlDsa44Key, Note, Verified, Vkey};
-use crate::fsutil::{atomic_write, create_secret, now_secs, read_secret, Lock};
+use crate::fsutil::{atomic_write, create_secret, now_secs, read_secret, sync_parent, Lock};
 use crate::http1::{self, Endpoint, Request};
 use crate::keys::{new_seed_hex, parse_seed};
 use crate::timed::Timed;
@@ -39,6 +44,12 @@ const KEYS: &str = "c2sp-witness.json";
 const LOGS: &str = "c2sp-logs";
 const HEADS: &str = "c2sp-heads";
 const LOCK: &str = "c2sp-witness.lock";
+const NEW: &str = "never-cosigned";
+
+fn marker(dir: &Path, origin: &str) -> PathBuf {
+    dir.join(HEADS)
+        .join(format!("{}.{NEW}", origin_hash(origin)))
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -152,6 +163,9 @@ impl WitnessDir {
             if file.ends_with(".tmp") {
                 continue; // a write cut off by a crash; the old head stands
             }
+            if file.ends_with(&format!(".{NEW}")) {
+                continue;
+            }
             let note = fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
             let origin = Checkpoint::parse_text(&Note::parse(note.as_bytes())?.text)?.origin;
             if origin_hash(&origin) != file {
@@ -160,6 +174,20 @@ impl WitnessDir {
             witness
                 .restore(&note)
                 .map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+        for origin in witness.origins() {
+            if witness.head(origin).is_none() && !marker(dir, origin).exists() {
+                return Err(format!(
+                    "log {origin}: this witness has no record of what it cosigned for it \
+                     ({HEADS}/{} is missing), and the log was not added as new. It may have \
+                     cosigned this log before, so it does not start: cosigning again from \
+                     nothing could cosign a rewritten log. Put {HEADS}/ back from a backup, or \
+                     make a new witness (mnz-witness c2sp-init in a new folder: a new key). If \
+                     the log was never cosigned (listed in {LOGS} by hand, or added by v0.1.1), \
+                     remove its keys from {LOGS} and add them with mnz-witness c2sp-add-log.",
+                    origin_hash(origin)
+                ));
+            }
         }
         Ok(WitnessDir {
             dir: dir.to_path_buf(),
@@ -174,14 +202,28 @@ impl WitnessDir {
 
     /// Add logs (their verifier keys) to `dir`'s log list. The whole list
     /// is checked first. Refuses while the witness is running (it reads the
-    /// list at start).
+    /// list at start). A log not listed before, with no head, is marked new
+    /// (before the list is written), so the witness may start on it; a key
+    /// added to a listed log marks nothing.
     pub fn add_logs(dir: &Path, keys: &[Vkey]) -> Result<(), String> {
         let _lock =
             Lock::acquire_named(dir, LOCK).map_err(|e| format!("{e} (stop c2sp-serve first)"))?;
         let path = dir.join(LOGS);
         let mut all = read_log_keys(&path)?;
+        let listed: Vec<String> = all.iter().map(|k| k.name.clone()).collect();
         all.extend(keys.iter().cloned());
         TlogWitness::new(KeysFile::cosigners(&dir.join(KEYS))?, all)?;
+        for k in keys {
+            let head = dir.join(HEADS).join(origin_hash(&k.name));
+            if listed.contains(&k.name) || head.exists() {
+                continue;
+            }
+            let m = marker(dir, &k.name);
+            fs::File::create(&m)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| format!("{}: {e}", m.display()))?;
+            sync_parent(&m);
+        }
         let mut text = fs::read_to_string(&path).unwrap_or_default();
         for k in keys {
             text.push_str(&k.encode());
@@ -198,7 +240,18 @@ impl WitnessDir {
             Err(r) => return (r, None),
         };
         let path = self.dir.join(HEADS).join(origin_hash(&a.origin));
-        if let Err(e) = atomic_write(&path, a.head.note.as_bytes(), false) {
+        // no longer new, before the head is written: a crash in between
+        // leaves neither file, and the witness then does not start
+        let m = marker(&self.dir, &a.origin);
+        let unmarked = match fs::remove_file(&m) {
+            Ok(()) => {
+                sync_parent(&m);
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("{}: {e}", m.display())),
+        };
+        if let Err(e) = unmarked.and_then(|()| atomic_write(&path, a.head.note.as_bytes(), false)) {
             return (
                 Reply {
                     status: 500,

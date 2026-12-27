@@ -292,6 +292,7 @@ reference litewitness (`shield/interop/c2sp-interop.sh`).
 | 16 clients racing to be first with the same checkpoint | **Exactly one** cosigned; 15 get 409 |
 | Two growths racing from the same size | **Exactly one** wins; the witness never moves back |
 | Witness state file replaced by an older log checkpoint (rollback of the witness itself) | **Witness refuses to start**: every recorded head must carry its own cosignature |
+| A log's state file deleted, or the whole `c2sp-heads/` folder (bug 63) | **Witness refuses to start**: only a log added by `c2sp-add-log` and never cosigned starts with no record |
 | Second witness process on the same state directory | **Refused** (lock) |
 | Request smuggling shapes: `Transfer-Encoding`, conflicting `Content-Length`, header folding, space before `:`, two `Host` headers, bare LF | **Refused** (501 / 400) |
 | Oversized head (> 8 KiB), too many headers, body > 64 KiB, > 63 proof lines | **Refused** (431 / 413 / 400) |
@@ -458,9 +459,10 @@ What an operator meets when something goes wrong, run with the real programs (`t
 | A host's agent state lost | **Said, with how to enrol again**; re-enrolment after `revoke-host` works |
 | A witness's `state.json` lost | **Rebuilt from its history**: a contradicting checkpoint is still convicted (bug 62) |
 | A witness's `history.jsonl` lost, or emptied | **Refuses to start**: it could no longer tell a rewritten log; only a witness that never countersigned starts with no record (bug 62) |
+| A C2SP witness's file for a log lost, or a log listed by hand | **Refuses to start**, the same way (bug 63) |
 | A log, witness and agent made by the v0.1.1 release programs | **Read, checked and extended** by this build; the v0.1.1 witness accepts the new checkpoint |
 | A real proof file cut short, or with bytes after it | **Not verified**, no crash |
-| A check that is dropped or loosened | **Caught**: 19 mutants caught |
+| A check that is dropped or loosened | **Caught**: 28 mutants caught (19, and 9 for bug 63) |
 
 ## 3. Bugs found and fixed
 
@@ -530,6 +532,7 @@ Every fix ships with a regression test, so it cannot silently come back.
 | 60 | Medium | **`fetch` with CRLs could pass over missing or bad evidence:** found after the first push of `fetch`. A plain `fetch` had stored an anchor without CRLs; a later `fetch --fetch-crls` or `--crl` saw it, said "already anchored" and exited 0, so no evidence was stored, and a given CRL that revokes the TSA went unchecked. With CRLs asked for, an anchor now counts only if it verifies with them, required | Automated security review of the pushed commit, then a test | Fixed |
 | 61 | Medium | **`mnz-verify trust` refused the safer pin after a key rotation:** before release, it refused a rotated log's current keys and told the auditor to pin the first keys instead. KEY-MANAGEMENT.md advises the opposite for an auditor without witnesses (re-pin, so a stolen retired key cannot show a rival chain). The current keys are now accepted, and a policy without witnesses comes with a warning of what it cannot catch | Automated security review of the pushed commit, then a test | Fixed |
 | 62 | Medium | **A witness that lost `state.json` countersigned a rewritten log:** found while writing the failure-case tests. With its state file gone, a witness took any checkpoint as its first, even one contradicting a checkpoint in its own `history.jsonl`; with both gone, likewise, so its key went on a rewritten log. The state is now rebuilt from the history, and a witness whose history is missing refuses to start and says why. The first fix still let a witness with an emptied history start from nothing (found by an automated review of that commit): `init` now leaves a `never-countersigned` file, removed before the first countersignature is written or released, and without it a witness with no record does not start (`a_witness_that_lost_its_state_file_still_knows_what_it_countersigned`, `a_witness_that_lost_its_record_refuses_to_countersign`, `a_witness_whose_history_was_emptied_refuses_to_countersign`; 7 mutants caught) | Failure-case tests; automated review |
+| 63 | Medium | **The C2SP witness forgot a log whose state file was deleted:** found with bug 62. `mnz-witness c2sp-serve` keeps one file per log in `c2sp-heads/`; without it, the log was taken as new, and a rewritten tree from size 0 would have been cosigned. `c2sp-add-log` now leaves a `.never-cosigned` file for a log it adds (not for a new key of a listed log), removed before the first cosignature is written; a listed log with neither file stops the witness at start, with what to do (`a_witness_that_lost_a_logs_head_refuses_to_start`, `a_log_listed_by_hand_must_be_added_with_c2sp_add_log`, `a_new_key_for_a_cosigned_log_does_not_make_the_log_new`, `the_first_cosignature_waits_until_the_log_is_no_longer_marked_new`; 9 mutants caught). A log added by v0.1.1 and never cosigned must be added again | Failure-case tests |
 
 ## 4. OWASP-style API checklist (shieldfy/API-Security-Checklist)
 
@@ -565,11 +568,6 @@ today. It is adopted as the acceptance checklist for the ingest API
   log-key rotation, CRL only (no OCSP), one standby promoted by hand). A compromised host *before* events reach the log, colluding
   insiders, and kernel-level attackers are outside what the ledger alone can
   stop (THREAT-MODEL.md, "Residual loopholes").
-- **The C2SP witness forgets a log whose head file is deleted** (open,
-  found with bug 62): `mnz-witness c2sp-serve` keeps one file per log in
-  `heads/`; without it, the log is taken as new, and a rewritten tree from
-  size 0 would be cosigned. Keep the witness folder backed up, and let no one
-  else write to it.
 - Known, reviewed: duplicate crate versions (two RustCrypto generations, from
   `fips204` 0.5). Not vulnerabilities; tracked in `deny.toml`.
 

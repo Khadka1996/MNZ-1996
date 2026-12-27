@@ -1487,8 +1487,12 @@ mnz-verify c2sp cosigned --vkey LOG-VKEY ... --vkey WITNESS-VKEY ... --quorum 2 
   requires.
 - **Restarts:** on start every recorded head must verify under the log's
   keys and carry the witness's own cosignature, so a state file swapped
-  for an older checkpoint (a rollback) stops the witness. One process per
-  directory (lock file).
+  for an older checkpoint (a rollback) stops the witness. So does a listed
+  log with no head: only a log added by `c2sp-add-log` and not cosigned yet
+  (it leaves `c2sp-heads/<origin hash>.never-cosigned`, removed before the
+  first cosignature is written) starts with none. A log written into
+  `c2sp-logs` by hand, or added by v0.1.1 and never cosigned, must be taken
+  out and added with `c2sp-add-log`. One process per directory (lock file).
 - **Client:** `c2sp-witness` sends `old 0`. On a 409 it proves
   consistency from the size the witness holds and sends again. It refuses
   if the witness holds a larger tree. Every key in `--witness-vkeys` must

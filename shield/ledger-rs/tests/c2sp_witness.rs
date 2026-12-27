@@ -754,3 +754,154 @@ fn the_witness_serves_and_the_log_submits_over_tls() {
     );
     let _ = fs::remove_dir_all(&d);
 }
+
+/// `c2sp-serve` on `d/w` must refuse to start: its message.
+fn refused_to_start(d: &Path) -> String {
+    let mut child = Command::new(WITNESS)
+        .args([
+            "c2sp-serve",
+            "--dir",
+            d.join("w").to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = String::new();
+    BufReader::new(child.stderr.take().unwrap())
+        .read_line(&mut err)
+        .unwrap();
+    if err.contains("://") {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("the witness started: {err}");
+    }
+    assert_eq!(child.wait().unwrap().code(), Some(2), "{err}");
+    err
+}
+
+fn heads(d: &Path) -> PathBuf {
+    d.join("w/c2sp-heads")
+}
+
+#[test]
+fn a_witness_that_lost_a_logs_head_refuses_to_start() {
+    let d = tmp("lost-head");
+    witness_dir(&d);
+    {
+        let srv = Server::start(&d, "");
+        assert_eq!(srv.add(0, vec![], &signed(6)).status, 200);
+    }
+    let head = heads(&d).join(origin_hash(ORIGIN));
+    let kept = fs::read(&head).unwrap();
+    fs::remove_file(&head).unwrap();
+    // it would take the log as new and cosign a rewritten tree from size 0
+    let err = refused_to_start(&d);
+    assert!(err.contains(ORIGIN), "{err}");
+    assert!(err.contains("no record"), "{err}");
+    assert!(err.contains("c2sp-init"), "{err}");
+    // the whole folder of heads gone: the same
+    fs::remove_dir_all(heads(&d)).unwrap();
+    fs::create_dir(heads(&d)).unwrap();
+    assert!(refused_to_start(&d).contains("no record"));
+    // the head put back from a backup: it starts again, and knows size 6
+    fs::write(&head, kept).unwrap();
+    let srv = Server::start(&d, "");
+    assert_eq!(srv.add(0, vec![], &signed(6)).body, b"6\n");
+}
+
+#[test]
+fn a_log_listed_by_hand_must_be_added_with_c2sp_add_log() {
+    let d = tmp("by-hand");
+    let w = d.join("w");
+    ok(
+        WITNESS,
+        &[
+            "c2sp-init",
+            "--dir",
+            w.to_str().unwrap(),
+            "--name",
+            "w.example/h",
+        ],
+    );
+    let list = w.join("c2sp-logs");
+    let empty = fs::read_to_string(&list).unwrap();
+    let mut text = empty.clone();
+    for k in log().vkeys() {
+        text.push_str(&k.encode());
+        text.push('\n');
+    }
+    // as a witness made by v0.1.1 holds a log it never cosigned, too
+    fs::write(&list, &text).unwrap();
+    let err = refused_to_start(&d);
+    assert!(err.contains("c2sp-add-log"), "{err}");
+    fs::write(&list, &empty).unwrap();
+    let mut args = vec!["c2sp-add-log", "--dir", w.to_str().unwrap()];
+    let lk: Vec<String> = log().vkeys().iter().map(Vkey::encode).collect();
+    args.extend(lk.iter().map(String::as_str));
+    ok(WITNESS, &args);
+    let srv = Server::start(&d, "");
+    assert_eq!(srv.add(0, vec![], &signed(6)).status, 200);
+}
+
+#[test]
+fn a_new_key_for_a_cosigned_log_does_not_make_the_log_new() {
+    let d = tmp("new-key");
+    let w = d.join("w");
+    let w = w.to_str().unwrap();
+    ok(WITNESS, &["c2sp-init", "--dir", w, "--name", "w.example/k"]);
+    let [ed, ml] = log().vkeys();
+    ok(WITNESS, &["c2sp-add-log", "--dir", w, &ed.encode()]);
+    {
+        let srv = Server::start(&d, "");
+        assert_eq!(srv.add(0, vec![], &signed(6)).status, 200);
+    }
+    // the head lost first, then a key added: the log is not new
+    let head = heads(&d).join(origin_hash(ORIGIN));
+    let kept = fs::read(&head).unwrap();
+    fs::remove_file(&head).unwrap();
+    ok(WITNESS, &["c2sp-add-log", "--dir", w, &ml.encode()]);
+    assert!(refused_to_start(&d).contains("no record"));
+    // taken off the list by hand and added again while its head is there:
+    // not new either
+    fs::write(&head, &kept).unwrap();
+    let list = d.join("w/c2sp-logs");
+    let text = fs::read_to_string(&list).unwrap();
+    let bare: String = text
+        .lines()
+        .filter(|l| l.starts_with('#'))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    fs::write(&list, bare).unwrap();
+    ok(
+        WITNESS,
+        &["c2sp-add-log", "--dir", w, &ed.encode(), &ml.encode()],
+    );
+    fs::remove_file(&head).unwrap();
+    assert!(refused_to_start(&d).contains("no record"));
+}
+
+#[test]
+fn the_first_cosignature_waits_until_the_log_is_no_longer_marked_new() {
+    let d = tmp("marker");
+    witness_dir(&d);
+    // a marker that cannot be removed: nothing is cosigned or recorded
+    let marker = heads(&d).join(format!("{}.never-cosigned", origin_hash(ORIGIN)));
+    assert!(marker.exists());
+    fs::remove_file(&marker).unwrap();
+    fs::create_dir_all(marker.join("stuck")).unwrap();
+    let srv = Server::start(&d, "");
+    assert_eq!(srv.add(0, vec![], &signed(6)).status, 500);
+    assert!(!heads(&d).join(origin_hash(ORIGIN)).exists());
+    drop(srv);
+    // the marker gone after the first cosignature
+    fs::remove_dir_all(&marker).unwrap();
+    fs::write(&marker, b"").unwrap();
+    let srv = Server::start(&d, "");
+    assert_eq!(srv.add(0, vec![], &signed(6)).status, 200);
+    assert!(!marker.exists());
+    assert!(heads(&d).join(origin_hash(ORIGIN)).exists());
+}

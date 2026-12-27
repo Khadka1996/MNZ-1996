@@ -21,7 +21,8 @@
 //!     or HTTPS (TLS 1.3, no client certificates) with --tls-*. Every
 //!     response is a signature clients verify; TLS keeps the traffic
 //!     private and stops it being changed or cut on the way. State in
-//!     DIR/c2sp-heads, written before each response.
+//!     DIR/c2sp-heads, written before each response. A listed log with no
+//!     record there, not added as new by c2sp-add-log, stops it at start.
 //!
 //! With `--pkcs11-*` the witness key is generated inside a PKCS#11 token; the
 //! PIN comes from `MNZ_PKCS11_PIN_FILE` (mode 0600) or `MNZ_PKCS11_PIN`.

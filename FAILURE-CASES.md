@@ -93,6 +93,8 @@ so it is never rebuilt from nothing.
 |---|---|---|---|
 | A witness loses `state.json` | It takes its last checkpoint from `history.jsonl`, and still convicts a log that contradicts it (before bug 62 was fixed, it took any checkpoint as its first) | Nothing | `tests/failure_cases.rs`: `a_witness_that_lost_its_state_file_still_knows_what_it_countersigned` |
 | A witness loses `history.jsonl`, or it is emptied | It refuses to start: "this witness has lost its record of what it countersigned". Only a witness that never countersigned starts with no record (`init` leaves a `never-countersigned` file, removed before the first countersignature) | Put its folder back from a backup. If that is gone, make a new witness (a new key) and give auditors its key | `tests/failure_cases.rs`: `a_witness_that_lost_its_record_refuses_to_countersign`, `a_witness_whose_history_was_emptied_refuses_to_countersign` |
+| A C2SP witness (`mnz-witness c2sp-serve`) loses a log's file in `c2sp-heads/`, or the whole folder | It refuses to start: "this witness has no record of what it cosigned for it". Only a log added with `c2sp-add-log` and not cosigned yet starts with no record (it leaves a `.never-cosigned` file, removed before the first cosignature is written); a key added to a listed log does not make it new | Put `c2sp-heads/` back from a backup. If that is gone, make a new witness (`c2sp-init` in a new folder: a new key) | `tests/c2sp_witness.rs`: `a_witness_that_lost_a_logs_head_refuses_to_start`, `a_new_key_for_a_cosigned_log_does_not_make_the_log_new`, `the_first_cosignature_waits_until_the_log_is_no_longer_marked_new` |
+| A log is written into `c2sp-logs` by hand, or was added by v0.1.1 and never cosigned | The C2SP witness refuses to start, as above | If the log was never cosigned: take its keys out of `c2sp-logs` and add them with `mnz-witness c2sp-add-log` | `tests/c2sp_witness.rs`: `a_log_listed_by_hand_must_be_added_with_c2sp_add_log` |
 
 ## Certificates and hosts revoked
 
@@ -116,10 +118,6 @@ so it is never rebuilt from nothing.
 
 ## Gaps: not handled, or not tested
 
-- **The C2SP witness** (`mnz-witness c2sp-serve`) keeps one file per log in
-  `heads/`. If one is deleted, it takes that log as new, and would cosign a
-  rewritten tree from size 0. Not fixed yet: keep its folder backed up, and
-  let no one else write to it.
 - **Opening a store with an older version** (a downgrade) is not tested.
 - **Filesystem snapshots** (LVM, btrfs, ZFS) take every file at one moment,
   like a stopped copy; this is not tested.
