@@ -18,8 +18,9 @@ case "${SSH_ORIGINAL_COMMAND:-}" in
     trap 'rm -f "$out" "$err"' EXIT
     rc=0
     /usr/local/bin/mnz-witness observe --dir "$W" - > "$out" 2> "$err" || rc=$?
-    # evidence is what check-evidence proves, whatever the exit status said
-    if [ "$rc" != 0 ] && /usr/local/bin/mnz-witness check-evidence "$out" > /dev/null 2>&1; then
+    # evidence: what the witness itself calls evidence (exit 3), or, after any
+    # other failure, what check-evidence proves
+    if [ "$rc" = 3 ] || { [ "$rc" != 0 ] && /usr/local/bin/mnz-witness check-evidence "$out" > /dev/null 2>&1; }; then
       rc=3
       # named by its content (the same evidence again makes no new file), at most 1000
       f="$EVIDENCE/$(sha256sum < "$out" | cut -c1-64).json"
@@ -34,6 +35,9 @@ case "${SSH_ORIGINAL_COMMAND:-}" in
         where="evidence could NOT be saved in $EVIDENCE"
       fi
       logger -t mnz-witness -p daemon.alert "THE LOG CONTRADICTED ITSELF: $where" || true
+    elif [ "$rc" != 0 ] && [ -s "$out" ]; then
+      logger -t mnz-witness -p daemon.warning \
+        "observe failed (exit $rc) after printing something that is not evidence" || true
     fi
     cat "$out"
     cat "$err" >&2 || true

@@ -303,7 +303,17 @@ rc=0
 SSH_ORIGINAL_COMMAND=observe "$D/witness-ssh-crash" < /dev/null > /dev/null 2> /dev/null || rc=$?
 [ "$rc" = 101 ] || fail "witness-ssh gave $rc, not 101, for a crash after a countersignature"
 [ -z "$(ls "$D/var/lib/mnz-witness/evidence")" ] || fail "something that is not evidence was kept as evidence"
-echo "a crash after something else: passed on as a failure, nothing kept"
+grep -q "not evidence" "$D/syslog" || fail "the witness did not log the output it could not prove"
+echo "a crash after something else: passed on as a failure, nothing kept, logged"
+# the witness itself says 3, with output check-evidence cannot prove: kept and logged all the same
+: > "$D/syslog"
+printf '#!/bin/sh\necho "{\\"unproven\\": true}"\nexit 3\n' > "$D/crashing-witness"
+rc=0
+SSH_ORIGINAL_COMMAND=observe "$D/witness-ssh-crash" < /dev/null > /dev/null 2> /dev/null || rc=$?
+[ "$rc" = 3 ] || fail "witness-ssh gave $rc, not 3, when the witness said 3"
+ls "$D"/var/lib/mnz-witness/evidence/*.json > /dev/null 2>&1 || fail "what the witness called evidence was not kept"
+grep -q "THE LOG CONTRADICTED ITSELF" "$D/syslog" || fail "what the witness called evidence was not logged"
+echo "the witness's own exit 3: kept and logged, proven or not"
 
 say "the log's checkpoints emptied after the witness countersigned: behind, not new"
 : > "$D/var/lib/mnz/log/checkpoints.jsonl"
