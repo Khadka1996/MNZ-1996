@@ -7,14 +7,25 @@
 #   witness-push head    print the witness's latest signed head (after a restore)
 #
 # Exit 3: THE WITNESS CAUGHT THE LOG CONTRADICTING ITSELF. The evidence is
-# kept in /var/lib/mnz/evidence/. Install as /usr/local/lib/mnz/witness-push.
+# kept in /var/lib/mnz/evidence/ (and on the witness).
+# Exit 4: THE LOG IS BEHIND ITS WITNESS (restored from a backup, or rolled
+# back). Both are also passed to /usr/local/lib/mnz/notify.
+# Install as /usr/local/lib/mnz/witness-push.
 set -eu
 WITNESS=mnz-witness@witness.example
 KEY=/var/lib/mnz/.ssh/witness
 STORE=/var/lib/mnz/log
 EVIDENCE=/var/lib/mnz/evidence
 
-on_witness() { ssh -i "$KEY" -o BatchMode=yes "$WITNESS" "$1"; }
+on_witness() {
+  ssh -i "$KEY" -o BatchMode=yes -o ConnectTimeout=15 \
+    -o ServerAliveInterval=15 -o ServerAliveCountMax=3 "$WITNESS" "$1"
+}
+alert() { # KIND MESSAGE: to whoever notify reaches; said here as well
+  echo "$2" >&2
+  printf '{"alert":"raised","kind":"%s","message":"%s"}\n' "$1" "$2" \
+    | /usr/local/lib/mnz/notify || echo "witness-push: the alert could not be passed on" >&2
+}
 
 if [ "${1:-}" = head ]; then
   on_witness head
@@ -27,18 +38,32 @@ fi
 size=$(on_witness size)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-/usr/local/bin/mnz-ledger prove --store "$STORE" --from-size "$size" > "$tmp/proof.json"
+behind=no
+if ! /usr/local/bin/mnz-ledger prove --store "$STORE" --from-size "$size" \
+  > "$tmp/proof.json" 2> "$tmp/prove.err"; then
+  grep -q "is larger than the checkpoint" "$tmp/prove.err" || { cat "$tmp/prove.err" >&2; exit 1; }
+  # this log's newest checkpoint is smaller than one the witness countersigned:
+  # rolled back, or restored from a backup. Show it to the witness all the same:
+  # if it was signed again since, the witness proves it.
+  behind=yes
+  /usr/local/bin/mnz-ledger prove --store "$STORE" > "$tmp/proof.json"
+fi
 rc=0
 on_witness observe < "$tmp/proof.json" > "$tmp/answer.json" || rc=$?
+if [ "$rc" = 3 ]; then
+  mkdir -p "$EVIDENCE"
+  f="$EVIDENCE/$(date -u +%Y%m%dT%H%M%SZ)-$$.json"
+  cp "$tmp/answer.json" "$f"
+  alert log-contradicted-itself \
+    "THE WITNESS CAUGHT THE LOG CONTRADICTING ITSELF: evidence in $f (check it anywhere: mnz-witness check-evidence FILE)"
+  exit 3
+fi
+if [ "$behind" = yes ]; then
+  alert log-behind-witness \
+    "THE LOG IS BEHIND ITS WITNESS: its newest checkpoint is older than one the witness countersigned (size $size). Restored from a backup, or rolled back: do not write to it (FAILURE-CASES.md)"
+  exit 4
+fi
 case $rc in
   0) /usr/local/bin/mnz-ledger add-cosig --store "$STORE" "$tmp/answer.json" ;;
-  3)
-    mkdir -p "$EVIDENCE"
-    f="$EVIDENCE/$(date -u +%Y%m%dT%H%M%SZ).json"
-    cp "$tmp/answer.json" "$f"
-    echo "THE WITNESS CAUGHT THE LOG CONTRADICTING ITSELF: evidence in $f" >&2
-    echo "check it anywhere with: mnz-witness check-evidence $f" >&2
-    exit 3
-    ;;
   *) exit "$rc" ;;
 esac

@@ -1,0 +1,8 @@
+#!/bin/sh
+# Run by mnz-notify-failure@.service when a unit fails (OnFailure=): passes
+# an alert naming it to /usr/local/lib/mnz/notify.
+# Install as /usr/local/lib/mnz/notify-failure (mode 0755).
+set -eu
+unit=$(printf '%s' "${1:-unknown}" | tr -cd 'A-Za-z0-9@._-')
+printf '{"alert":"raised","kind":"unit-failed","unit":"%s","message":"%s failed: journalctl -u %s"}\n' \
+  "$unit" "$unit" "$unit" | /usr/local/lib/mnz/notify

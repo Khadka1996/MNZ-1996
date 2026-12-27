@@ -1,13 +1,29 @@
 #!/bin/sh
 # On the witness machine: the only thing the log server's ssh key may run
 # (a forced command, see authorized_keys.example). It allows three commands,
-# with fixed arguments, and nothing else. Install as
+# with fixed arguments, and nothing else. Evidence the witness finds is kept
+# in /var/lib/mnz-witness/evidence/ and sent to the system log. Install as
 # /usr/local/lib/mnz/witness-ssh (mode 0755).
 set -eu
 W=/var/lib/mnz-witness/w
+EVIDENCE=/var/lib/mnz-witness/evidence
 case "${SSH_ORIGINAL_COMMAND:-}" in
   size) exec /usr/local/bin/mnz-witness size --dir "$W" ;;
-  observe) exec /usr/local/bin/mnz-witness observe --dir "$W" - ;;
+  observe)
+    # evidence is kept here too, not only by the log server it accuses
+    out=$(mktemp)
+    trap 'rm -f "$out"' EXIT
+    rc=0
+    /usr/local/bin/mnz-witness observe --dir "$W" - > "$out" || rc=$?
+    if [ "$rc" = 3 ]; then
+      mkdir -p "$EVIDENCE"
+      f="$EVIDENCE/$(date -u +%Y%m%dT%H%M%SZ)-$$.json"
+      cp "$out" "$f"
+      logger -t mnz-witness -p daemon.alert "THE LOG CONTRADICTED ITSELF: evidence in $f" || true
+    fi
+    cat "$out"
+    exit "$rc"
+    ;;
   head) exec /usr/local/bin/mnz-witness head --dir "$W" ;;
   *)
     echo "witness-ssh: allowed: size, observe, head" >&2

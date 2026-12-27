@@ -41,10 +41,11 @@ install_file() { # SRC DEST
       "$1" > "$2"
   chmod --reference="$1" "$2"
 }
-for f in notify witness-push; do install_file "$HERE/log-server/$f" "$D/usr/local/lib/mnz/$f"; done
+for f in notify notify-failure witness-push; do install_file "$HERE/log-server/$f" "$D/usr/local/lib/mnz/$f"; done
 install_file "$HERE/witness/witness-ssh" "$D/usr/local/lib/mnz/witness-ssh"
 for u in log-server/mnz-ingest.service log-server/mnz-alerts.service \
          log-server/mnz-witness-push.service log-server/mnz-witness-push.timer \
+         log-server/mnz-notify-failure@.service \
          host/mnz-agent.service; do
   install_file "$HERE/$u" "$D/units/$(basename "$u")"
 done
@@ -72,7 +73,9 @@ SSH_ORIGINAL_COMMAND=\$last exec "$D/usr/local/lib/mnz/witness-ssh"
 EOF
 cat > "$D/fakebin/logger" <<EOF
 #!/bin/sh
-cat >> "$D/syslog"
+# the message from the arguments, or else from stdin
+while [ \$# -gt 0 ]; do case \$1 in -t|-p) shift 2 ;; *) break ;; esac; done
+if [ \$# -gt 0 ]; then echo "\$*" >> "$D/syslog"; else cat >> "$D/syslog"; fi
 EOF
 chmod 755 "$D/fakebin/ssh" "$D/fakebin/logger"
 export PATH="$D/fakebin:$PATH"
@@ -138,21 +141,16 @@ grep -q '"size_seen":[1-9]' "$D/var/lib/mnz/alerts.json" 2> /dev/null \
   || { cat "$D/alerts.log"; fail "mnz-ledger alerts did not look at the log"; }
 echo "alerts: watching the log, and notify passes an alert on"
 
-say "a witness that catches the log contradicting itself: evidence kept, exit 3"
-cp "$D/fakebin/ssh" "$D/real-ssh"
-cat > "$D/fakebin/ssh" <<EOF
-#!/bin/sh
-for a; do last=\$a; done
-if [ "\$last" = observe ]; then echo '{"evidence":"stand-in"}'; exit 3; fi
-exec "$D/real-ssh" "\$@"
-EOF
-rc=0
-"$D/usr/local/lib/mnz/witness-push" 2> "$D/push.err" || rc=$?
-[ "$rc" = 3 ] || fail "witness-push gave $rc, not 3, on evidence"
-grep -q "CAUGHT THE LOG" "$D/push.err" || fail "witness-push did not say so"
-grep -q stand-in "$D"/var/lib/mnz/evidence/*.json || fail "the evidence was not kept"
-cp "$D/real-ssh" "$D/fakebin/ssh"
-echo "exit 3, said loudly, evidence kept in /var/lib/mnz/evidence/"
+say "INSTALL 9 (weekly): a backup of the stopped log; the hosts send meanwhile"
+kill -- "-${PIDS[0]}"
+while pgrep -f "$D/bin/mnz-ingest" > /dev/null; do sleep 0.1; done
+cp -a "$D/var/lib/mnz/log" "$D/backup"
+printf 'sshd: Accepted publickey for carol (while the log was stopped)\n' >> "$D/auth.log"
+start_unit mnz-ingest.service "$D/ingest2.log"
+for _ in $(seq 100); do grep -q "while the log was stopped" "$D/var/lib/mnz/log/events.jsonl" && break; sleep 0.2; done
+grep -q "while the log was stopped" "$D/var/lib/mnz/log/events.jsonl" \
+  || { cat "$D/agent.log" "$D/ingest2.log"; fail "the event sent while the log was stopped did not arrive"; }
+echo "backed up; the event sent meanwhile arrived after the restart"
 
 say "INSTALL 8: the checks"
 "$B/mnz-ledger" verify-store --store "$D/var/lib/mnz/log" 2>&1 | tail -1 | grep -q "STORE OK" \
@@ -163,7 +161,7 @@ say "INSTALL 8: the checks"
   | grep -q "as countersigned by the witness" || fail "verify-store --witness-head"
 echo "the store verifies, also against the witness's head"
 
-say "INSTALL 9: a host off for too long joins again (revoke, new token, empty folder)"
+say "INSTALL 9 (before expiry): a host off for too long joins again (revoke, new token, empty folder)"
 kill -- "-${PIDS[1]}"
 "$B/mnz-ledger" revoke-host --store "$D/var/lib/mnz/log" --tenant acme --host web-1 \
   --reason "certificate expired" 2> /dev/null
@@ -179,5 +177,49 @@ for _ in $(seq 100); do grep -q "after the rejoin" "$D/var/lib/mnz/log/events.js
 grep -q "after the rejoin" "$D/var/lib/mnz/log/events.jsonl" \
   || { cat "$D/agent2.log"; fail "the host's events after joining again did not arrive"; }
 echo "joined again; its events arrive"
+
+"$B/mnz-ledger" checkpoint --store "$D/var/lib/mnz/log" > /dev/null
+"$D/usr/local/lib/mnz/witness-push" > /dev/null
+echo "the witness countersigned a newer checkpoint than the backup holds"
+
+say "INSTALL 9 (when something happens): the backup restored; the witness tells"
+for p in "${PIDS[@]}"; do kill -- "-$p" 2> /dev/null || true; done
+while pgrep -f "$D/bin/mnz-ingest" > /dev/null; do sleep 0.1; done
+rm -rf "$D/var/lib/mnz/log"
+cp -a "$D/backup" "$D/var/lib/mnz/log"
+: > "$D/syslog"
+rc=0
+"$D/usr/local/lib/mnz/witness-push" > /dev/null 2> "$D/push.err" || rc=$?
+[ "$rc" = 4 ] || { cat "$D/push.err"; fail "witness-push gave $rc, not 4, for a log behind its witness"; }
+grep -q "BEHIND ITS WITNESS" "$D/push.err" || fail "witness-push did not say the log is behind"
+grep -q '"kind":"log-behind-witness"' "$D/syslog" || fail "no alert for a log behind its witness"
+echo "restored, not written to: exit 4, and an alert"
+# written to and signed again, up to a checkpoint number the witness holds:
+# what an insider rewriting the log would do (a number the witness never saw
+# proves nothing yet; the log is then only "behind", as above)
+counter() { grep -o '"counter":[0-9]*' | tail -1 | cut -d: -f2; }
+held=$("$B/mnz-witness" head --dir "$D/var/lib/mnz-witness/w" | counter)
+while [ "$(counter < "$D/var/lib/mnz/log/checkpoints.jsonl")" -lt "$held" ]; do
+  echo '{"id":"rewritten","type":"t","payload":{}}' | "$B/mnz-ledger" append --store "$D/var/lib/mnz/log" 2> /dev/null
+  "$B/mnz-ledger" checkpoint --store "$D/var/lib/mnz/log" > /dev/null
+done
+rc=0
+"$D/usr/local/lib/mnz/witness-push" > /dev/null 2> "$D/push.err" || rc=$?
+[ "$rc" = 3 ] || { cat "$D/push.err"; fail "witness-push gave $rc, not 3, for a rewritten log"; }
+grep -q "CAUGHT THE LOG" "$D/push.err" || fail "witness-push did not say so"
+grep -q '"kind":"log-contradicted-itself"' "$D/syslog" || fail "no alert for the evidence"
+for side in "$D/var/lib/mnz/evidence" "$D/var/lib/mnz-witness/evidence"; do
+  "$B/mnz-witness" check-evidence "$side"/*.json | grep -q PROVEN || fail "no proven evidence in $side"
+done
+grep -q "THE LOG CONTRADICTED ITSELF" "$D/syslog" || fail "the witness did not log it"
+echo "written to and signed again: exit 3, evidence PROVEN, kept on both sides, alerts"
+
+say "a unit that fails tells someone"
+sh -c "$(exec_start mnz-notify-failure@.service | sed 's/%i/mnz-witness-push.service/g')"
+grep -q '"unit":"mnz-witness-push.service"' "$D/syslog" || fail "notify-failure did not pass it on"
+for u in mnz-ingest.service mnz-alerts.service mnz-witness-push.service; do
+  grep -q "^OnFailure=mnz-notify-failure@%n.service" "$D/units/$u" || fail "$u does not call notify-failure"
+done
+echo "notify-failure passes it on"
 
 say "the example configuration works as INSTALL.md describes"

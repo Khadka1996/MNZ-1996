@@ -4,6 +4,7 @@
 [Unit]
 Description=MNZ-1996 alerts
 After=mnz-ingest.service
+OnFailure=mnz-notify-failure@%n.service
 
 [Service]
 User=mnz

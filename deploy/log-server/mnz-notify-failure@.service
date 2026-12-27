@@ -1,0 +1,10 @@
+# Tells someone that a unit failed: the units here name it in OnFailure=.
+# Install as /etc/systemd/system/mnz-notify-failure@.service.
+[Unit]
+Description=MNZ-1996: alert that %i failed
+
+[Service]
+Type=oneshot
+User=mnz
+Group=mnz
+ExecStart=/usr/local/lib/mnz/notify-failure %i

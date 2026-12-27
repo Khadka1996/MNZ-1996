@@ -23,6 +23,7 @@ not instead of it.
 |---|---|---|
 | `log-server/mnz-ingest.service` | `/etc/systemd/system/` | log server |
 | `log-server/mnz-alerts.service`, `log-server/notify` | `/etc/systemd/system/`, `/usr/local/lib/mnz/` | log server |
+| `log-server/mnz-notify-failure@.service`, `log-server/notify-failure` | `/etc/systemd/system/`, `/usr/local/lib/mnz/` | log server |
 | `log-server/mnz-witness-push.service`, `.timer`, `log-server/witness-push` | `/etc/systemd/system/`, `/usr/local/lib/mnz/` | log server |
 | `witness/witness-ssh`, `witness/authorized_keys.example` | `/usr/local/lib/mnz/`, `/var/lib/mnz-witness/.ssh/authorized_keys` | witness |
 | `host/mnz-agent.service` | `/etc/systemd/system/` | each host |
@@ -107,6 +108,9 @@ take no more events ([FAILURE-CASES.md](FAILURE-CASES.md)).
 
 ```bash
 sudo -u mnz mnz-ledger pubkey --store /var/lib/mnz/log   # "first_key_id": the witness needs it
+# how you hear of trouble (edit notify to mail or page you; step 7), and of a unit that fails
+sudo install -D -m 0755 deploy/log-server/notify deploy/log-server/notify-failure -t /usr/local/lib/mnz/
+sudo install -m 0644 deploy/log-server/mnz-notify-failure@.service /etc/systemd/system/
 sudo install -m 0644 deploy/log-server/mnz-ingest.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now mnz-ingest
 journalctl -u mnz-ingest     # "listening on 0.0.0.0:7443", "hosts join on 0.0.0.0:7445"
@@ -152,8 +156,13 @@ sudo systemctl daemon-reload && sudo systemctl enable --now mnz-witness-push.tim
 ```
 
 If the witness ever catches the log contradicting itself, `witness-push`
-stops with exit status 3 and keeps the evidence in `/var/lib/mnz/evidence/`.
-Anyone can check that evidence with `mnz-witness check-evidence FILE`.
+stops with exit status 3, keeps the evidence in `/var/lib/mnz/evidence/`
+and sends an alert. The witness keeps its own copy in
+`/var/lib/mnz-witness/evidence/` and writes to its system log, so the
+evidence does not rest with the log server alone. Anyone can check it with
+`mnz-witness check-evidence FILE`. If the log's newest checkpoint is older
+than one the witness countersigned (a backup put back, or a rollback),
+`witness-push` stops with exit status 4 and sends an alert.
 
 ## 6. Each host
 
@@ -185,14 +194,16 @@ certificate (it lasts a day) on its own.
 ## 7. Alerts
 
 ```bash
-sudo install -D -m 0755 deploy/log-server/notify /usr/local/lib/mnz/notify   # edit it to mail or page you
+sudoedit /usr/local/lib/mnz/notify        # mail or page you, instead of the system log
 sudo install -m 0644 deploy/log-server/mnz-alerts.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now mnz-alerts
 ```
 
 You hear when a host has been quiet for 5 minutes, when events went missing
 before they were stored, when the disk is nearly full, and when the log looks
-rolled back. Until you edit `notify`, alerts go to the system log
+rolled back. You also hear when the witness finds evidence or the log falls
+behind it, and when `mnz-ingest`, `mnz-alerts` or the witness timer fails.
+Until you edit `notify`, alerts go to the system log
 (`journalctl -t mnz-alert`).
 
 ## 8. Check that it works
@@ -217,9 +228,10 @@ them, see [TRY-IT.md](TRY-IT.md) and the `mnz-verify` section of the
 
 - [ ] `systemctl --failed` on the log server, the witness and each host shows nothing.
 - [ ] Alerts were read (`journalctl -t mnz-alert`, or wherever `notify` sends them).
-- [ ] `/var/lib/mnz/evidence/` is empty. If not, stop: the log contradicted
-      itself. Keep the file, check it with `mnz-witness check-evidence`, and
-      do not trust the log until you know why.
+- [ ] `/var/lib/mnz/evidence/` (and `/var/lib/mnz-witness/evidence/` on the
+      witness) is empty. If not, stop: the log contradicted itself. Keep the
+      file, check it with `mnz-witness check-evidence`, and do not trust the log
+      until you know why.
 
 **Every week**
 

@@ -5,6 +5,7 @@
 Description=MNZ-1996 log server (mnz-ingest)
 After=network-online.target
 Wants=network-online.target
+OnFailure=mnz-notify-failure@%n.service
 
 [Service]
 User=mnz

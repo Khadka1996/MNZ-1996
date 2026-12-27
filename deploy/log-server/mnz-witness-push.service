@@ -2,9 +2,11 @@
 [Unit]
 Description=MNZ-1996: have the newest checkpoint countersigned by the witness
 After=mnz-ingest.service
+OnFailure=mnz-notify-failure@%n.service
 
 [Service]
 Type=oneshot
+TimeoutStartSec=4min
 User=mnz
 Group=mnz
 UMask=0077
