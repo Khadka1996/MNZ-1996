@@ -160,6 +160,21 @@ say "INSTALL 8: the checks"
 "$B/mnz-ledger" verify-store --store "$D/var/lib/mnz/log" --witness-head "$D/head.json" 2>&1 \
   | grep -q "as countersigned by the witness" || fail "verify-store --witness-head"
 echo "the store verifies, also against the witness's head"
+# the client stops reading the witness's messages (a broken pipe): a
+# countersignature is still a countersignature, not evidence
+"$B/mnz-ledger" prove --store "$D/var/lib/mnz/log" \
+  --from-size "$(ssh mnz-witness@witness.example size)" > "$D/again.json"
+rc=0
+python3 -c 'import os, subprocess, sys
+r, w = os.pipe(); os.close(r)
+with open(sys.argv[2]) as i, open(sys.argv[3], "w") as o:
+    sys.exit(subprocess.run([sys.argv[1]], stdin=i, stdout=o, stderr=w,
+        env=dict(os.environ, SSH_ORIGINAL_COMMAND="observe")).returncode)' \
+  "$D/usr/local/lib/mnz/witness-ssh" "$D/again.json" "$D/again-answer.json" || rc=$?
+[ "$rc" = 0 ] || fail "witness-ssh gave $rc, not 0, when its messages could not be read"
+grep -q '"cosignature"' "$D/again-answer.json" || fail "no countersignature when its messages could not be read"
+[ -z "$(ls "$D/var/lib/mnz-witness/evidence" 2> /dev/null)" ] || fail "a countersignature was kept as evidence"
+echo "the witness's messages unread: still a countersignature, nothing kept as evidence"
 
 say "INSTALL 9 (before expiry): a host off for too long joins again (revoke, new token, empty folder)"
 kill -- "-${PIDS[1]}"
@@ -281,6 +296,14 @@ SSH_ORIGINAL_COMMAND=observe "$D/witness-ssh-crash" < /dev/null > /dev/null 2> /
 [ "$rc" = 3 ] || fail "witness-ssh gave $rc, not 3, for evidence printed before a crash"
 ls "$D"/var/lib/mnz-witness/evidence/*.json > /dev/null 2>&1 || fail "evidence printed before a crash was not kept"
 echo "evidence printed before a crash: kept, exit 3"
+# a crash after printing something that is not evidence: not kept, not called evidence
+rm -f "$D"/var/lib/mnz-witness/evidence/*
+printf '#!/bin/sh\ncat "%s"\nexit 101\n' "$D/again-answer.json" > "$D/crashing-witness"
+rc=0
+SSH_ORIGINAL_COMMAND=observe "$D/witness-ssh-crash" < /dev/null > /dev/null 2> /dev/null || rc=$?
+[ "$rc" = 101 ] || fail "witness-ssh gave $rc, not 101, for a crash after a countersignature"
+[ -z "$(ls "$D/var/lib/mnz-witness/evidence")" ] || fail "something that is not evidence was kept as evidence"
+echo "a crash after something else: passed on as a failure, nothing kept"
 
 say "the log's checkpoints emptied after the witness countersigned: behind, not new"
 : > "$D/var/lib/mnz/log/checkpoints.jsonl"
