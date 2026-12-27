@@ -204,6 +204,9 @@ jobs:
         working-directory: shield/ledger-rs
         run: ./try-it.sh --no-pause
 
+      - name: Example configuration (INSTALL.md steps, deploy/ units and scripts as written)
+        run: ./deploy/test-deploy.sh
+
       - name: Network benchmark, small (every event stored once, with and without a standby)
         working-directory: shield/ledger-rs
         run: |

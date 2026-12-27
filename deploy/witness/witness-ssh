@@ -1,0 +1,16 @@
+#!/bin/sh
+# On the witness machine: the only thing the log server's ssh key may run
+# (a forced command, see authorized_keys.example). It allows three commands,
+# with fixed arguments, and nothing else. Install as
+# /usr/local/lib/mnz/witness-ssh (mode 0755).
+set -eu
+W=/var/lib/mnz-witness/w
+case "${SSH_ORIGINAL_COMMAND:-}" in
+  size) exec /usr/local/bin/mnz-witness size --dir "$W" ;;
+  observe) exec /usr/local/bin/mnz-witness observe --dir "$W" - ;;
+  head) exec /usr/local/bin/mnz-witness head --dir "$W" ;;
+  *)
+    echo "witness-ssh: allowed: size, observe, head" >&2
+    exit 2
+    ;;
+esac

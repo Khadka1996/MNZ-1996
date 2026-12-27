@@ -1,0 +1,23 @@
+# Watches the log: hosts gone quiet, events missing, a nearly full disk, a
+# log rolled back. Each alert goes to /usr/local/lib/mnz/notify (edit it to
+# mail or page someone). Install as /etc/systemd/system/mnz-alerts.service.
+[Unit]
+Description=MNZ-1996 alerts
+After=mnz-ingest.service
+
+[Service]
+User=mnz
+Group=mnz
+UMask=0077
+ExecStart=/usr/local/bin/mnz-ledger alerts --store /var/lib/mnz/log \
+  --state /var/lib/mnz/alerts.json --exec /usr/local/lib/mnz/notify --every 60
+Restart=on-failure
+RestartSec=30
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/mnz
+
+[Install]
+WantedBy=multi-user.target

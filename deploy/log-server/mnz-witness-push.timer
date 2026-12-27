@@ -1,0 +1,11 @@
+# Install as /etc/systemd/system/mnz-witness-push.timer, then
+#   systemctl enable --now mnz-witness-push.timer
+[Unit]
+Description=MNZ-1996: witness countersignature every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target

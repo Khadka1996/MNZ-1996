@@ -1,0 +1,7 @@
+#!/bin/sh
+# Called by mnz-ledger alerts with one alert (a JSON line) on stdin. Exit 0
+# once it is passed on; anything else and it is tried again later.
+# This one puts it in the system log; replace the line below to mail or page
+# someone, for example:  mail -s "MNZ-1996 alert" ops@example.org
+# Install as /usr/local/lib/mnz/notify (mode 0755).
+exec logger -t mnz-alert -p daemon.alert

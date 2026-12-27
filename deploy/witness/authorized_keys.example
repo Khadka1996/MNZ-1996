@@ -1,0 +1,5 @@
+# /var/lib/mnz-witness/.ssh/authorized_keys on the witness machine: the log
+# server's public key (/var/lib/mnz/.ssh/witness.pub there), on one line,
+# after these options. `restrict` turns off forwarding, terminals and the rest;
+# `command=` runs witness-ssh whatever the log server asks for.
+command="/usr/local/lib/mnz/witness-ssh",restrict ssh-ed25519 AAAA...REPLACE-WITH-THE-LOG-SERVER-KEY mnz@ledger

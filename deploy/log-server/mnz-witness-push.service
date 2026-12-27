@@ -1,0 +1,16 @@
+# Install as /etc/systemd/system/mnz-witness-push.service, with the timer.
+[Unit]
+Description=MNZ-1996: have the newest checkpoint countersigned by the witness
+After=mnz-ingest.service
+
+[Service]
+Type=oneshot
+User=mnz
+Group=mnz
+UMask=0077
+ExecStart=/usr/local/lib/mnz/witness-push
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/mnz

@@ -1,0 +1,26 @@
+# The log server: takes events from hosts over mutual TLS, stores them,
+# signs a checkpoint every 1000 events or 60 s, and lets new hosts join with
+# a one-time token. Install as /etc/systemd/system/mnz-ingest.service.
+[Unit]
+Description=MNZ-1996 log server (mnz-ingest)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=mnz
+Group=mnz
+UMask=0077
+ExecStart=/usr/local/bin/mnz-ingest serve --store /var/lib/mnz/log \
+  --listen 0.0.0.0:7443 --join-listen 0.0.0.0:7445 \
+  --ca /etc/mnz/pki/ca.pem --cert /etc/mnz/pki/server.pem --key /etc/mnz/pki/server-key.pem \
+  --issuer-cert /etc/mnz/pki/issuer.pem --issuer-key /etc/mnz/pki/issuer-key.pem
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/mnz
+
+[Install]
+WantedBy=multi-user.target

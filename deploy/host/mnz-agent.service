@@ -1,0 +1,27 @@
+# On each host: reads the systemd journal, signs every entry, and sends it to
+# the log server over mutual TLS (renewing its certificate on the way).
+# Install as /etc/systemd/system/mnz-agent.service after `mnz-agent join`.
+[Unit]
+Description=MNZ-1996 agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=mnz-agent
+Group=mnz-agent
+SupplementaryGroups=systemd-journal
+UMask=0077
+ExecStart=/bin/sh -c '/usr/local/bin/mnz-agent run --state /var/lib/mnz-agent/agent.json \
+  --journal --follow --heartbeat 60 \
+  | /usr/local/bin/mnz-send --connect ledger.example:7443 --server-name ledger.example \
+  --ca /var/lib/mnz-agent/ca.pem --cert /var/lib/mnz-agent/client.pem --key /var/lib/mnz-agent/client.pem'
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/mnz-agent
+
+[Install]
+WantedBy=multi-user.target

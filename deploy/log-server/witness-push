@@ -1,0 +1,44 @@
+#!/bin/sh
+# Has the newest checkpoint countersigned by the witness, over ssh, and keeps
+# the cosignature in the log. The ssh key can run only size, observe and head
+# on the witness (see witness/authorized_keys.example).
+#
+#   witness-push         countersign the newest checkpoint (the timer runs this)
+#   witness-push head    print the witness's latest signed head (after a restore)
+#
+# Exit 3: THE WITNESS CAUGHT THE LOG CONTRADICTING ITSELF. The evidence is
+# kept in /var/lib/mnz/evidence/. Install as /usr/local/lib/mnz/witness-push.
+set -eu
+WITNESS=mnz-witness@witness.example
+KEY=/var/lib/mnz/.ssh/witness
+STORE=/var/lib/mnz/log
+EVIDENCE=/var/lib/mnz/evidence
+
+on_witness() { ssh -i "$KEY" -o BatchMode=yes "$WITNESS" "$1"; }
+
+if [ "${1:-}" = head ]; then
+  on_witness head
+  exit
+fi
+if [ ! -s "$STORE/checkpoints.jsonl" ]; then
+  echo "no checkpoint yet: nothing to countersign"
+  exit 0
+fi
+size=$(on_witness size)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+/usr/local/bin/mnz-ledger prove --store "$STORE" --from-size "$size" > "$tmp/proof.json"
+rc=0
+on_witness observe < "$tmp/proof.json" > "$tmp/answer.json" || rc=$?
+case $rc in
+  0) /usr/local/bin/mnz-ledger add-cosig --store "$STORE" "$tmp/answer.json" ;;
+  3)
+    mkdir -p "$EVIDENCE"
+    f="$EVIDENCE/$(date -u +%Y%m%dT%H%M%SZ).json"
+    cp "$tmp/answer.json" "$f"
+    echo "THE WITNESS CAUGHT THE LOG CONTRADICTING ITSELF: evidence in $f" >&2
+    echo "check it anywhere with: mnz-witness check-evidence $f" >&2
+    exit 3
+    ;;
+  *) exit "$rc" ;;
+esac

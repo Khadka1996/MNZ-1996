@@ -407,7 +407,8 @@ default); build the crypto core without it via `--no-default-features`.
 
 Three small programs turn the library into a working pipeline. The whole
 flow, including two attacks, runs in [`demo-pipeline.sh`](demo-pipeline.sh)
-(CI runs it on every push).
+(CI runs it on every push). To install them on real machines, with systemd
+units, see [INSTALL.md](../../INSTALL.md).
 
 ```bash
 mnz-ledger init --store log/                         # keys.json (secret, mode 0600), public.json

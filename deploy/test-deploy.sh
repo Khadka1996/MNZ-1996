@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# Runs the example configuration in this folder, and the steps of INSTALL.md,
+# on one machine: the files are copied into a temporary folder with their
+# paths moved there, and each unit's ExecStart is run as written. Only these
+# differ from a real install:
+#   - paths (/usr/local, /var/lib, /etc) point into the temporary folder;
+#   - ports are free ones on 127.0.0.1, and --connect goes to 127.0.0.1;
+#   - the agent reads a file (--file) instead of the journal (--journal);
+#   - `ssh` is a stand-in that does what sshd does with the forced command;
+#   - `logger` is a stand-in that writes to a file.
+# CI runs it on every push.
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+LEDGER="$HERE/../shield/ledger-rs"
+(cd "$LEDGER" && cargo build --release --quiet --locked)
+D="$(mktemp -d)"
+# the programs, through a path without spaces (ExecStart lines are not quoted)
+ln -s "$LEDGER/target/release" "$D/bin"
+B="$D/bin"
+PIDS=()
+# each unit runs in its own process group, stopped whole at the end
+trap 'for p in "${PIDS[@]}"; do kill -- "-$p" 2>/dev/null || true; done; rm -rf "$D"' EXIT
+say() { printf '\n== %s\n' "$*"; }
+fail() { echo "FAIL: $*" >&2; exit 1; }
+free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
+P_EVENTS=$(free_port)
+P_JOIN=$(free_port)
+
+# --- the example files, "installed" under $D --------------------------------
+install_file() { # SRC DEST
+  mkdir -p "$(dirname "$2")"
+  # each path once (through a placeholder, so no path is moved twice)
+  sed -e "s#/usr/local/bin#@BIN@#g; s#/usr/local/lib/mnz#@LIB@#g" \
+      -e "s#/var/lib/mnz-agent#@AGENT@#g; s#/var/lib/mnz-witness#@WITNESS@#g" \
+      -e "s#/var/lib/mnz#@SERVER@#g; s#/etc/mnz#@ETC@#g" \
+      -e "s#@BIN@#$B#g; s#@LIB@#$D/usr/local/lib/mnz#g; s#@AGENT@#$D/var/lib/mnz-agent#g" \
+      -e "s#@WITNESS@#$D/var/lib/mnz-witness#g; s#@SERVER@#$D/var/lib/mnz#g; s#@ETC@#$D/etc/mnz#g" \
+      -e "s#0.0.0.0:7443#127.0.0.1:$P_EVENTS#; s#0.0.0.0:7445#127.0.0.1:$P_JOIN#" \
+      -e "s#--connect ledger.example:7443#--connect 127.0.0.1:$P_EVENTS#" \
+      -e "s#--journal #--file $D/auth.log #" \
+      "$1" > "$2"
+  chmod --reference="$1" "$2"
+}
+for f in notify witness-push; do install_file "$HERE/log-server/$f" "$D/usr/local/lib/mnz/$f"; done
+install_file "$HERE/witness/witness-ssh" "$D/usr/local/lib/mnz/witness-ssh"
+for u in log-server/mnz-ingest.service log-server/mnz-alerts.service \
+         log-server/mnz-witness-push.service log-server/mnz-witness-push.timer \
+         host/mnz-agent.service; do
+  install_file "$HERE/$u" "$D/units/$(basename "$u")"
+done
+if command -v systemd-analyze > /dev/null; then
+  bad=$(cd "$D/units" && systemd-analyze verify mnz-*.service mnz-*.timer 2>&1 | grep 'mnz-' || true)
+  [ -z "$bad" ] || { echo "$bad"; fail "systemd-analyze verify"; }
+  echo "systemd-analyze verify: the units are well formed"
+fi
+# a unit's ExecStart, its continuation lines joined
+exec_start() {
+  awk '/^ExecStart=/{on=1; sub(/^ExecStart=/,"")} on{ if (sub(/\\$/,"")) {printf "%s", $0} else {print; exit} }' "$D/units/$1"
+}
+start_unit() { # UNIT LOG: run its ExecStart in the background
+  setsid sh -c "$(exec_start "$1")" > "$2" 2>&1 < /dev/null &
+  PIDS+=($!)
+}
+
+# stand-ins
+mkdir -p "$D/fakebin"
+cat > "$D/fakebin/ssh" <<EOF
+#!/bin/sh
+# what sshd does for a key with command="...": run it, with what was asked
+for a; do last=\$a; done
+SSH_ORIGINAL_COMMAND=\$last exec "$D/usr/local/lib/mnz/witness-ssh"
+EOF
+cat > "$D/fakebin/logger" <<EOF
+#!/bin/sh
+cat >> "$D/syslog"
+EOF
+chmod 755 "$D/fakebin/ssh" "$D/fakebin/logger"
+export PATH="$D/fakebin:$PATH"
+
+say "INSTALL 3: the CA, offline (dev-certs.sh), and what the log server gets from it"
+"$LEDGER/dev-certs.sh" "$D/offline-ca" ca
+"$LEDGER/dev-certs.sh" "$D/offline-ca" server ledger.example
+"$LEDGER/dev-certs.sh" "$D/offline-ca" intermediate
+install -d -m 0750 "$D/etc/mnz" "$D/etc/mnz/pki"
+(cd "$D/offline-ca" && install -m 0640 ca.pem server.pem issuer.pem "$D/etc/mnz/pki/" \
+  && install -m 0600 server-key.pem issuer-key.pem "$D/etc/mnz/pki/")
+
+say "INSTALL 4: the log server"
+install -d -m 0700 "$D/var/lib/mnz"
+"$B/mnz-ledger" init --store "$D/var/lib/mnz/log" > /dev/null
+KEY_ID=$("$B/mnz-ledger" pubkey --store "$D/var/lib/mnz/log" \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["first_key_id"])')
+start_unit mnz-ingest.service "$D/ingest.log"
+for _ in $(seq 100); do grep -q "hosts join on" "$D/ingest.log" 2>/dev/null && break; sleep 0.1; done
+grep -q "hosts join on" "$D/ingest.log" || { cat "$D/ingest.log"; fail "mnz-ingest did not start"; }
+
+say "INSTALL 5: the witness, and the log server's key that may only run size, observe, head"
+"$B/mnz-witness" init --dir "$D/var/lib/mnz-witness/w" --log-key-id "$KEY_ID" 2> /dev/null > /dev/null
+[ "$(ssh mnz-witness@witness.example size)" = 0 ] || fail "the witness's size over ssh"
+# a command that would succeed, and print, if it ran
+out=$(SSH_ORIGINAL_COMMAND="echo RAN" "$D/usr/local/lib/mnz/witness-ssh" 2> /dev/null) && rc=0 || rc=$?
+if [ "$rc" = 0 ] || [ -n "$out" ]; then
+  fail "the forced command ran something other than size, observe, head"
+fi
+echo "ssh: size works, anything else is refused"
+# nothing to countersign yet: the timer's run is quiet
+"$D/usr/local/lib/mnz/witness-push" | grep -q "no checkpoint yet" || fail "witness-push on an empty log"
+
+say "INSTALL 6: a host joins with a one-time token, and its agent starts"
+TOKEN=$("$B/mnz-ledger" join-token --store "$D/var/lib/mnz/log" --tenant acme --host web-1 \
+  --ca "$D/etc/mnz/pki/ca.pem" 2> /dev/null)
+install -d -m 0700 "$D/var/lib/mnz-agent"
+printf '%s\n' "$TOKEN" | "$B/mnz-agent" join --token - --connect "127.0.0.1:$P_JOIN" \
+  --server-name ledger.example --dir "$D/var/lib/mnz-agent"
+printf 'sshd: Accepted publickey for alice\nsudo: alice : COMMAND=/bin/ls\n' > "$D/auth.log"
+start_unit mnz-agent.service "$D/agent.log"
+for _ in $(seq 100); do
+  n=$(grep '"host_id":"web-1"' "$D/var/lib/mnz/log/events.jsonl" 2>/dev/null | grep -c '"type":"log.line"' || true)
+  [ "${n:-0}" -ge 2 ] && break
+  sleep 0.2
+done
+[ "${n:-0}" -ge 2 ] || { cat "$D/agent.log" "$D/ingest.log"; fail "the host's events did not arrive"; }
+printf 'sshd: Failed password for root\n' >> "$D/auth.log"
+echo "the host's events are stored"
+
+say "INSTALL 7: alerts, and the witness timer"
+start_unit mnz-alerts.service "$D/alerts.log"
+"$B/mnz-ledger" checkpoint --store "$D/var/lib/mnz/log" > /dev/null
+sh -c "$(exec_start mnz-witness-push.service)"
+sh -c "$(exec_start mnz-witness-push.service)"   # again, nothing new: still fine
+grep -q '"witness_key"' "$D/var/lib/mnz/log/cosigs.jsonl" || fail "no cosignature stored"
+echo "the witness countersigned the newest checkpoint"
+echo '{"alert":"seen","kind":"test","message":"a test alert"}' | "$D/usr/local/lib/mnz/notify"
+grep -q "a test alert" "$D/syslog" || fail "notify did not pass the alert on"
+kill -0 "${PIDS[2]}" 2> /dev/null || { cat "$D/alerts.log"; fail "mnz-ledger alerts stopped"; }
+for _ in $(seq 50); do grep -q '"size_seen":[1-9]' "$D/var/lib/mnz/alerts.json" 2> /dev/null && break; sleep 0.2; done
+grep -q '"size_seen":[1-9]' "$D/var/lib/mnz/alerts.json" 2> /dev/null \
+  || { cat "$D/alerts.log"; fail "mnz-ledger alerts did not look at the log"; }
+echo "alerts: watching the log, and notify passes an alert on"
+
+say "a witness that catches the log contradicting itself: evidence kept, exit 3"
+cp "$D/fakebin/ssh" "$D/real-ssh"
+cat > "$D/fakebin/ssh" <<EOF
+#!/bin/sh
+for a; do last=\$a; done
+if [ "\$last" = observe ]; then echo '{"evidence":"stand-in"}'; exit 3; fi
+exec "$D/real-ssh" "\$@"
+EOF
+rc=0
+"$D/usr/local/lib/mnz/witness-push" 2> "$D/push.err" || rc=$?
+[ "$rc" = 3 ] || fail "witness-push gave $rc, not 3, on evidence"
+grep -q "CAUGHT THE LOG" "$D/push.err" || fail "witness-push did not say so"
+grep -q stand-in "$D"/var/lib/mnz/evidence/*.json || fail "the evidence was not kept"
+cp "$D/real-ssh" "$D/fakebin/ssh"
+echo "exit 3, said loudly, evidence kept in /var/lib/mnz/evidence/"
+
+say "INSTALL 8: the checks"
+"$B/mnz-ledger" verify-store --store "$D/var/lib/mnz/log" 2>&1 | tail -1 | grep -q "STORE OK" \
+  || fail "verify-store"
+"$B/mnz-ledger" silence --store "$D/var/lib/mnz/log" --max-silence 300 > /dev/null || fail "silence"
+"$D/usr/local/lib/mnz/witness-push" head > "$D/head.json"
+"$B/mnz-ledger" verify-store --store "$D/var/lib/mnz/log" --witness-head "$D/head.json" 2>&1 \
+  | grep -q "as countersigned by the witness" || fail "verify-store --witness-head"
+echo "the store verifies, also against the witness's head"
+
+say "INSTALL 9: a host off for too long joins again (revoke, new token, empty folder)"
+kill -- "-${PIDS[1]}"
+"$B/mnz-ledger" revoke-host --store "$D/var/lib/mnz/log" --tenant acme --host web-1 \
+  --reason "certificate expired" 2> /dev/null
+mv "$D/var/lib/mnz-agent" "$D/old-agent"
+install -d -m 0700 "$D/var/lib/mnz-agent"
+"$B/mnz-ledger" join-token --store "$D/var/lib/mnz/log" --tenant acme --host web-1 \
+  --ca "$D/etc/mnz/pki/ca.pem" 2> /dev/null \
+  | "$B/mnz-agent" join --token - --connect "127.0.0.1:$P_JOIN" \
+    --server-name ledger.example --dir "$D/var/lib/mnz-agent" 2> /dev/null
+printf 'sshd: Accepted publickey for bob (after the rejoin)\n' >> "$D/auth.log"
+start_unit mnz-agent.service "$D/agent2.log"
+for _ in $(seq 100); do grep -q "after the rejoin" "$D/var/lib/mnz/log/events.jsonl" && break; sleep 0.2; done
+grep -q "after the rejoin" "$D/var/lib/mnz/log/events.jsonl" \
+  || { cat "$D/agent2.log"; fail "the host's events after joining again did not arrive"; }
+echo "joined again; its events arrive"
+
+say "the example configuration works as INSTALL.md describes"

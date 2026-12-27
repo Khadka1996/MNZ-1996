@@ -14,6 +14,8 @@ Test files are under `shield/ledger-rs/`.
 
 ## Installing and upgrading
 
+How to install, and what to check each day and week: [INSTALL.md](INSTALL.md).
+
 | Case | What happens | What you do | Test |
 |---|---|---|---|
 | `init` on a store or agent that exists | Refused; nothing is overwritten | Nothing: the existing keys are kept | `tests/tools.rs`: `operational_safety_checks` |
