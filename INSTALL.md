@@ -9,6 +9,9 @@ This guide sets up a small deployment for a pilot:
 - optionally, a **standby**: a live copy of the log on a second machine,
   which takes over if the log server is lost (step 10).
 
+On Debian 12 and Ubuntu 23.04 or newer, `.deb` packages do much of this for
+you: [INSTALL-DEB.md](INSTALL-DEB.md).
+
 The example files it uses are in [`deploy/`](deploy/). On each push, CI
 installs them by this guide on five machines that run systemd (containers),
 running its command blocks as written, and takes over with the standby

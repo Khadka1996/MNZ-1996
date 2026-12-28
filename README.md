@@ -200,6 +200,7 @@ snapshot) with no server and no network.
 | [SECURITY.md](SECURITY.md) | Disclosure policy & cryptanalysis bounty |
 | [TRY-IT.md](TRY-IT.md) | A five-minute guided walk-through: events logged, witnessed, verified offline; an edit and a rewrite caught |
 | [INSTALL.md](INSTALL.md) | Installing a pilot: a log server, hosts, one witness, alerts; systemd units in [`deploy/`](deploy/) (run by CI) and an operator checklist |
+| [INSTALL-DEB.md](INSTALL-DEB.md) | The same pilot from `.deb` packages (Debian 12, Ubuntu 23.04 or newer): less to do by hand, upgrades and removal (run by CI) |
 | [FAILURE-CASES.md](FAILURE-CASES.md) | When something goes wrong (a full disk, a lost server or key, a restored backup, a damaged file): what is kept, what is refused, what to do, and the test for each |
 | [AUDIT.md](AUDIT.md) | For auditors and witness operators: claims, attack surface, where to look first, how to reproduce |
 | [crypto/docs/COMPONENTS.md](crypto/docs/COMPONENTS.md) | Sig, Words, Honey, PoW briefs |

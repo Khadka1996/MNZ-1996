@@ -1,7 +1,8 @@
 # The log server: takes events from hosts over mutual TLS, stores them,
 # signs a checkpoint every 1000 events or 60 s, and lets new hosts join with
-# a one-time token. Install as /etc/systemd/system/mnz-ingest.service.
+# a one-time token.
 # With a standby (INSTALL.md, step 10), /etc/mnz/ingest.env says where it is.
+# Install as /etc/systemd/system/mnz-ingest.service.
 [Unit]
 Description=MNZ-1996 log server (mnz-ingest)
 After=network-online.target

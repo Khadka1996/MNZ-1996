@@ -12,7 +12,8 @@
 # back). Both are also passed to /usr/local/lib/mnz/notify.
 # Install as /usr/local/lib/mnz/witness-push.
 set -eu
-WITNESS=mnz-witness@witness.example
+WITNESS=mnz-witness@witness.example   # here, or in /etc/mnz/witness.env, which wins
+if [ -r /etc/mnz/witness.env ]; then . /etc/mnz/witness.env; fi
 KEY=/var/lib/mnz/.ssh/witness
 STORE=/var/lib/mnz/log
 EVIDENCE=/var/lib/mnz/evidence

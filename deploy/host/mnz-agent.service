@@ -11,9 +11,12 @@ User=mnz-agent
 Group=mnz-agent
 SupplementaryGroups=systemd-journal
 UMask=0077
+# the log server's name: here, or in /etc/mnz/agent.env, which wins
+Environment=MNZ_LOG_SERVER=ledger.example
+EnvironmentFile=-/etc/mnz/agent.env
 ExecStart=/bin/sh -c '/usr/local/bin/mnz-agent run --state /var/lib/mnz-agent/agent.json \
   --journal --follow --heartbeat 60 \
-  | /usr/local/bin/mnz-send --connect ledger.example:7443 --server-name ledger.example \
+  | /usr/local/bin/mnz-send --connect ${MNZ_LOG_SERVER}:7443 --server-name ${MNZ_LOG_SERVER} \
   --ca /var/lib/mnz-agent/ca.pem --cert /var/lib/mnz-agent/client.pem --key /var/lib/mnz-agent/client.pem'
 Restart=always
 RestartSec=5

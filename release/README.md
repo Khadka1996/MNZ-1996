@@ -53,6 +53,19 @@ the published file. It carries the same signed provenance as the binaries (as do
 `SBOM.SHA256SUMS`, kept apart from `SHA256SUMS` (binaries only) so that
 `check-reproducible.sh` keeps comparing exactly the binaries.
 
+## The .deb packages
+
+[`build-deb.sh`](build-deb.sh) makes four packages from the binaries and the
+files in [`deploy/`](../deploy/): `mnz1996-server`, `mnz1996-witness`,
+`mnz1996-agent` and `mnz1996-verify` ([INSTALL-DEB.md](../INSTALL-DEB.md)).
+`build-dist.sh` runs it in the same pinned image, without network, with the
+commit's time and one `xz` thread, so the packages are the same bytes on
+every machine too. Their checksums are in `DEB.SHA256SUMS`; when that file
+is beside `SHA256SUMS`, `check-reproducible.sh` compares both. They carry the
+same signed provenance. Releases built before 2026-12-29 have no packages.
+The packages are not signed with an apt key and there is no apt repository:
+check them by their checksums or provenance.
+
 ## How the build is made reproducible
 
 [`build-dist.sh`](build-dist.sh):

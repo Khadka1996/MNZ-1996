@@ -480,6 +480,22 @@ What an operator meets when something goes wrong, run with the real programs (`t
 
 Found while writing it: step 10 did not say that the standby's first ssh contact with the witness prints the size the witness countersigned last, not 0 as in step 5. The guide now says so.
 
+### 2s. The .deb packages
+
+[INSTALL-DEB.md](INSTALL-DEB.md), followed on the same five machines as in 2r (`PACKAGES=1 deploy/test-systemd.sh`, run on Debian 12, Ubuntu 24.04 and Ubuntu 26.04; CI runs it on every push, on Ubuntu). The machines get the packages and no source, and names other than the guide's examples, so the settings in `/etc/mnz` must work.
+
+| Case | Outcome |
+|---|---|
+| Straight after installation | **Nothing runs**; the folders for keys and data are closed to other users |
+| The whole of 2r, from the packages: joining, alerts, the witness, a backup, the standby's takeover | **Works**, as by hand |
+| An upgrade | Edited files and keys **kept**; running units restarted, a stopped one **left stopped**; events go on |
+| Removal, then purge | Units stopped and disabled; **every file of the log, its keys and the certificates unchanged**; installed again, the log verifies |
+| Programs or units left from an installation by hand, which would hide the packaged ones | **A warning** at installation |
+| Two builds of the packages from the same programs | **The same bytes** |
+| A mistake in a package, a unit or a script | **Caught**: 16 of 16 mutants |
+
+Debian's `lintian` reports no errors; its warnings are missing manual pages, `systemctl` called from the packages' scripts, and changelogs that close no Debian bug.
+
 ## 3. Bugs found and fixed
 
 Every fix ships with a regression test, so it cannot silently come back.
@@ -621,6 +637,7 @@ cargo test --locked                       # unit, CLI, Wycheproof, parity, end-t
 ./demo-gossip.sh                          # 3 witnesses, gossip, split view convicted
 ../../deploy/test-deploy.sh               # INSTALL.md's steps on one machine
 ../../deploy/test-systemd.sh              # INSTALL.md on five machines with systemd (needs docker)
+PACKAGES=1 ../../deploy/test-systemd.sh   # INSTALL-DEB.md: the .deb packages, upgraded and removed
 # HSM tests need a PKCS#11 library, e.g. apt install softhsm2:
 MNZ_TEST_PKCS11_MODULE=/usr/lib/softhsm/libsofthsm2.so cargo test --test hsm
 cargo test --no-default-features --locked

@@ -24,7 +24,10 @@ permissions: {}
 # everything a release consists of; a build that hands over anything else fails
 env:
   BINARIES: mnz-verify mnz-ledger mnz-witness mnz-agent mnz-ingest mnz-send mnz-gossip mnz-anchor
-  METADATA: mnz-1996.cdx.json BUILDINFO SHA256SUMS SBOM.SHA256SUMS
+  METADATA: mnz-1996.cdx.json BUILDINFO SHA256SUMS SBOM.SHA256SUMS DEB.SHA256SUMS
+  PACKAGES: >-
+    mnz1996-agent_0.1.1-1_amd64.deb mnz1996-server_0.1.1-1_amd64.deb
+    mnz1996-verify_0.1.1-1_amd64.deb mnz1996-witness_0.1.1-1_amd64.deb
 
 jobs:
   build:
@@ -49,7 +52,7 @@ jobs:
             exit 1
           fi
 
-      - name: Build twice from scratch; every binary must be byte-identical
+      - name: Build twice from scratch; every binary and package must be byte-identical
         run: KEEP="$PWD/dist" release/check-reproducible.sh
 
       - name: Software bill of materials (CycloneDX, deterministic)
@@ -92,15 +95,21 @@ jobs:
         working-directory: dist
         run: |
           diff <(find . -mindepth 1 -printf '%y %P\n' | sort) \
-               <(printf 'f %s\n' $BINARIES $METADATA | sort)
+               <(printf 'f %s\n' $BINARIES $METADATA $PACKAGES | sort)
           diff <(cut -c67- SHA256SUMS | sort) <(printf '%s\n' $BINARIES | sort)
           diff <(cut -c67- SBOM.SHA256SUMS) <(echo mnz-1996.cdx.json)
-          sha256sum --strict --check SHA256SUMS SBOM.SHA256SUMS
+          diff <(cut -c67- DEB.SHA256SUMS | sort) <(printf '%s\n' $PACKAGES | sort)
+          sha256sum --strict --check SHA256SUMS SBOM.SHA256SUMS DEB.SHA256SUMS
 
       - name: Sign SLSA build provenance (Sigstore)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-checksums: dist/SHA256SUMS
+
+      - name: Sign SLSA build provenance for the .deb packages
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist/DEB.SHA256SUMS
 
       - name: Sign SLSA build provenance for the SBOM, build record and checksums
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -110,6 +119,7 @@ jobs:
             dist/BUILDINFO
             dist/SHA256SUMS
             dist/SBOM.SHA256SUMS
+            dist/DEB.SHA256SUMS
 
       - name: The provenance verifies, and only as it should
         env:
@@ -120,7 +130,7 @@ jobs:
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/$2" \
               --source-digest "$3" --deny-self-hosted-runners
           }
-          for f in $BINARIES $METADATA; do
+          for f in $BINARIES $METADATA $PACKAGES; do
             verify "dist/$f" build-binaries.yml "$GITHUB_SHA"
           done
           refused() { # WHAT, then as verify

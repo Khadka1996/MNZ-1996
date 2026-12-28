@@ -2,8 +2,8 @@
 # On the witness machine: the only thing the log server's ssh key may run
 # (a forced command, see authorized_keys.example). It allows three commands,
 # with fixed arguments, and nothing else. Evidence the witness finds is kept
-# in /var/lib/mnz-witness/evidence/ and sent to the system log. Install as
-# /usr/local/lib/mnz/witness-ssh (mode 0755).
+# in /var/lib/mnz-witness/evidence/ and sent to the system log.
+# Install as /usr/local/lib/mnz/witness-ssh (mode 0755).
 set -eu
 W=/var/lib/mnz-witness/w
 EVIDENCE=/var/lib/mnz-witness/evidence

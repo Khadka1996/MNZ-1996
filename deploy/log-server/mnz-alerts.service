@@ -1,6 +1,7 @@
 # Watches the log: hosts gone quiet, events missing, a nearly full disk, a
 # log rolled back. Each alert goes to /usr/local/lib/mnz/notify (edit it to
-# mail or page someone). Install as /etc/systemd/system/mnz-alerts.service.
+# mail or page someone).
+# Install as /etc/systemd/system/mnz-alerts.service.
 [Unit]
 Description=MNZ-1996 alerts
 After=mnz-ingest.service

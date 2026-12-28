@@ -210,6 +210,9 @@ jobs:
       - name: Install by INSTALL.md on machines with systemd (containers; units run as written, hardened)
         run: ./deploy/test-systemd.sh
 
+      - name: Install the .deb packages by INSTALL-DEB.md (the same machines; upgrades, removal, purge)
+        run: PACKAGES=1 ./deploy/test-systemd.sh
+
       - name: Network benchmark, small (every event stored once, with and without a standby)
         working-directory: shield/ledger-rs
         run: |

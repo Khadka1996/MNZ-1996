@@ -13,7 +13,8 @@
 #   - the dist profile uses one codegen unit and strips symbols;
 #   - time, locale, timezone and umask are fixed.
 #
-# Writes the eight binaries, SHA256SUMS and BUILDINFO to OUT_DIR.
+# Writes the eight binaries, SHA256SUMS and BUILDINFO to OUT_DIR, and the
+# .deb packages made from them (build-deb.sh) with DEB.SHA256SUMS.
 # JOBS (default: all CPUs) and MEMORY (default: 3g) only change speed and
 # the memory cap, never the output.
 set -euo pipefail
@@ -26,14 +27,14 @@ root=$(git rev-parse --show-toplevel)
 out=$(mkdir -p "${1:-$root/dist}" && cd "${1:-$root/dist}" && pwd)
 commit=$(git -C "$root" rev-parse HEAD)
 epoch=$(git -C "$root" log -1 --format=%ct HEAD)
-if [ -n "$(git -C "$root" status --porcelain -- shield/ledger-rs)" ]; then
-  echo "note: shield/ledger-rs has uncommitted changes; building HEAD ($commit) without them" >&2
+if [ -n "$(git -C "$root" status --porcelain -- shield/ledger-rs deploy release)" ]; then
+  echo "note: the source has uncommitted changes; building HEAD ($commit) without them" >&2
 fi
 
 src=$(mktemp -d)
 trap 'rm -rf "$src"' EXIT
-git -C "$root" archive --format=tar HEAD shield/ledger-rs | tar -x -C "$src"
-rm -f "$out"/mnz-* "$out"/SHA256SUMS "$out"/BUILDINFO
+git -C "$root" archive --format=tar HEAD shield/ledger-rs deploy release LICENSE-MIT | tar -x -C "$src"
+rm -f "$out"/mnz-* "$out"/SHA256SUMS "$out"/BUILDINFO "$out"/mnz1996-*.deb "$out"/DEB.SHA256SUMS
 
 docker run --rm --platform linux/amd64 \
   --memory "${MEMORY:-3g}" --memory-swap "${MEMORY:-3g}" \
@@ -64,5 +65,7 @@ docker run --rm --platform linux/amd64 \
     chown "$HOST_UID:$HOST_GID" $BINS SHA256SUMS BUILDINFO
   '
 
+SOURCE_DATE_EPOCH="$epoch" "$src/release/build-deb.sh" "$out" > /dev/null
+
 echo "built $commit into $out:"
-cat "$out/SHA256SUMS"
+cat "$out/SHA256SUMS" "$out/DEB.SHA256SUMS"

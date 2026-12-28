@@ -1,0 +1,12 @@
+#!/bin/sh
+# @PACKAGE@: on removal, stops and disables its units. An upgrade leaves
+# them running until the new programs are in place.
+set -e
+[ "$1" = remove ] || exit 0
+for u in @UNITS@; do
+  if [ -d /run/systemd/system ]; then
+    systemctl disable --now "$u"
+  elif command -v systemctl > /dev/null; then
+    systemctl disable "$u"
+  fi
+done

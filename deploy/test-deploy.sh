@@ -41,7 +41,7 @@ install_file() { # SRC DEST, on the machine whose root is $ROOT (default: $D)
       -e "s#@WITNESS@#$R/var/lib/mnz-witness#g; s#@SERVER@#$R/var/lib/mnz#g; s#@ETC@#$R/etc/mnz#g" \
       -e "s#0.0.0.0:7443#127.0.0.1:$P_EVENTS#; s#0.0.0.0:7445#127.0.0.1:$P_JOIN#" \
       -e "s#0.0.0.0:7444#127.0.0.1:$P_STANDBY#; s#--standby standby.example:7444#--standby 127.0.0.1:$P_STANDBY#" \
-      -e "s#--connect ledger.example:7443#--connect 127.0.0.1:$P_EVENTS#" \
+      -e 's#--connect ${MNZ_LOG_SERVER}:7443#--connect 127.0.0.1:'"$P_EVENTS#" \
       -e "s#--journal #--file $D/auth.log #" \
       "$1" > "$2"
   chmod --reference="$1" "$2"
@@ -71,9 +71,10 @@ if command -v systemd-analyze > /dev/null; then
 fi
 unit_file() { case $1 in */*) echo "$1" ;; *) echo "$D/units/$1" ;; esac; }
 # a unit's ExecStart, its continuation lines joined, after the variables
-# of its EnvironmentFile= (one with a leading "-" only if it is there)
+# of its Environment= and then its EnvironmentFile= (one with a leading "-" only if it is there)
 exec_start() {
   local f e; f=$(unit_file "$1")
+  sed -n 's/^Environment=\(.*\)/export \1; /p' "$f" | tr -d '\n'
   sed -n 's/^EnvironmentFile=//p' "$f" | while read -r e; do
     case $e in -*) e=${e#-}; [ -e "$e" ] || continue ;; esac
     printf 'set -a; . %s || exit 1; set +a; ' "$e"

@@ -1,0 +1,14 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: MNZ-1996
+Source: https://github.com/Khadka1996/MNZ-1996
+Comment: The programs contain third-party Rust crates. Each release lists
+ them, with versions and licenses, in mnz-1996.cdx.json.
+
+Files: *
+Copyright: 2026 MNZ-1996 contributors
+License: Apache-2.0 or MIT
+
+License: Apache-2.0
+ On Debian systems, the full text of the Apache License 2.0 is in
+ /usr/share/common-licenses/Apache-2.0.
+

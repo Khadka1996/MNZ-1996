@@ -1,6 +1,6 @@
 # The standby: a live copy of the log on a second machine, which takes over
-# if the log server is lost (INSTALL.md, step 10). Install as
-# /etc/systemd/system/mnz-standby.service on the standby machine.
+# if the log server is lost (INSTALL.md, step 10).
+# Install as /etc/systemd/system/mnz-standby.service on the standby machine.
 # It keeps the copy where the log server keeps the log, so that after
 # `mnz-ingest promote` the same mnz-ingest.service runs here. Starting
 # mnz-ingest stops it, and mnz-ingest refuses a copy that was not promoted.
@@ -15,9 +15,12 @@ OnFailure=mnz-notify-failure@%n.service
 User=mnz
 Group=mnz
 UMask=0077
+# the name in the log server's primary.pem: here, or in /etc/mnz/standby.env, which wins
+Environment=MNZ_PRIMARY=primary.ledger.example
+EnvironmentFile=-/etc/mnz/standby.env
 ExecStart=/usr/local/bin/mnz-ingest standby --store /var/lib/mnz/log --listen 0.0.0.0:7444 \
   --ca /etc/mnz/pki/ca.pem --cert /etc/mnz/pki/standby.pem --key /etc/mnz/pki/standby-key.pem \
-  --primary primary.ledger.example
+  --primary ${MNZ_PRIMARY}
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes
