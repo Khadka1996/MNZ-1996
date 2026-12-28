@@ -4,7 +4,9 @@
 # deployment keeps the CA key offline / in an HSM and automates renewal.
 #
 #   ./dev-certs.sh DIR ca                          # CA (10 years)
-#   ./dev-certs.sh DIR server NAME                 # server cert for DNS NAME (90 days)
+#   ./dev-certs.sh DIR server NAME [FILE]          # server cert for DNS NAME, FILE.pem (default server; 90 days)
+#   ./dev-certs.sh DIR peer NAME FILE              # client cert for DNS NAME, FILE.pem: a log server's
+#                                                  #   own, for its standby (90 days)
 #   ./dev-certs.sh DIR client TENANT HOST          # client cert for HOST.TENANT.mnz (1 day)
 #   ./dev-certs.sh DIR intermediate                # issuing CA for mnz-ingest (1 year, .mnz only)
 #   ./dev-certs.sh DIR crl                         # (re)issue DIR/crl.pem (valid 7 days)
@@ -44,12 +46,15 @@ case "${1:-}" in
       -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
       -out "$D/ca.pem"
     chmod 644 "$D/ca.pem" ;;
-  server)
-    name=$2; key "$D/server-key.pem"
-    openssl req -new -key "$D/server-key.pem" -subj "/CN=$name" -out "$D/server.csr"
-    openssl x509 -req -in "$D/server.csr" -CA "$D/ca.pem" -CAkey "$D/ca-key.pem" -CAcreateserial \
-      -days 90 -sha256 -out "$D/server.pem" -extfile <(printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n' "$name") 2>/dev/null
-    rm -f "$D/server.csr"; chmod 644 "$D/server.pem" ;;
+  server|peer)
+    name=$2
+    if [ "$1" = server ]; then f=${3:-server}; use=serverAuth; else f=${3:?peer NAME FILE}; use=clientAuth; fi
+    [[ "$f" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "FILE must be a lowercase name, without .pem" >&2; exit 2; }
+    key "$D/$f-key.pem"
+    openssl req -new -key "$D/$f-key.pem" -subj "/CN=$name" -out "$D/$f.csr"
+    openssl x509 -req -in "$D/$f.csr" -CA "$D/ca.pem" -CAkey "$D/ca-key.pem" -CAcreateserial \
+      -days 90 -sha256 -out "$D/$f.pem" -extfile <(printf 'subjectAltName=DNS:%s\nextendedKeyUsage=%s\nbasicConstraints=CA:FALSE\n' "$name" "$use") 2>/dev/null
+    rm -f "$D/$f.csr"; chmod 644 "$D/$f.pem" ;;
   client)
     tenant=$2; host=$3; n="$host.$tenant.mnz"
     [[ "$tenant" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ && "$host" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] \
@@ -74,5 +79,5 @@ case "${1:-}" in
       -revoke "$D/$host.pem" -crl_reason keyCompromise 2>/dev/null
     gencrl
     echo "revoked $(openssl x509 -in "$D/$host.pem" -noout -serial); $D/crl.pem reissued" ;;
-  *) sed -n '2,24p' "$0"; exit 2 ;;
+  *) sed -n '2,25p' "$0"; exit 2 ;;
 esac

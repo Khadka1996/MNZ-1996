@@ -3,7 +3,8 @@
 # on one machine: the files are copied into a temporary folder with their
 # paths moved there, and each unit's ExecStart is run as written. Only these
 # differ from a real install:
-#   - paths (/usr/local, /var/lib, /etc) point into the temporary folder;
+#   - paths (/usr/local, /var/lib, /etc) point into the temporary folder
+#     (the standby machine's into a folder of its own in it);
 #   - ports are free ones on 127.0.0.1, and --connect goes to 127.0.0.1;
 #   - the agent reads a file (--file) instead of the journal (--journal);
 #   - `ssh` is a stand-in that does what sshd does with the forced command;
@@ -25,17 +26,21 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
 P_EVENTS=$(free_port)
 P_JOIN=$(free_port)
+P_STANDBY=$(free_port)
+M2="$D/m2"   # the standby machine
 
 # --- the example files, "installed" under $D --------------------------------
-install_file() { # SRC DEST
+install_file() { # SRC DEST, on the machine whose root is $ROOT (default: $D)
+  local R="${ROOT:-$D}"
   mkdir -p "$(dirname "$2")"
   # each path once (through a placeholder, so no path is moved twice)
   sed -e "s#/usr/local/bin#@BIN@#g; s#/usr/local/lib/mnz#@LIB@#g" \
       -e "s#/var/lib/mnz-agent#@AGENT@#g; s#/var/lib/mnz-witness#@WITNESS@#g" \
       -e "s#/var/lib/mnz#@SERVER@#g; s#/etc/mnz#@ETC@#g" \
-      -e "s#@BIN@#$B#g; s#@LIB@#$D/usr/local/lib/mnz#g; s#@AGENT@#$D/var/lib/mnz-agent#g" \
-      -e "s#@WITNESS@#$D/var/lib/mnz-witness#g; s#@SERVER@#$D/var/lib/mnz#g; s#@ETC@#$D/etc/mnz#g" \
+      -e "s#@BIN@#$B#g; s#@LIB@#$R/usr/local/lib/mnz#g; s#@AGENT@#$R/var/lib/mnz-agent#g" \
+      -e "s#@WITNESS@#$R/var/lib/mnz-witness#g; s#@SERVER@#$R/var/lib/mnz#g; s#@ETC@#$R/etc/mnz#g" \
       -e "s#0.0.0.0:7443#127.0.0.1:$P_EVENTS#; s#0.0.0.0:7445#127.0.0.1:$P_JOIN#" \
+      -e "s#0.0.0.0:7444#127.0.0.1:$P_STANDBY#; s#--standby standby.example:7444#--standby 127.0.0.1:$P_STANDBY#" \
       -e "s#--connect ledger.example:7443#--connect 127.0.0.1:$P_EVENTS#" \
       -e "s#--journal #--file $D/auth.log #" \
       "$1" > "$2"
@@ -43,6 +48,15 @@ install_file() { # SRC DEST
 }
 for f in notify notify-failure witness-push; do install_file "$HERE/log-server/$f" "$D/usr/local/lib/mnz/$f"; done
 install_file "$HERE/witness/witness-ssh" "$D/usr/local/lib/mnz/witness-ssh"
+# the standby machine (INSTALL 10): its unit, and what it runs once it takes over
+for f in notify notify-failure witness-push; do
+  ROOT=$M2 install_file "$HERE/log-server/$f" "$M2/usr/local/lib/mnz/$f"
+done
+for u in standby/mnz-standby.service log-server/mnz-ingest.service log-server/mnz-alerts.service \
+         log-server/mnz-witness-push.service log-server/mnz-witness-push.timer \
+         log-server/mnz-notify-failure@.service; do
+  ROOT=$M2 install_file "$HERE/$u" "$M2/units/$(basename "$u")"
+done
 for u in log-server/mnz-ingest.service log-server/mnz-alerts.service \
          log-server/mnz-witness-push.service log-server/mnz-witness-push.timer \
          log-server/mnz-notify-failure@.service \
@@ -51,12 +65,20 @@ for u in log-server/mnz-ingest.service log-server/mnz-alerts.service \
 done
 if command -v systemd-analyze > /dev/null; then
   bad=$(cd "$D/units" && systemd-analyze verify mnz-*.service mnz-*.timer 2>&1 | grep 'mnz-' || true)
+  bad+=$(cd "$M2/units" && systemd-analyze verify mnz-*.service mnz-*.timer 2>&1 | grep 'mnz-' || true)
   [ -z "$bad" ] || { echo "$bad"; fail "systemd-analyze verify"; }
   echo "systemd-analyze verify: the units are well formed"
 fi
-# a unit's ExecStart, its continuation lines joined
+unit_file() { case $1 in */*) echo "$1" ;; *) echo "$D/units/$1" ;; esac; }
+# a unit's ExecStart, its continuation lines joined, after the variables
+# of its EnvironmentFile= (one with a leading "-" only if it is there)
 exec_start() {
-  awk '/^ExecStart=/{on=1; sub(/^ExecStart=/,"")} on{ if (sub(/\\$/,"")) {printf "%s", $0} else {print; exit} }' "$D/units/$1"
+  local f e; f=$(unit_file "$1")
+  sed -n 's/^EnvironmentFile=//p' "$f" | while read -r e; do
+    case $e in -*) e=${e#-}; [ -e "$e" ] || continue ;; esac
+    printf 'set -a; . %s || exit 1; set +a; ' "$e"
+  done
+  awk '/^ExecStart=/{on=1; sub(/^ExecStart=/,"")} on{ if (sub(/\\$/,"")) {printf "%s", $0} else {print; exit} }' "$f"
 }
 start_unit() { # UNIT LOG: run its ExecStart in the background
   setsid sh -c "$(exec_start "$1")" > "$2" 2>&1 < /dev/null &
@@ -197,6 +219,67 @@ echo "joined again; its events arrive"
 "$D/usr/local/lib/mnz/witness-push" > /dev/null
 echo "the witness countersigned a newer checkpoint than the backup holds"
 
+say "INSTALL 10: a standby on a second machine"
+"$LEDGER/dev-certs.sh" "$D/offline-ca" server standby.example standby
+"$LEDGER/dev-certs.sh" "$D/offline-ca" peer primary.ledger.example primary
+(cd "$D/offline-ca" && install -m 0640 primary.pem "$D/etc/mnz/pki/" \
+  && install -m 0600 primary-key.pem "$D/etc/mnz/pki/")
+install -d -m 0750 "$M2/etc/mnz" "$M2/etc/mnz/pki"
+(cd "$D/offline-ca" && install -m 0640 ca.pem server.pem issuer.pem standby.pem "$M2/etc/mnz/pki/" \
+  && install -m 0600 server-key.pem issuer-key.pem standby-key.pem "$M2/etc/mnz/pki/")
+install -d -m 0700 "$M2/var/lib/mnz"
+start_unit "$M2/units/mnz-standby.service" "$D/standby.log"
+STANDBY_PID=${PIDS[-1]}
+for _ in $(seq 100); do grep -q "standby of primary.ledger.example" "$D/standby.log" && break; sleep 0.1; done
+grep -q "standby of primary.ledger.example" "$D/standby.log" || { cat "$D/standby.log"; fail "the standby did not start"; }
+# the log server, told where its standby is, restarted
+install_file "$HERE/log-server/ingest.env.standby" "$D/etc/mnz/ingest.env"
+kill -- "-${PIDS[3]}"
+while pgrep -f "$D/bin/mnz-ingest serve" > /dev/null; do sleep 0.1; done
+start_unit mnz-ingest.service "$D/ingest3.log"
+printf 'sshd: Accepted publickey for dave (with a standby)\n' >> "$D/auth.log"
+for _ in $(seq 150); do grep -q "with a standby" "$M2/var/lib/mnz/log/events.jsonl" 2> /dev/null && break; sleep 0.2; done
+grep -q "with a standby" "$M2/var/lib/mnz/log/events.jsonl" 2> /dev/null \
+  || { cat "$D/ingest3.log" "$D/standby.log"; fail "the standby did not get the log"; }
+grep -q "with a standby" "$D/var/lib/mnz/log/events.jsonl" || fail "the log server did not store the event"
+grep -q "standby: copy up to date" "$D/ingest3.log" || fail "the log server did not say the copy works"
+echo "the standby holds the whole log, and each new event"
+
+say "INSTALL 10: the log server is lost; the standby takes over"
+kill -- "-${PIDS[-1]}"            # the log server, gone
+while pgrep -f "$D/bin/mnz-ingest serve" > /dev/null; do sleep 0.1; done
+answered=$(stat -c %s "$D/var/lib/mnz/log/events.jsonl")
+kill -- "-$STANDBY_PID"           # systemctl disable --now mnz-standby
+while pgrep -f "$D/bin/mnz-ingest standby" > /dev/null; do sleep 0.1; done
+# mnz-ingest on the copy before promote: refused
+rc=0
+sh -c "$(exec_start "$M2/units/mnz-ingest.service")" > /dev/null 2> "$D/early.err" || rc=$?
+[ "$rc" != 0 ] && grep -q "mnz-ingest promote" "$D/early.err" \
+  || { cat "$D/early.err"; fail "mnz-ingest ran on a copy that was not promoted"; }
+"$B/mnz-ingest" promote --store "$M2/var/lib/mnz/log" | grep -q "^promoted" || fail "promote"
+start_unit "$M2/units/mnz-ingest.service" "$D/ingest-m2.log"
+for _ in $(seq 100); do grep -q "hosts join on" "$D/ingest-m2.log" 2>/dev/null && break; sleep 0.1; done
+grep -q "hosts join on" "$D/ingest-m2.log" || { cat "$D/ingest-m2.log"; fail "mnz-ingest did not start on the standby"; }
+# the host's name now leads to the standby (here: the same address)
+printf 'sshd: Accepted publickey for erin (after the takeover)\n' >> "$D/auth.log"
+for _ in $(seq 150); do grep -q "after the takeover" "$M2/var/lib/mnz/log/events.jsonl" && break; sleep 0.2; done
+grep -q "after the takeover" "$M2/var/lib/mnz/log/events.jsonl" \
+  || { cat "$D/agent2.log" "$D/ingest-m2.log"; fail "the host's events did not reach the standby that took over"; }
+cmp -s -n "$answered" "$D/var/lib/mnz/log/events.jsonl" "$M2/var/lib/mnz/log/events.jsonl" \
+  || fail "the standby lacks events the log server had answered for"
+grep -q '"type":"ledger.promoted"' "$M2/var/lib/mnz/log/events.jsonl" || fail "no ledger.promoted event"
+"$B/mnz-ledger" verify-store --store "$M2/var/lib/mnz/log" 2>&1 | tail -1 | grep -q "STORE OK" \
+  || fail "verify-store on the standby that took over"
+# its witness timer: the witness countersigns on, with no fork
+"$B/mnz-ledger" checkpoint --store "$M2/var/lib/mnz/log" > /dev/null
+rc=0
+sh -c "$(exec_start "$M2/units/mnz-witness-push.service")" > /dev/null 2> "$D/push.err" || rc=$?
+[ "$rc" = 0 ] || { cat "$D/push.err"; fail "witness-push gave $rc on the standby that took over"; }
+cmp -s <("$B/mnz-witness" head --dir "$D/var/lib/mnz-witness/w" | grep -o '"root":"[^"]*"') \
+       <(tail -1 "$M2/var/lib/mnz/log/checkpoints.jsonl" | grep -o '"root":"[^"]*"') \
+  || fail "the witness does not hold the newest checkpoint of the standby that took over"
+echo "promoted: every answered event there, the host carries on, the witness countersigns"
+
 say "INSTALL 9 (when something happens): the backup restored; the witness tells"
 for p in "${PIDS[@]}"; do kill -- "-$p" 2> /dev/null || true; done
 while pgrep -f "$D/bin/mnz-ingest" > /dev/null; do sleep 0.1; done
@@ -245,7 +328,9 @@ chmod 0700 "$D/var/lib/mnz/evidence" "$D/var/lib/mnz-witness/evidence"
 [ "$rc" = 3 ] || { cat "$D/push.err"; fail "witness-push gave $rc, not 3, with nowhere to keep evidence"; }
 grep -q '"kind":"log-contradicted-itself"' "$D/syslog" || fail "no alert when the evidence could not be kept"
 grep -q "COULD NOT BE SAVED" "$D/push.err" || fail "witness-push did not say the evidence was not saved"
-grep -q '"equivocation"' "$D/push.err" || fail "the unsaved evidence did not go to the journal"
+sed -n '/^{$/,/^}$/p' "$D/push.err" > "$D/unsaved.json"
+"$B/mnz-witness" check-evidence "$D/unsaved.json" 2> /dev/null | grep -q PROVEN \
+  || { cat "$D/push.err"; fail "the unsaved evidence did not go to the journal"; }
 grep -q "could NOT be saved" "$D/syslog" || fail "the witness did not log that it could not keep it"
 echo "kept once; with nowhere to keep it: still exit 3, alerts, the evidence in the journal"
 # a copy cut short (a full disk): not taken for saved evidence, now or later
@@ -271,7 +356,7 @@ rm -f "$D"/var/lib/mnz-witness/evidence/*
 rc=0
 SSH_ORIGINAL_COMMAND=observe "$D/usr/local/lib/mnz/witness-ssh" < "$D/newest.json" > "$D/answer.json" 2>&- || rc=$?
 [ "$rc" = 3 ] || fail "witness-ssh gave $rc, not 3, with its stderr closed"
-grep -q '"equivocation"' "$D/answer.json" || fail "witness-ssh did not return the evidence"
+"$B/mnz-witness" check-evidence "$D/answer.json" 2> /dev/null | grep -q PROVEN || fail "witness-ssh did not return the evidence"
 ls "$D"/var/lib/mnz-witness/evidence/*.json > /dev/null 2>&1 || fail "witness-ssh did not keep the evidence"
 echo "the witness's stderr closed: evidence still kept and returned"
 # a full evidence folder on the witness: nothing more kept, still said
@@ -325,9 +410,11 @@ echo "exit 4"
 say "a unit that fails tells someone"
 sh -c "$(exec_start mnz-notify-failure@.service | sed 's/%i/mnz-witness-push.service/g')"
 grep -q '"unit":"mnz-witness-push.service"' "$D/syslog" || fail "notify-failure did not pass it on"
-for u in mnz-ingest.service mnz-alerts.service mnz-witness-push.service; do
-  grep -q "^OnFailure=mnz-notify-failure@%n.service" "$D/units/$u" || fail "$u does not call notify-failure"
+for u in mnz-ingest.service mnz-alerts.service mnz-witness-push.service "$M2/units/mnz-standby.service"; do
+  grep -q "^OnFailure=mnz-notify-failure@%n.service" "$(unit_file "$u")" || fail "$u does not call notify-failure"
 done
+grep -q "^Conflicts=mnz-ingest.service" "$M2/units/mnz-standby.service" \
+  || fail "starting mnz-ingest on the standby would not stop mnz-standby"
 echo "notify-failure passes it on"
 
 say "the example configuration works as INSTALL.md describes"

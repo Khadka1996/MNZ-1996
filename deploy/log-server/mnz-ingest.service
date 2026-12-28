@@ -1,6 +1,7 @@
 # The log server: takes events from hosts over mutual TLS, stores them,
 # signs a checkpoint every 1000 events or 60 s, and lets new hosts join with
 # a one-time token. Install as /etc/systemd/system/mnz-ingest.service.
+# With a standby (INSTALL.md, step 10), /etc/mnz/ingest.env says where it is.
 [Unit]
 Description=MNZ-1996 log server (mnz-ingest)
 After=network-online.target
@@ -11,10 +12,12 @@ OnFailure=mnz-notify-failure@%n.service
 User=mnz
 Group=mnz
 UMask=0077
+EnvironmentFile=-/etc/mnz/ingest.env
 ExecStart=/usr/local/bin/mnz-ingest serve --store /var/lib/mnz/log \
   --listen 0.0.0.0:7443 --join-listen 0.0.0.0:7445 \
   --ca /etc/mnz/pki/ca.pem --cert /etc/mnz/pki/server.pem --key /etc/mnz/pki/server-key.pem \
-  --issuer-cert /etc/mnz/pki/issuer.pem --issuer-key /etc/mnz/pki/issuer-key.pem
+  --issuer-cert /etc/mnz/pki/issuer.pem --issuer-key /etc/mnz/pki/issuer-key.pem \
+  $MNZ_STANDBY
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes

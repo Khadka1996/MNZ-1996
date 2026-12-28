@@ -20,8 +20,8 @@
 //! shows it PRIMARY.pem, from the same CA, whose name the standby was given
 //! as --primary. If the server is lost: stop the standby, run `mnz-ingest
 //! promote` on its folder (it logs `ledger.promoted` and signs a
-//! checkpoint), then `mnz-ingest serve` on it; senders send again what was
-//! not answered. Never start the old server again with a standby: make it
+//! checkpoint), then `mnz-ingest serve` on it (which refuses a copy that was
+//! not promoted); senders send again what was not answered. Never start the old server again with a standby: make it
 //! a standby of the new one instead, from an empty folder. A key held in a
 //! PKCS#11 token must be in a token the standby can use too. With --crl,
 //! each side checks the other's certificate again before every copy; the

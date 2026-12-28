@@ -915,7 +915,9 @@ mod tests {
         // with the standby's lock let go, it is the same store
         drop(m);
         let standby = p.let_go();
-        let s = Store::open(&standby, true).unwrap();
+        // (for writing, only once promoted)
+        assert!(Store::open(&standby, true).is_err());
+        let s = Store::open(&standby, false).unwrap();
         assert_eq!(s.size(), 20);
         let r = s.verify();
         assert!(r.problems.is_empty(), "{:?}", r.problems);
@@ -1489,6 +1491,9 @@ mod tests {
         let last = p.store.checkpoint().unwrap().checkpoint.counter;
         p.mirror().sync().unwrap();
         let standby = p.let_go();
+        // what `mnz-ingest promote` does before it opens the copy
+        drop(Standby::open(&standby).unwrap());
+        fs::remove_dir(standby.join(STAGING)).unwrap();
         let mut s = Store::open(&standby, true).unwrap();
         let c = s.take_over().unwrap();
         assert_eq!(c.checkpoint.counter, last + 1);

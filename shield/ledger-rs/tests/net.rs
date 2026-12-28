@@ -1885,6 +1885,52 @@ fn witness_follows(store: &Path, w: &mut Witness, after: u64, held: &mut Option<
 }
 
 #[test]
+fn a_standby_copy_that_was_not_promoted_takes_nothing() {
+    let t = pairing("unpromoted");
+    let (primary, standby) = (t.d.join("primary"), t.d.join("standby"));
+    init_store(&primary);
+    let (sb, sb_addr, _) = t.standby_at(&standby, "127.0.0.1:0");
+    let (server, addr, said) = t.serve(&primary, Some(&sb_addr));
+    let lines = plain_lines(5);
+    let (code, msg) = send_lines(&t.ca, &t.host, &addr, &lines, "5");
+    assert_eq!(code, Some(0), "{msg}\n{}", said.lock().unwrap());
+    drop(server);
+    drop(sb);
+    let size = |d: &Path| fs::metadata(d.join("events.jsonl")).unwrap().len();
+    let before = size(&standby);
+    // serving it, or writing to it, without `promote` (which applies a copy
+    // received whole but not yet applied) is refused, and nothing is written
+    let e = Store::open(&standby, true)
+        .err()
+        .expect("a standby's copy opened for writing");
+    assert!(e.contains("mnz-ingest promote"), "{e}");
+    let o = Command::new(env!("CARGO_BIN_EXE_mnz-ledger"))
+        .args(["append", "--store", standby.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            use std::io::Write as _;
+            c.stdin
+                .take()
+                .unwrap()
+                .write_all(b"{\"id\":\"x\",\"type\":\"t\",\"payload\":{}}\n")?;
+            c.wait_with_output()
+        })
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        !o.status.success() && err.contains("mnz-ingest promote"),
+        "{err}"
+    );
+    assert_eq!(size(&standby), before);
+    // reading it is fine
+    assert!(Store::open(&standby, false).is_ok());
+    let _ = fs::remove_dir_all(&t.d);
+}
+
+#[test]
 fn the_standby_takes_over_with_every_answered_event_and_no_second_checkpoint() {
     let t = pairing("failover");
     let (primary, standby) = (t.d.join("primary"), t.d.join("standby"));

@@ -5,7 +5,9 @@ This guide sets up a small deployment for a pilot:
 - a **log server** that takes signed events from your hosts and stores them;
 - **hosts** that send their systemd journal to it;
 - one **witness** on another machine, ideally run by someone else, which
-  countersigns the log so the log cannot be quietly rewritten.
+  countersigns the log so the log cannot be quietly rewritten;
+- optionally, a **standby**: a live copy of the log on a second machine,
+  which takes over if the log server is lost (step 10).
 
 The example files it uses are in [`deploy/`](deploy/). CI installs them and
 runs every step below on each push ([`deploy/test-deploy.sh`](deploy/test-deploy.sh)).
@@ -17,6 +19,7 @@ not instead of it.
 ```
  host ──mTLS :7443──▶ log server ──ssh (size, observe, head only)──▶ witness
  host ──mTLS :7445 (joining, once)──▶ log server
+                                     log server ──mTLS :7444──▶ standby (optional)
 ```
 
 | File in `deploy/` | Goes to | On |
@@ -27,9 +30,11 @@ not instead of it.
 | `log-server/mnz-witness-push.service`, `.timer`, `log-server/witness-push` | `/etc/systemd/system/`, `/usr/local/lib/mnz/` | log server |
 | `witness/witness-ssh`, `witness/authorized_keys.example` | `/usr/local/lib/mnz/`, `/var/lib/mnz-witness/.ssh/authorized_keys` | witness |
 | `host/mnz-agent.service` | `/etc/systemd/system/` | each host |
+| `log-server/ingest.env.standby` | `/etc/mnz/ingest.env` | log server, with a standby |
+| `standby/mnz-standby.service`, and the log server's units and scripts | `/etc/systemd/system/`, `/usr/local/lib/mnz/` | standby |
 
-The examples use the names `ledger.example` and `witness.example`: put your
-own in the files where they appear.
+The examples use the names `ledger.example`, `witness.example` and
+`standby.example`: put your own in the files where they appear.
 
 ## 1. What you need
 
@@ -226,7 +231,7 @@ them, see [TRY-IT.md](TRY-IT.md) and the `mnz-verify` section of the
 
 **Every day**
 
-- [ ] `systemctl --failed` on the log server, the witness and each host shows nothing.
+- [ ] `systemctl --failed` on the log server, the witness, the standby and each host shows nothing.
 - [ ] Alerts were read (`journalctl -t mnz-alert`, or wherever `notify` sends them).
 - [ ] `/var/lib/mnz/evidence/` (and `/var/lib/mnz-witness/evidence/` on the
       witness) is empty. If not, stop: the log contradicted itself. Keep the
@@ -249,6 +254,10 @@ them, see [TRY-IT.md](TRY-IT.md) and the `mnz-verify` section of the
       `openssl x509 -enddate -noout -in /etc/mnz/pki/server.pem`. Make a new
       one on the offline machine, install it as in step 4, `systemctl restart mnz-ingest`.
 - [ ] The issuing CA (a year): `openssl x509 -enddate -noout -in /etc/mnz/pki/issuer.pem`.
+- [ ] With a standby (90 days each): `primary.pem` on the log server (then
+      `systemctl restart mnz-ingest`) and `standby.pem` on the standby (then
+      `systemctl restart mnz-standby`). Keep the standby's copies of
+      `server.pem` and `issuer.pem` as new as the log server's.
 - [ ] Hosts renew their own certificates. A host switched off for more than a
       day cannot: on the log server `mnz-ledger revoke-host --store /var/lib/mnz/log
       --tenant T --host H --reason "certificate expired"`, then a new token; on the
@@ -257,6 +266,7 @@ them, see [TRY-IT.md](TRY-IT.md) and the `mnz-verify` section of the
 
 **When something happens**
 
+- [ ] The log server lost, with a standby: take over (step 10).
 - [ ] A host stolen or broken into: `mnz-ledger revoke-host` at once
       ([ledger README](shield/ledger-rs/README.md), "Revocation").
 - [ ] A restored backup: before it takes events, `verify-store --witness-head`
@@ -266,14 +276,95 @@ them, see [TRY-IT.md](TRY-IT.md) and the `mnz-verify` section of the
       loss means and what to do.
 - [ ] An upgrade: stop, back up, install the new programs, start, `verify-store`.
 
+## 10. A standby log server, and taking over (optional)
+
+A standby keeps a live copy of the log on a second machine. The log server
+answers no event before the standby has it on disk, so if the log server is
+lost, the standby takes over with every event the hosts were told was
+stored. Each batch of events waits for a round trip to the standby and its
+disk: put it close. While the standby cannot be reached, the log server
+takes nothing and signs nothing; hosts keep their events and send them when
+it is back (after 5 minutes, `mnz-alerts` says the hosts are quiet).
+
+On the offline machine:
+
+```bash
+cd shield/ledger-rs
+./dev-certs.sh pki server standby.example standby         # the standby's certificate (90 days)
+./dev-certs.sh pki peer primary.ledger.example primary    # the log server's, for its standby (90 days)
+```
+
+The log server gets `primary.pem` and `primary-key.pem`. The standby gets
+`ca.pem`, `standby.pem` and `standby-key.pem`, and, to take the log
+server's place one day, `server.pem`, `server-key.pem`, `issuer.pem` and
+`issuer-key.pem`. The standby receives the log's signing key too: guard it
+as you guard the log server.
+
+On the standby machine, with the programs as in step 2. It keeps the copy
+where the log server keeps the log, so that the same units run there after
+a takeover; only `mnz-standby` runs until then:
+
+```bash
+sudo useradd --system --home-dir /var/lib/mnz --create-home --shell /usr/sbin/nologin mnz
+sudo chmod 0700 /var/lib/mnz
+sudo install -d -m 0750 -o root -g mnz /etc/mnz /etc/mnz/pki
+sudo install -m 0640 -o root -g mnz ca.pem server.pem issuer.pem standby.pem /etc/mnz/pki/
+sudo install -m 0600 -o mnz -g mnz server-key.pem issuer-key.pem standby-key.pem /etc/mnz/pki/
+sudo install -D -m 0755 deploy/log-server/{notify,notify-failure,witness-push} -t /usr/local/lib/mnz/
+sudo install -m 0644 deploy/standby/mnz-standby.service deploy/log-server/mnz-notify-failure@.service \
+  deploy/log-server/mnz-{ingest,alerts,witness-push}.service deploy/log-server/mnz-witness-push.timer \
+  /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now mnz-standby
+journalctl -u mnz-standby    # "standby of primary.ledger.example in /var/lib/mnz/log, on 0.0.0.0:7444"
+```
+
+Open port 7444 to the log server only. Give the standby its own ssh key to
+the witness now, as in step 5 (a second line in the witness's
+`authorized_keys`, then the first contact), and edit `WITNESS=` and
+`notify` as on the log server.
+
+On the log server (edit `standby.example` in `ingest.env.standby` first):
+
+```bash
+sudo install -m 0640 -o root -g mnz primary.pem /etc/mnz/pki/
+sudo install -m 0600 -o mnz -g mnz primary-key.pem /etc/mnz/pki/
+sudo install -m 0640 -o root -g mnz deploy/log-server/ingest.env.standby /etc/mnz/ingest.env
+sudo systemctl restart mnz-ingest
+journalctl -u mnz-ingest     # "standby: copy up to date"
+```
+
+The first copy sends the whole log; after that, each change.
+
+**Taking over.** When the log server is lost, first make sure it stays
+down (switch it off, or cut it from the network). Then, on the standby:
+
+```bash
+sudo systemctl disable --now mnz-standby
+sudo -u mnz mnz-ingest promote --store /var/lib/mnz/log   # "promoted ...: N events, checkpoint C signed"
+sudo systemctl enable --now mnz-ingest mnz-alerts mnz-witness-push.timer
+```
+
+Then point `ledger.example` at the standby (DNS, or move the address).
+Hosts send again what was not answered, and the witness countersigns the
+new log server's checkpoints after the old one's, with no fork. `mnz-ingest`
+refuses a copy that was not promoted, and starting it stops `mnz-standby`.
+
+Never start the old log server again as it was. If it comes back by
+accident, it takes nothing, as its standby no longer answers: stop it. To
+use it again, make it the new standby, as above with the roles swapped:
+the standby's certificate and an empty `/var/lib/mnz/log` there (move the
+old one aside), `primary.pem` and `/etc/mnz/ingest.env` on the new log
+server.
+
 ## What this setup does not give you
 
 - **One witness.** Auditors can require it, but a second witness, run by
   someone else, means that no single other party has to be honest. Add one
   the same way, and see "Gossip" in the [ledger README](shield/ledger-rs/README.md).
-- **No standby.** If the log server's disk is lost, events since the last
-  backup are lost. `mnz-ingest standby` keeps a live copy on another machine
-  (ledger README, "A standby").
+- **Without a standby** (step 10), if the log server's disk is lost, events
+  since the last backup are lost. With one, taking over is a command you run:
+  nothing here decides that the log server is gone. A standby is not a
+  backup either: what goes wrong in the log server's store is copied to it.
 - **Lines in flight.** If `mnz-send` stops (a crash, a restart of
   `mnz-agent.service`), lines it had read but not had answered are not sent
   again. They are not lost silently: the host's next event shows a gap, and

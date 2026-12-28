@@ -62,8 +62,9 @@ same command as `ExecStartPre=` in its systemd unit.
 
 ## Losing the server
 
-With a standby (`mnz-ingest standby`, shield/ledger-rs/README.md "A standby"),
-the standby holds every event the server answered for, before the answer.
+With a standby (`mnz-ingest standby`, shield/ledger-rs/README.md "A standby";
+set up as in [INSTALL.md](INSTALL.md), step 10), the standby holds every event
+the server answered for, before the answer.
 
 | Case | What happens | What you do | Test |
 |---|---|---|---|
@@ -72,6 +73,7 @@ the standby holds every event the server answered for, before the answer.
 | The standby's copy is damaged | It is not promoted | Use a backup (above) | `tests/net.rs`: `a_copy_that_does_not_verify_is_not_promoted` |
 | The standby stopped in the middle of a copy | A whole copy is applied when it starts again, a partial one is not | Nothing | `src/standby.rs`: `a_whole_journal_is_applied_when_the_standby_starts_and_a_part_is_not` |
 | After a promotion | The log records it, and goes on counting | | `src/standby.rs`: `a_promoted_copy_says_so_and_goes_on_counting` |
+| The standby's copy started as a log server without `promote` | Refused: it says to run `mnz-ingest promote` first. Nothing is written to it | `mnz-ingest promote`, once the server is gone for good | `tests/net.rs`: `a_standby_copy_that_was_not_promoted_takes_nothing` |
 
 ## Keys: lost, rotated, stolen
 

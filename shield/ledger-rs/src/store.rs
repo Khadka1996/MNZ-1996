@@ -1983,6 +1983,16 @@ impl Store {
         before_publishing: Option<Hook>,
     ) -> Result<Store, String> {
         let write = lock.is_some();
+        // a standby's copy may hold a copy received whole but not applied
+        // yet; only `promote` applies it (and removes the folder)
+        if write && dir.join(crate::standby::STAGING).is_dir() {
+            return Err(format!(
+                "{} is a standby's copy, not promoted: run `mnz-ingest promote --store {}` \
+                 first (only once its server is gone for good)",
+                dir.display(),
+                dir.display()
+            ));
+        }
         let (signer, key_location, c2sp, public) = match PublicKeys::load(&dir.join(Self::PUBLIC))?
         {
             Some(public) if !write => (None, "not read".to_string(), None, public),

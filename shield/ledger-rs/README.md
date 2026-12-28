@@ -931,6 +931,8 @@ agent's event signatures, which are still checked on every event.
 server is lost, the standby takes over with every event that was answered.
 
 ```bash
+# certificates: ./dev-certs.sh pki server standby.example standby (the standby's),
+# ./dev-certs.sh pki peer primary.mnz primary (the server's, for its standby)
 # on the standby machine: a new folder (made mode 0700), its own server certificate
 mnz-ingest standby --store copy/ --listen 0.0.0.0:7444 \
   --ca pki/ca.pem --cert pki/standby.pem --key pki/standby-key.pem --primary primary.mnz \
@@ -959,6 +961,7 @@ mnz-ingest serve --store copy/ ...      # senders send again what was not answer
 | Revoked or expired certificates | with `--crl`, each side checks the other's certificate against the CRL at the handshake and again before every copy (the files as they are then): a standby or server revoked while connected gets or applies nothing more. A CRL past its next update counts as revoked |
 | The standby's files | its folder must be closed to other users (it receives the store's keys; `standby` refuses it otherwise), and the journal each copy is received into is readable by its owner only and removed when a copy fails |
 | Strangers | connections that have not shown a certificate are limited as at the ingest port (`--max-conns`, a quarter of it from one address) and cut 10 s after they connect if the handshake is not done |
+| A copy not promoted | `mnz-ingest serve` and every `mnz-ledger` command that writes refuse the standby's folder until `promote` has run on it (reading it works) |
 | Taking over | `promote` finishes a copy received whole, verifies the store, logs `ledger.promoted` and signs a checkpoint. Tested with the real programs: 200 events, the server killed, the standby promoted, 100 more events: all 300 there once, checkpoints numbered without a gap, the server's checkpoints exactly the standby's, and a witness that cosigned the server's checkpoints cosigns the standby's after them (no fork, no number signed twice) |
 
 Limits: one standby; promoting it is a command, not automatic (nothing here
