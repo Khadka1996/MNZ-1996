@@ -65,7 +65,6 @@ use mnz1996_ledger::net::{
     open_serving, serve_standby, serve_with, IngestConfig, Issuing, TlsFiles,
 };
 use mnz1996_ledger::standby::{self, Standby};
-use mnz1996_ledger::store::Store;
 
 const USAGE: &str = "mnz-ingest — network ingest over mutual TLS
 
@@ -183,31 +182,9 @@ fn issuing(a: &Args) -> Result<Option<Issuing>, String> {
     }
 }
 
-/// A standby's copy takes over: finish the copy it was given, check it,
-/// log that it took over and sign a checkpoint.
+/// A standby's copy takes over (see [`standby::promote`]).
 fn promote(dir: &Path) -> Result<String, String> {
-    if !dir.join("keys.json").exists() {
-        return Err(format!(
-            "{}: holds no copy of a store (has the standby been given one?)",
-            dir.display()
-        ));
-    }
-    // a copy received whole is applied, one that was not is dropped; this
-    // also refuses while the standby still runs
-    drop(Standby::open(dir)?);
-    let staging = dir.join(standby::STAGING);
-    if staging.exists() {
-        std::fs::remove_dir(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
-    }
-    let mut s = Store::open(dir, true)?;
-    let r = s.verify();
-    if !r.problems.is_empty() {
-        return Err(format!(
-            "the copy does not verify, not promoted:\n  {}",
-            r.problems.join("\n  ")
-        ));
-    }
-    let c = s.take_over()?;
+    let c = standby::promote(dir)?;
     Ok(format!(
         "promoted {}: {} events, checkpoint {} signed. Start mnz-ingest serve on it; \
          never start the old server again with a standby.",

@@ -802,6 +802,44 @@ fn reply(w: &mut impl Write, a: &Answer) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// A standby's copy takes over (`mnz-ingest promote`): the copy it was
+/// given is finished, checked, and takes over (it logs `ledger.promoted` and
+/// signs a checkpoint). Only then is its folder for copies removed, the mark
+/// that keeps anything else from writing to it: a copy that fails here stays
+/// a standby's copy.
+pub fn promote(dir: &Path) -> Result<crate::store::StoredCheckpoint, String> {
+    if !dir.join("keys.json").exists() {
+        return Err(format!(
+            "{}: holds no copy of a store (has the standby been given one?)",
+            dir.display()
+        ));
+    }
+    // a copy received whole is applied, one that was not is dropped; this
+    // also refuses while the standby still runs
+    drop(Standby::open(dir)?);
+    let mut s = crate::store::Store::open_promoting(dir)?;
+    let r = s.verify();
+    if !r.problems.is_empty() {
+        return Err(format!(
+            "the copy does not verify, not promoted:\n  {}",
+            r.problems.join("\n  ")
+        ));
+    }
+    let c = s.take_over()?;
+    let staging = dir.join(STAGING);
+    match fs::remove_dir(&staging) {
+        Ok(()) => sync_parent(&staging),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "took over, but {} could not be removed ({e}): remove it, then start mnz-ingest",
+                staging.display()
+            ))
+        }
+    }
+    Ok(c)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -1491,11 +1529,12 @@ mod tests {
         let last = p.store.checkpoint().unwrap().checkpoint.counter;
         p.mirror().sync().unwrap();
         let standby = p.let_go();
-        // what `mnz-ingest promote` does before it opens the copy
-        drop(Standby::open(&standby).unwrap());
-        fs::remove_dir(standby.join(STAGING)).unwrap();
-        let mut s = Store::open(&standby, true).unwrap();
-        let c = s.take_over().unwrap();
+        let c = promote(&standby).unwrap();
+        assert!(
+            !standby.join(STAGING).exists(),
+            "no longer a standby's copy"
+        );
+        let s = Store::open(&standby, true).unwrap();
         assert_eq!(c.checkpoint.counter, last + 1);
         assert_eq!(c.checkpoint.size, 6);
         let mut types = Vec::new();

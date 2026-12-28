@@ -1904,6 +1904,11 @@ fn a_standby_copy_that_was_not_promoted_takes_nothing() {
         .err()
         .expect("a standby's copy opened for writing");
     assert!(e.contains("mnz-ingest promote"), "{e}");
+    // also as a server with a standby of its own opens it
+    let e = Store::open_publishing(&standby, Box::new(|_| Ok(())))
+        .err()
+        .expect("a standby's copy opened for writing with a standby");
+    assert!(e.contains("mnz-ingest promote"), "{e}");
     let o = Command::new(env!("CARGO_BIN_EXE_mnz-ledger"))
         .args(["append", "--store", standby.to_str().unwrap()])
         .stdin(Stdio::piped())
@@ -2170,6 +2175,8 @@ fn a_copy_that_does_not_verify_is_not_promoted() {
     let ev = copy.join("events.jsonl");
     let text = fs::read_to_string(&ev).unwrap().replace("line 1", "line 9");
     fs::write(&ev, text).unwrap();
+    // the folder a standby receives its copies in
+    fs::create_dir(copy.join("standby")).unwrap();
     let o = Command::new(env!("CARGO_BIN_EXE_mnz-ingest"))
         .args(["promote", "--store", copy.to_str().unwrap()])
         .output()
@@ -2178,6 +2185,11 @@ fn a_copy_that_does_not_verify_is_not_promoted() {
     assert_eq!(o.status.code(), Some(1), "{err}");
     assert!(err.contains("does not verify"), "{err}");
     assert!(!fs::read_to_string(&ev).unwrap().contains("ledger.promoted"));
+    // still a copy that was not promoted: nothing may serve it
+    let e = Store::open(&copy, true)
+        .err()
+        .expect("a copy that failed promote opened for writing");
+    assert!(e.contains("mnz-ingest promote"), "{e}");
     // and a folder that never had a copy
     let o = Command::new(env!("CARGO_BIN_EXE_mnz-ingest"))
         .args(["promote", "--store", t.d.join("empty").to_str().unwrap()])
