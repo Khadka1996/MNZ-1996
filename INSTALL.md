@@ -9,8 +9,12 @@ This guide sets up a small deployment for a pilot:
 - optionally, a **standby**: a live copy of the log on a second machine,
   which takes over if the log server is lost (step 10).
 
-The example files it uses are in [`deploy/`](deploy/). CI installs them and
-runs every step below on each push ([`deploy/test-deploy.sh`](deploy/test-deploy.sh)).
+The example files it uses are in [`deploy/`](deploy/). On each push, CI
+installs them by this guide on five machines that run systemd (containers),
+running its command blocks as written, and takes over with the standby
+([`deploy/test-systemd.sh`](deploy/test-systemd.sh)). It also runs every
+step on one machine, with the evidence and restore cases
+([`deploy/test-deploy.sh`](deploy/test-deploy.sh)).
 
 MNZ-1996 is an experimental research project that has not been independently
 audited yet ([STATUS.md](STATUS.md)). Run it beside your existing logging,
@@ -320,7 +324,8 @@ journalctl -u mnz-standby    # "standby of primary.ledger.example in /var/lib/mn
 
 Open port 7444 to the log server only. Give the standby its own ssh key to
 the witness now, as in step 5 (a second line in the witness's
-`authorized_keys`, then the first contact), and edit `WITNESS=` and
+`authorized_keys`, then the first contact, which prints the size of the
+log the witness countersigned last, not 0 by now), and edit `WITNESS=` and
 `notify` as on the log server.
 
 On the log server (edit `standby.example` in `ingest.env.standby` first):

@@ -464,6 +464,22 @@ What an operator meets when something goes wrong, run with the real programs (`t
 | A real proof file cut short, or with bytes after it | **Not verified**, no crash |
 | A check that is dropped or loosened | **Caught**: 28 mutants caught (19, and 9 for bug 63) |
 
+### 2r. The install, on machines that run systemd
+
+[INSTALL.md](INSTALL.md), followed on five containers that run systemd: the offline CA, the log server, the witness, a host and a standby (`deploy/test-systemd.sh`, run on Debian 12, Ubuntu 24.04 and Ubuntu 26.04; CI runs it on every push, on Ubuntu). The guide's command blocks are taken from it and run as written; only what needs a person is changed: pasting the token, `sudoedit`, accepting the witness's host key.
+
+| Case | Outcome |
+|---|---|
+| Each unit run by systemd, as its user, with its hardening (read-only system, private `/tmp`, one folder it may write) | **Runs**: no unit failed or restarted |
+| A line written to a host's journal | **In the log**: the host joined with its token, over mutual TLS |
+| The log server's key on the witness's real sshd | `size`, `observe` and `head` work; **anything else is refused** |
+| The witness out of reach when the timer's service runs | **The unit fails, and `OnFailure=` raises an alert** |
+| The log stopped for a backup | Events sent meanwhile **arrive after the restart** |
+| The log server killed; the standby promoted with the guide's commands; its name moved | **Every stored event is on the standby**; the host carries on; the witness countersigns, with no fork |
+| A mistake in a unit, a script or the guide | **Caught**: 10 of 12 mutants. The other 2 change nothing under systemd: the agent's unit gives it the journal without the guide's `--groups`, and systemd splits `"$MNZ_STANDBY"` at spaces as it does `$MNZ_STANDBY` |
+
+Found while writing it: step 10 did not say that the standby's first ssh contact with the witness prints the size the witness countersigned last, not 0 as in step 5. The guide now says so.
+
 ## 3. Bugs found and fixed
 
 Every fix ships with a regression test, so it cannot silently come back.
@@ -603,6 +619,8 @@ cargo test --locked                       # unit, CLI, Wycheproof, parity, end-t
 ./demo-pipeline.sh                        # agent -> ledger -> witness -> verifier, then attacks
 ./demo-network.sh                         # the same over mTLS, with impostors refused
 ./demo-gossip.sh                          # 3 witnesses, gossip, split view convicted
+../../deploy/test-deploy.sh               # INSTALL.md's steps on one machine
+../../deploy/test-systemd.sh              # INSTALL.md on five machines with systemd (needs docker)
 # HSM tests need a PKCS#11 library, e.g. apt install softhsm2:
 MNZ_TEST_PKCS11_MODULE=/usr/lib/softhsm/libsofthsm2.so cargo test --test hsm
 cargo test --no-default-features --locked
