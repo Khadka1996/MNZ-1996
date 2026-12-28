@@ -26,6 +26,15 @@ the SIEM searches and alerts, MNZ-1996 keeps the evidence that can be checked.
 **See it in five minutes:** [TRY-IT.md](TRY-IT.md) runs a log, a witness and
 an auditor on your machine, then has an insider edit and rewrite the log.
 
+<p align="center">
+  <img src="assets/demo.gif" alt="Terminal recording, one minute. A line about a stolen customer database is logged, signed and countersigned by a witness. An insider edits the record: verify-store reports the store tampered. The insider then rewrites the log with its real signing key: the log's own check passes, but the witness refuses it and keeps evidence that anyone can check." width="100%">
+</p>
+
+<sub>Recorded from [`demo-short.sh`](shield/ledger-rs/demo-short.sh), which CI
+runs: real commands and their real output (by `assets/record-demo.py`, which
+colours the verdicts). Everyone is on one machine here, and the keys and the
+insider's early copy were made before it starts.</sub>
+
 MNZ-1996 is a cryptographic research ecosystem plus a layered defensive
 platform. Its guiding principle is the opposite of most "unbreakable"
 projects:

@@ -204,6 +204,10 @@ jobs:
         working-directory: shield/ledger-rs
         run: ./try-it.sh --no-pause
 
+      - name: Short demo (the README's recording; an edit and a rewrite caught)
+        working-directory: shield/ledger-rs
+        run: ./demo-short.sh --fast
+
       - name: Example configuration (INSTALL.md steps, deploy/ units and scripts as written)
         run: ./deploy/test-deploy.sh
 
