@@ -54,8 +54,8 @@ The examples use the names `ledger.example`, `witness.example` and
 
 ## 2. The programs, on every machine
 
-The example files come with the source, on the main branch (they are newer
-than the v0.1.1 release). The commands in this guide run from its top folder:
+The example files come with the source. The commands in this guide run from
+its top folder:
 
 ```bash
 git clone https://github.com/Khadka1996/MNZ-1996 && cd MNZ-1996
@@ -72,10 +72,7 @@ sha256sum -c --ignore-missing SHA256SUMS
 sudo install -m 0755 mnz-ledger mnz-agent mnz-ingest mnz-send mnz-witness mnz-verify /usr/local/bin/
 ```
 
-The v0.1.1 programs lack the fixes made after the release: a witness that
-lost its record of what it countersigned could countersign a rewritten log
-(bugs 62 and 63 in [SECURITY-TEST-REPORT.md](SECURITY-TEST-REPORT.md)). For
-those fixes, build from source instead (Rust 1.89 or newer):
+Or build them from source (Rust 1.89 or newer):
 
 ```bash
 (cd shield/ledger-rs && cargo build --release --locked)

@@ -43,16 +43,20 @@ As in [INSTALL.md](INSTALL.md), step 1.
 
 ## 2. The packages
 
-If the [release](https://github.com/Khadka1996/MNZ-1996/releases) has `.deb`
-files, take them and `DEB.SHA256SUMS`, and check them:
-`sha256sum -c --ignore-missing DEB.SHA256SUMS`. The v0.1.1 release as
-published on 2026-12-28 has none. To build them yourself, which needs git
-and Docker and gives the same bytes on every machine:
+From the release, checked against its checksums (take the ones each machine
+needs):
 
 ```bash
-git clone https://github.com/Khadka1996/MNZ-1996 && cd MNZ-1996
-release/build-dist.sh        # dist/mnz1996-*.deb, dist/DEB.SHA256SUMS
+TAG=v0.1.1
+for f in mnz1996-{server,witness,agent,verify}_0.1.1-1_amd64.deb DEB.SHA256SUMS; do
+  curl -fsSLO "https://github.com/Khadka1996/MNZ-1996/releases/download/$TAG/$f"
+done
+sha256sum -c --ignore-missing DEB.SHA256SUMS
 ```
+
+Or build them yourself, which needs git and Docker:
+`release/build-dist.sh` in the source's top folder puts them in `dist/`. From
+the release's tag it gives the same bytes ([release/README.md](release/README.md)).
 
 Then, in the folder with the packages:
 

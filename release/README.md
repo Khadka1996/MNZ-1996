@@ -62,7 +62,7 @@ files in [`deploy/`](../deploy/): `mnz1996-server`, `mnz1996-witness`,
 commit's time and one `xz` thread, so the packages are the same bytes on
 every machine too. Their checksums are in `DEB.SHA256SUMS`; when that file
 is beside `SHA256SUMS`, `check-reproducible.sh` compares both. They carry the
-same signed provenance. Releases built before 2026-12-29 have no packages.
+same signed provenance.
 The packages are not signed with an apt key and there is no apt repository:
 check them by their checksums or provenance.
 
