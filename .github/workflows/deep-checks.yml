@@ -1,0 +1,210 @@
+name: deep-checks
+
+# Long checks, started by hand (Actions -> deep-checks -> Run workflow, or
+# `gh workflow run deep-checks.yml`), because they take hours:
+#
+# - full mutation testing (cargo-mutants): every small change it can make to
+#   the Rust crate must be noticed by a test. One that is not (a "missed"
+#   mutant) shows where the tests are blind, or changes nothing.
+# - long coverage-guided fuzzing: every target for FUZZ_MINUTES.
+#
+# A missed mutant does not fail the run: the "Mutation results" job lists
+# them for review. It does fail if any mutant was left untested.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mutants:
+        description: Run the mutation tests
+        type: boolean
+        default: true
+      mutant_files:
+        description: Only mutate these files (a glob, for a small trial run; empty = all)
+        type: string
+        default: ""
+      fuzz_minutes:
+        description: Minutes per fuzz target (0 = no fuzzing, at most 300)
+        type: number
+        default: 180
+
+permissions:
+  contents: read
+
+env:
+  SHARDS: 60
+
+jobs:
+  mutants:
+    name: Mutants ${{ matrix.shard }}
+    if: inputs.mutants
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      max-parallel: 12   # leaves runners free for ordinary pushes
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+                20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
+                40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59]
+    steps:
+      - name: Check out
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+
+      - name: Install cargo-mutants 27.1.0 and cargo-nextest 0.9.154 (pinned, checked)
+        run: |
+          cargo install --locked cargo-mutants --version 27.1.0
+          cd "$RUNNER_TEMP"
+          curl -sSfL -o nextest.tgz https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-unknown-linux-gnu.tar.gz
+          echo "4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31  nextest.tgz" | sha256sum -c
+          tar xzf nextest.tgz -C "$HOME/.cargo/bin"
+
+      - name: Install SoftHSM2, swtpm and tpm2-tools (for the HSM and TPM tests)
+        run: sudo apt-get update -q && sudo apt-get install -y -q softhsm2 swtpm swtpm-tools tpm2-tools
+
+      # A test that fails is tried once more, so a passing hiccup is not
+      # counted as catching a mutant. The tests must pass unchanged first.
+      - name: Test this shard's mutants
+        id: run
+        working-directory: shield/ledger-rs
+        env:
+          MNZ_TEST_PKCS11_MODULE: /usr/lib/softhsm/libsofthsm2.so
+          MNZ_REQUIRE_HSM_TESTS: "1"
+          MNZ_REQUIRE_TPM_TESTS: "1"
+          NEXTEST_RETRIES: "1"
+          CARGO_TERM_COLOR: never
+          SHARD: ${{ matrix.shard }}
+          FILES: ${{ inputs.mutant_files }}
+        run: |
+          # src/proofs.rs is compiled only by the Kani proofs, not by the tests
+          args=(--exclude src/proofs.rs --shard "$SHARD/$SHARDS" --sharding round-robin)
+          [ -z "$FILES" ] || args+=(--file "$FILES")
+          cargo mutants --list --json "${args[@]}" > "$RUNNER_TEMP/listed.json"
+          n=$(jq length "$RUNNER_TEMP/listed.json")
+          mkdir -p "$RUNNER_TEMP/result"
+          echo "$n" > "$RUNNER_TEMP/result/expected"
+          [ "$n" -gt 0 ] || { echo "no mutants in this shard"; exit 0; }
+          rc=0
+          timeout --signal=INT 325m cargo mutants --in-place --test-tool nextest \
+            --timeout-multiplier 3 -o "$RUNNER_TEMP/out" "${args[@]}" || rc=$?
+          for f in caught missed timeout unviable; do
+            cp "$RUNNER_TEMP/out/mutants.out/$f.txt" "$RUNNER_TEMP/result/" || true
+          done
+          # 0: all caught; 2: some missed; 3: some timed out. All three are results.
+          case $rc in 0 | 2 | 3) ;; *) exit "$rc" ;; esac
+
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-${{ matrix.shard }}
+          path: ${{ runner.temp }}/result/
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutant-logs-${{ matrix.shard }}
+          path: ${{ runner.temp }}/out/mutants.out/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  mutation-results:
+    name: Mutation results
+    needs: mutants
+    if: always() && inputs.mutants
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read   # to fetch this run's artifacts
+    steps:
+      - name: Fetch every shard's results
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern 'mutants-*' --dir results
+
+      - name: Add them up
+        run: |
+          count() { cat results/*/"$1.txt" 2> /dev/null | wc -l; }
+          shards=$(ls -d results/mutants-* | wc -l)
+          expected=$(cat results/*/expected | awk '{n += $1} END {print n + 0}')
+          caught=$(count caught) missed=$(count missed) timeout=$(count timeout) unviable=$(count unviable)
+          tested=$((caught + missed + timeout + unviable))
+          {
+            echo "## Mutation testing at \`$GITHUB_SHA\`"
+            echo
+            echo "| Mutants | Caught | Timed out | Do not compile | **Missed** | Not tested |"
+            echo "|---|---|---|---|---|---|"
+            echo "| $expected | $caught | $timeout | $unviable | **$missed** | $((expected - tested)) |"
+            echo
+            echo "Shards reporting: $shards of $SHARDS"
+            for f in missed timeout; do
+              echo; echo "### $f"; echo '```'
+              cat results/*/"$f.txt" 2> /dev/null | sort || true
+              echo '```'
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$shards" = "$SHARDS" ] && [ "$tested" = "$expected" ]
+
+  fuzz-targets:
+    name: List the fuzz targets
+    if: inputs.fuzz_minutes > 0
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.list.outputs.targets }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Every target in fuzz/Cargo.toml
+        id: list
+        working-directory: shield/ledger-rs/fuzz
+        run: |
+          targets=$(python3 -c 'import json, tomllib; print(json.dumps([b["name"] for b in tomllib.load(open("Cargo.toml", "rb"))["bin"]]))')
+          echo "$targets"
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+
+  fuzz:
+    name: Long fuzzing of ${{ matrix.target }}
+    needs: fuzz-targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        target: ${{ fromJSON(needs.fuzz-targets.outputs.targets) }}
+    defaults:
+      run:
+        working-directory: shield/ledger-rs/fuzz
+    steps:
+      - name: Check out
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust (pinned nightly, needed by libFuzzer)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: nightly-2026-08-21
+
+      - name: Install cargo-fuzz 0.13.2
+        run: cargo install --locked cargo-fuzz --version 0.13.2
+
+      - name: Fuzz
+        env:
+          MINUTES: ${{ inputs.fuzz_minutes }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          [ "$MINUTES" -le 300 ] || MINUTES=300
+          ./run.sh $((MINUTES * 60)) "$TARGET"
+
+      - name: Keep the inputs (a failing one is in artifacts/)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: |
+            shield/ledger-rs/fuzz/artifacts/
+            shield/ledger-rs/fuzz/corpus/
