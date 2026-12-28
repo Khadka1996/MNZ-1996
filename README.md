@@ -25,8 +25,6 @@ the SIEM searches and alerts, MNZ-1996 keeps the evidence that can be checked.
 
 **See it in five minutes:** [TRY-IT.md](TRY-IT.md) runs a log, a witness and
 an auditor on your machine, then has an insider edit and rewrite the log.
-Then [try to break it](BREAK-IT.md) yourself, or
-[tell us how it went](https://github.com/Khadka1996/MNZ-1996/issues/new?template=tried-it.yml).
 
 <p align="center">
   <img src="assets/demo.gif" alt="Terminal recording, one minute. A line about a stolen customer database is logged, signed and countersigned by a witness. An insider edits the record: verify-store reports the store tampered. The insider then rewrites the log with its real signing key: the log's own check passes, but the witness refuses it and keeps evidence that anyone can check." width="100%">
@@ -36,6 +34,15 @@ Then [try to break it](BREAK-IT.md) yourself, or
 runs: real commands and their real output (by `assets/record-demo.py`, which
 colours the verdicts). Everyone is on one machine here, and the keys and the
 insider's early copy were made before it starts.</sub>
+
+| You want to | Go to |
+|---|---|
+| see it work, in five minutes | [TRY-IT.md](TRY-IT.md) |
+| attack it, with the log's real signing key | [BREAK-IT.md](BREAK-IT.md) |
+| install a pilot on Debian or Ubuntu | [INSTALL-DEB.md](INSTALL-DEB.md) (`.deb` packages), or [INSTALL.md](INSTALL.md) by hand |
+| download the programs | [release v0.1.1](https://github.com/Khadka1996/MNZ-1996/releases/tag/v0.1.1) (a pre-release, Linux x86-64) |
+| review the code or the claims | [AUDIT.md](AUDIT.md) |
+| tell us how it went | the ["I tried it" form](https://github.com/Khadka1996/MNZ-1996/issues/new?template=tried-it.yml) |
 
 MNZ-1996 is a cryptographic research ecosystem plus a layered defensive
 platform. Its guiding principle is the opposite of most "unbreakable"
@@ -65,19 +72,26 @@ push. Everything else is a design document only.
 | Checkpoint signing — hybrid Ed25519 + ML-DSA (FIPS 204) | ✅ **Built** | `shield/ledger-rs` |
 | Offline verifier CLI (`mnz-verify`) | ✅ **Built** | `shield/ledger-rs` |
 | RFC 6962 inclusion + consistency proofs (cross-checked vs RFC 9162 algorithm) | ✅ **Built** | `shield/ledger`, `shield/ledger-rs` |
-| Wycheproof: Ed25519 + ML-DSA-65 (420 adversarial cases) | ✅ **Passing** | [`shield/testvectors/wycheproof`](shield/testvectors/wycheproof) |
+| Wycheproof adversarial cases: Ed25519 (210), ML-DSA-65 (210), ML-DSA-44 (180), XChaCha20-Poly1305 (315) | ✅ **Passing** | [`shield/testvectors/wycheproof`](shield/testvectors/wycheproof) |
 | Persistent append-only store + `mnz-ledger` CLI (signed checkpoints, proofs, self-audit) | ✅ **MVP** | `shield/ledger-rs` |
-| Agent MVP `mnz-agent`: tail a log, sign each event with forward-secure epoch keys (optionally ML-DSA-44 beside Ed25519, both required once enrolled so), send now, heartbeats | ✅ **MVP** | `shield/ledger-rs` |
-| Witnesses `mnz-witness`: countersign only append-only growth (optionally ML-DSA-44 beside Ed25519, both required when pinned so), gossip signed heads to catch split views, output verifiable fork/equivocation evidence; k-of-n witness policy in `mnz-verify`; gossip over mutual TLS (`mnz-gossip`) | ✅ **MVP** (peers configured by hand; no external anchor yet) | `shield/ledger-rs` |
+| Agent `mnz-agent`: read a log file, the systemd journal or syslog, sign each event with forward-secure epoch keys (optionally ML-DSA-44 beside Ed25519, both required once enrolled so), send now, heartbeats | ✅ **MVP** | `shield/ledger-rs` |
+| Witnesses `mnz-witness`: countersign only append-only growth (optionally ML-DSA-44 beside Ed25519, both required when pinned so), gossip signed heads to catch split views, output verifiable fork/equivocation evidence; k-of-n witness policy in `mnz-verify`; gossip over mutual TLS (`mnz-gossip`) | ✅ **MVP** (peers configured by hand) | `shield/ledger-rs` |
 | Network ingest `mnz-ingest` + `mnz-send`: TLS 1.3 mutual TLS, a certificate speaks only for its own host, rate/connection limits, CRL revocation applied live, lines sent ahead so distance costs one round trip per window, a standby copy that takes over with every answered event | ✅ **MVP** (standby promoted by hand) | `shield/ledger-rs` |
-| Log and witness keys in a PKCS#11 HSM (non-extractable; tested with SoftHSM2); host enrolment revocation | ✅ **MVP** (Ed25519 half in the HSM; ML-DSA half and agent keys still files) | `shield/ledger-rs` |
+| Log and witness keys in a PKCS#11 HSM (non-extractable; tested with SoftHSM2); host enrolment revocation | ✅ **MVP** (Ed25519 half in the HSM; ML-DSA half still a file) | `shield/ledger-rs` |
 | Administration of a running ingest server (register/revoke host, rotate key, checkpoint) over a private local admin socket, no restart | ✅ **MVP** (Unix only) | `shield/ledger-rs` |
 | Named administrators: a roster with roles in the log, each action approved by as many people as it needs (signed offline, Ed25519 + ML-DSA-44), every admin event naming its people, unapproved ones not counted and reported | ✅ **MVP** (admin keys are files) | `shield/ledger-rs` |
 | Log-key rotation: old and new key sign the handover, it is logged, witnesses and `mnz-verify` follow it from the first key; a retired key signing again is proven misuse | ✅ **MVP** (manual, no schedule) | `shield/ledger-rs` |
 | External timestamp anchors (RFC 3161 TSA): tokens over checkpoints in the log and in bundles, checked offline by `mnz-verify` against pinned TSA roots | ✅ **MVP** (`mnz-anchor fetch` from a timer; no blockchain anchor) | `shield/ledger-rs` |
 | C2SP interop: signed-note checkpoints (Ed25519 + ML-DSA-44) over an RFC 6962 tree, tlog-tiles export, and the tlog-witness protocol both ways (`mnz-ledger c2sp-witness`, `mnz-witness c2sp-serve`); cross-checked in CI against Go `x/mod/sumdb` and torchwood, including its reference `litewitness` | ✅ **MVP** (not yet registered with public witness operators) | `shield/ledger-rs`, [`shield/interop`](shield/interop) |
-| Blockchain anchoring, policy engine, AI analyst, dashboard | 📝 Design only | [`shield/docs`](shield/docs) |
 | Honeytokens: fake keys, accounts, records and config files whose use is found in the log and reported; made before they were touched, provably | ✅ **MVP** (found only where their text reaches the log; the rest of the deception grid is 📝 design) | `shield/ledger-rs`, [`shield/docs/DECEPTION.md`](shield/docs/DECEPTION.md) |
+| Agent keys sealed by the host's TPM, optionally bound to its boot state | ✅ **MVP** (tested with a software TPM only) | `shield/ledger-rs` |
+| Joining a host with one command and a one-time token; its certificate is renewed on its own | ✅ **MVP** (intermediate CA key is a file on the server) | `shield/ledger-rs` |
+| Alerts (silent hosts, sequence gaps, a nearly full disk, a log that shrank), simple detection rules, Prometheus metrics | ✅ **MVP** (no ATT&CK mapping or correlation) | `shield/ledger-rs` |
+| Export to a SIEM through OpenTelemetry (`mnz-ledger export-otlp`); a record copied out of the SIEM can be checked against the log | ✅ **MVP** (OTLP/HTTP with JSON only) | `shield/ledger-rs` |
+| Sealed records: what a host logged can be erased later, while proofs and countersignatures stay valid | ✅ **MVP** (opt-in; backups and SIEM copies are not erased) | `shield/ledger-rs` |
+| Installing: systemd units, and `.deb` packages for the server, witness, agent and verifier | ✅ **MVP** (Debian 12, Ubuntu 23.04 or newer; no apt repository) | [`deploy`](deploy), [`release`](release) |
+| Releases: reproducible builds, signed build provenance, SBOM | ✅ **Built** (no automatic updates) | [`release`](release) |
+| Blockchain anchoring, policy engine, AI analyst, dashboard | 📝 Design only | [`shield/docs`](shield/docs) |
 | MNZ-1996-HASH (original hash) | 🔬 Research design only — no code, multi-year | [`crypto/docs`](crypto/docs) |
 | MNZ-1996-Sig / Words / Honey / PoW | 📝 Design only | [`crypto/docs/COMPONENTS.md`](crypto/docs/COMPONENTS.md) |
 
@@ -90,7 +104,7 @@ Every designed capability and whether it exists yet: [STATUS.md](STATUS.md).
 | Pillar | What it is | Maturity |
 |---|---|---|
 | **MNZ-1996-CRYPTO** | Original hash research (`MNZ-1996-HASH`) + post-quantum signature tooling (`MNZ-1996-Sig`) | Research / design |
-| **MNZ-1996-SHIELD** | Layered defensive platform: tamper-evident ledger, deception grid, policy-governed response | Ledger + signing + verifier built; rest in design |
+| **MNZ-1996-SHIELD** | Layered defensive platform: tamper-evident ledger, deception grid, policy-governed response | Audit log, agent, witnesses, verifier and honeytokens exist as MVPs; policy-governed response is design only |
 
 The two pillars are **independent**. Shield must stay secure even if an
 experimental crypto component turns out to be flawed. They integrate only
@@ -103,8 +117,8 @@ independent review.
 ## Target architecture
 
 > This is the **target** design. Today the **agent**, **mTLS ingest**, the
-> **ledger**, **witnesses with gossip** and the **offline verifier** exist as MVPs (see
-> Status above); the rest is specified in [`shield/docs`](shield/docs) but not
+> **ledger**, simple **detection** rules, **witnesses with gossip** and the
+> **offline verifier** exist as MVPs (see Status above); the rest is specified in [`shield/docs`](shield/docs) but not
 > built.
 
 ```mermaid
@@ -135,11 +149,15 @@ flowchart TB
 ```
 MNZ-1996
 ├── crypto/docs/        hash research design + component briefs      [design only]
+├── deploy/             systemd units and scripts, and their tests   [built]
+├── release/            reproducible builds, .deb packages, SBOM     [built]
+├── assets/             images, and the README's demo recording
 └── shield/
-    ├── docs/           Shield architecture, threat model, goals...   [design]
-    ├── ledger/         Python reference + tamper suite + demo         [built]
-    ├── ledger-rs/      Rust core + mnz-ledger/-agent/-witness/-ingest/-send/-verify  [built]
-    └── testvectors/    Python→Rust parity vectors + pinned Wycheproof [built]
+    ├── docs/           Shield architecture, threat model, goals...  [design]
+    ├── ledger/         Python reference + tamper suite + demo       [built]
+    ├── ledger-rs/      the Rust crate: eight programs, tests, demos [built]
+    ├── interop/        checks against the Go C2SP reference code    [built]
+    └── testvectors/    shared, frozen and pinned test vectors       [built]
 ```
 
 Planned components (`intel`, `policy`, the crypto
