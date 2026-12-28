@@ -208,6 +208,18 @@ jobs:
         working-directory: shield/ledger-rs
         run: ./demo-short.sh --fast
 
+      - name: Break-it page (BREAK-IT.md's commands, run as written; both attacks refused)
+        run: |
+          export PATH="$PWD/shield/ledger-rs/target/release:$PATH"
+          awk '/^```bash$/{f=1;next} /^```$/{f=0} f' BREAK-IT.md > "$RUNNER_TEMP/break-it.sh"
+          mkdir "$RUNNER_TEMP/break-it" && cd "$RUNNER_TEMP/break-it"
+          # two of its commands are meant to fail, so the outcomes are compared instead
+          { bash "$RUNNER_TEMP/break-it.sh" 2>&1 || true; } | tee ../break-it.log
+          grep -oE 'accepted [0-9]+|countersigned checkpoint [0-9]+|=> (NOT )?VERIFIED|STORE OK|LOG MISBEHAVIOUR|cosignature stored' ../break-it.log > ../got.txt
+          printf '%s\n' 'accepted 1' 'accepted 1' 'countersigned checkpoint 2' 'cosignature stored' \
+            '=> VERIFIED' '=> NOT VERIFIED' 'accepted 1' 'STORE OK' 'LOG MISBEHAVIOUR' | diff - ../got.txt
+          mnz-witness check-evidence evidence.json | grep -F PROVEN
+
       - name: Example configuration (INSTALL.md steps, deploy/ units and scripts as written)
         run: ./deploy/test-deploy.sh
 

@@ -79,6 +79,10 @@ The summary at the end also says what the walk-through does **not** show.
 ## Tell us how it went
 
 If something was unclear, failed, or took more than a few minutes, please
-[open an issue](https://github.com/Khadka1996/MNZ-1996/issues). Say which
-step it was, and what you expected to see. That is the most useful thing
-you can send us.
+[fill in the short "I tried it" form](https://github.com/Khadka1996/MNZ-1996/issues/new?template=tried-it.yml).
+Say which step it was, and what you expected to see. That is the most
+useful thing you can send us. If it all worked, we would like to know that
+too.
+
+Want to attack it yourself? [BREAK-IT.md](BREAK-IT.md) gives you a log, its
+real signing key, and what counts as a break.

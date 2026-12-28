@@ -25,6 +25,8 @@ the SIEM searches and alerts, MNZ-1996 keeps the evidence that can be checked.
 
 **See it in five minutes:** [TRY-IT.md](TRY-IT.md) runs a log, a witness and
 an auditor on your machine, then has an insider edit and rewrite the log.
+Then [try to break it](BREAK-IT.md) yourself, or
+[tell us how it went](https://github.com/Khadka1996/MNZ-1996/issues/new?template=tried-it.yml).
 
 <p align="center">
   <img src="assets/demo.gif" alt="Terminal recording, one minute. A line about a stolen customer database is logged, signed and countersigned by a witness. An insider edits the record: verify-store reports the store tampered. The insider then rewrites the log with its real signing key: the log's own check passes, but the witness refuses it and keeps evidence that anyone can check." width="100%">
@@ -208,6 +210,7 @@ snapshot) with no server and no network.
 | [DEPENDENCY-POLICY.md](DEPENDENCY-POLICY.md) | Minimize deps; never reimplement crypto |
 | [SECURITY.md](SECURITY.md) | Disclosure policy & cryptanalysis bounty |
 | [TRY-IT.md](TRY-IT.md) | A five-minute guided walk-through: events logged, witnessed, verified offline; an edit and a rewrite caught |
+| [BREAK-IT.md](BREAK-IT.md) | A small log to attack on your own machine, with its real signing key: what counts as a break, what is a known limit, how to report |
 | [INSTALL.md](INSTALL.md) | Installing a pilot: a log server, hosts, one witness, alerts; systemd units in [`deploy/`](deploy/) (run by CI) and an operator checklist |
 | [INSTALL-DEB.md](INSTALL-DEB.md) | The same pilot from `.deb` packages (Debian 12, Ubuntu 23.04 or newer): less to do by hand, upgrades and removal (run by CI) |
 | [FAILURE-CASES.md](FAILURE-CASES.md) | When something goes wrong (a full disk, a lost server or key, a restored backup, a damaged file): what is kept, what is refused, what to do, and the test for each |

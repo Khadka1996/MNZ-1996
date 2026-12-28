@@ -1,0 +1,52 @@
+name: I tried it
+description: You ran the walk-through, installed it, or tried to break it. Tell us how it went, good or bad
+title: "Tried it: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you. Where you got stuck is the most useful thing you can tell us, and short answers are fine.
+
+        This form is **public**: leave out keys, host names and log contents of your own. **If you changed a log unnoticed, forged a signature or proof, or read a key, stop here** and [report it privately](https://github.com/Khadka1996/MNZ-1996/security/advisories/new) instead.
+  - type: dropdown
+    id: what
+    attributes:
+      label: What did you try?
+      options:
+        - The five-minute walk-through (TRY-IT.md)
+        - Installing it by hand (INSTALL.md)
+        - Installing the .deb packages (INSTALL-DEB.md)
+        - Breaking it (BREAK-IT.md)
+        - Something else
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: How far did you get?
+      options:
+        - To the end, without trouble
+        - To the end, with some trouble
+        - I got stuck and stopped
+    validations:
+      required: true
+  - type: textarea
+    id: trouble
+    attributes:
+      label: Where did you get stuck, or what was unclear?
+      description: The step, what you expected, and what you saw. If you tried to break it, what you tried. "Nothing" is a fine answer.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Your system
+      description: For example Debian 12 or Ubuntu 24.04, and whether you downloaded the programs or built them
+  - type: input
+    id: time
+    attributes:
+      label: About how long did it take?
+  - type: textarea
+    id: use
+    attributes:
+      label: Would you use something like this? What is missing, or what would stop you?
