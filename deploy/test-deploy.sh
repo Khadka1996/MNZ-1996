@@ -22,6 +22,8 @@ PIDS=()
 # each unit runs in its own process group, stopped whole at the end
 trap 'for p in "${PIDS[@]}"; do kill -- "-$p" 2>/dev/null || true; done; rm -rf "$D"' EXIT
 say() { printf '\n== %s\n' "$*"; }
+# A program's output is searched with grep -c, which reads all of it: grep -q
+# stops at the first match, and the program, still printing, would then fail.
 fail() { echo "FAIL: $*" >&2; exit 1; }
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
 P_EVENTS=$(free_port)
@@ -130,7 +132,7 @@ if [ "$rc" = 0 ] || [ -n "$out" ]; then
 fi
 echo "ssh: size works, anything else is refused"
 # nothing to countersign yet: the timer's run is quiet
-"$D/usr/local/lib/mnz/witness-push" | grep -q "no checkpoint yet" || fail "witness-push on an empty log"
+"$D/usr/local/lib/mnz/witness-push" | grep -c "no checkpoint yet" > /dev/null || fail "witness-push on an empty log"
 
 say "INSTALL 6: a host joins with a one-time token, and its agent starts"
 TOKEN=$("$B/mnz-ledger" join-token --store "$D/var/lib/mnz/log" --tenant acme --host web-1 \
@@ -181,7 +183,7 @@ say "INSTALL 8: the checks"
 "$B/mnz-ledger" silence --store "$D/var/lib/mnz/log" --max-silence 300 > /dev/null || fail "silence"
 "$D/usr/local/lib/mnz/witness-push" head > "$D/head.json"
 "$B/mnz-ledger" verify-store --store "$D/var/lib/mnz/log" --witness-head "$D/head.json" 2>&1 \
-  | grep -q "as countersigned by the witness" || fail "verify-store --witness-head"
+  | grep -c "as countersigned by the witness" > /dev/null || fail "verify-store --witness-head"
 echo "the store verifies, also against the witness's head"
 # the client stops reading the witness's messages (a broken pipe): a
 # countersignature is still a countersignature, not evidence
@@ -257,7 +259,7 @@ rc=0
 sh -c "$(exec_start "$M2/units/mnz-ingest.service")" > /dev/null 2> "$D/early.err" || rc=$?
 [ "$rc" != 0 ] && grep -q "mnz-ingest promote" "$D/early.err" \
   || { cat "$D/early.err"; fail "mnz-ingest ran on a copy that was not promoted"; }
-"$B/mnz-ingest" promote --store "$M2/var/lib/mnz/log" | grep -q "^promoted" || fail "promote"
+"$B/mnz-ingest" promote --store "$M2/var/lib/mnz/log" | grep -c "^promoted" > /dev/null || fail "promote"
 start_unit "$M2/units/mnz-ingest.service" "$D/ingest-m2.log"
 for _ in $(seq 100); do grep -q "hosts join on" "$D/ingest-m2.log" 2>/dev/null && break; sleep 0.1; done
 grep -q "hosts join on" "$D/ingest-m2.log" || { cat "$D/ingest-m2.log"; fail "mnz-ingest did not start on the standby"; }
@@ -308,7 +310,7 @@ rc=0
 grep -q "CAUGHT THE LOG" "$D/push.err" || fail "witness-push did not say so"
 grep -q '"kind":"log-contradicted-itself"' "$D/syslog" || fail "no alert for the evidence"
 for side in "$D/var/lib/mnz/evidence" "$D/var/lib/mnz-witness/evidence"; do
-  "$B/mnz-witness" check-evidence "$side"/*.json | grep -q PROVEN || fail "no proven evidence in $side"
+  "$B/mnz-witness" check-evidence "$side"/*.json | grep -c PROVEN > /dev/null || fail "no proven evidence in $side"
 done
 grep -q "THE LOG CONTRADICTED ITSELF" "$D/syslog" || fail "the witness did not log it"
 echo "written to and signed again: exit 3, evidence PROVEN, kept on both sides, alerts"
@@ -330,7 +332,7 @@ chmod 0700 "$D/var/lib/mnz/evidence" "$D/var/lib/mnz-witness/evidence"
 grep -q '"kind":"log-contradicted-itself"' "$D/syslog" || fail "no alert when the evidence could not be kept"
 grep -q "COULD NOT BE SAVED" "$D/push.err" || fail "witness-push did not say the evidence was not saved"
 sed -n '/^{$/,/^}$/p' "$D/push.err" > "$D/unsaved.json"
-"$B/mnz-witness" check-evidence "$D/unsaved.json" 2> /dev/null | grep -q PROVEN \
+"$B/mnz-witness" check-evidence "$D/unsaved.json" 2> /dev/null | grep -c PROVEN > /dev/null \
   || { cat "$D/push.err"; fail "the unsaved evidence did not go to the journal"; }
 grep -q "could NOT be saved" "$D/syslog" || fail "the witness did not log that it could not keep it"
 echo "kept once; with nowhere to keep it: still exit 3, alerts, the evidence in the journal"
@@ -348,7 +350,7 @@ for side in "$D/var/lib/mnz/evidence" "$D/var/lib/mnz-witness/evidence"; do
 done
 "$D/usr/local/lib/mnz/witness-push" > /dev/null 2> /dev/null || true
 for side in "$D/var/lib/mnz/evidence" "$D/var/lib/mnz-witness/evidence"; do
-  "$B/mnz-witness" check-evidence "$side"/*.json | grep -q PROVEN || fail "not saved whole afterwards in $side"
+  "$B/mnz-witness" check-evidence "$side"/*.json | grep -c PROVEN > /dev/null || fail "not saved whole afterwards in $side"
 done
 echo "a copy cut short: nothing left under the evidence's name; saved whole on the next run"
 # the witness's stderr closed by the client: the evidence is still kept and returned
@@ -357,7 +359,7 @@ rm -f "$D"/var/lib/mnz-witness/evidence/*
 rc=0
 SSH_ORIGINAL_COMMAND=observe "$D/usr/local/lib/mnz/witness-ssh" < "$D/newest.json" > "$D/answer.json" 2>&- || rc=$?
 [ "$rc" = 3 ] || fail "witness-ssh gave $rc, not 3, with its stderr closed"
-"$B/mnz-witness" check-evidence "$D/answer.json" 2> /dev/null | grep -q PROVEN || fail "witness-ssh did not return the evidence"
+"$B/mnz-witness" check-evidence "$D/answer.json" 2> /dev/null | grep -c PROVEN > /dev/null || fail "witness-ssh did not return the evidence"
 ls "$D"/var/lib/mnz-witness/evidence/*.json > /dev/null 2>&1 || fail "witness-ssh did not keep the evidence"
 echo "the witness's stderr closed: evidence still kept and returned"
 # a full evidence folder on the witness: nothing more kept, still said
