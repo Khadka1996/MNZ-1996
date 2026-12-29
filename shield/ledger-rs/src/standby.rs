@@ -348,10 +348,30 @@ impl Mirror {
             Some(h) => h,
             None => listed(&mut conn, &self.dir)?,
         };
+        let (sent, ops, next) = tell(&mut conn, |w| self.send_changes(w, &have, extra))?;
+        if ops > 0 {
+            let a = answer(&mut conn)?;
+            if let Some(e) = a.error {
+                return Err(format!("the standby: {e}"));
+            }
+        }
+        self.conn = Some(conn);
+        self.have = Some(next);
+        Ok(sent)
+    }
+
+    /// Send what changed since the standby had `have`, then `extra`, and ask
+    /// for it to be applied. Returns the bytes of files and the operations
+    /// sent, and what the standby then has.
+    fn send_changes(
+        &self,
+        w: &mut Out<'_>,
+        have: &BTreeMap<String, Have>,
+        extra: &[(&str, &[u8])],
+    ) -> Result<(u64, usize, BTreeMap<String, Have>), String> {
         let now = scan(&self.dir)?;
         let mut next = BTreeMap::new();
         let (mut sent, mut ops) = (0u64, 0usize);
-        let w = conn.get_mut();
         for (rel, m) in &now {
             let path = self.dir.join(rel);
             let lines = rel.ends_with(".jsonl");
@@ -422,15 +442,60 @@ impl Mirror {
             w.write_all(&op_line(&Op::Commit))
                 .and_then(|_| w.flush())
                 .map_err(|e| e.to_string())?;
-            let a = answer(&mut conn)?;
-            if let Some(e) = a.error {
-                return Err(format!("the standby: {e}"));
-            }
         }
-        self.conn = Some(conn);
-        self.have = Some(next);
-        Ok(sent)
+        Ok((sent, ops, next))
     }
+}
+
+/// The way to the standby, which notes when the standby closed it.
+struct Out<'a> {
+    conn: &'a mut dyn Conn,
+    closed: bool,
+}
+
+impl Out<'_> {
+    fn note<T>(&mut self, r: std::io::Result<T>) -> std::io::Result<T> {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+        if let Err(e) = &r {
+            self.closed |= matches!(e.kind(), BrokenPipe | ConnectionAborted | ConnectionReset);
+        }
+        r
+    }
+}
+
+impl Write for Out<'_> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        let r = self.conn.write(b);
+        self.note(r)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        let r = self.conn.flush();
+        self.note(r)
+    }
+}
+
+/// Send the standby something with `f`. If it closes the connection
+/// meanwhile, the error is what it said before it did: it refuses a copy as
+/// soon as it knows, which may be before all of it (or any) is sent.
+fn tell<T>(
+    conn: &mut BufReader<Box<dyn Conn>>,
+    f: impl FnOnce(&mut Out<'_>) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut w = Out {
+        conn: conn.get_mut().as_mut(),
+        closed: false,
+    };
+    let r = f(&mut w);
+    let closed = w.closed;
+    r.map_err(|e| {
+        if !closed {
+            return e;
+        }
+        match answer(conn) {
+            Ok(Answer { error: Some(e), .. }) => format!("the standby: {e}"),
+            _ => format!("the standby closed the connection: {e}"),
+        }
+    })
 }
 
 /// Send `op` and `len` bytes of `path` from `at`.
@@ -459,10 +524,11 @@ fn listed(
     conn: &mut BufReader<Box<dyn Conn>>,
     dir: &Path,
 ) -> Result<BTreeMap<String, Have>, String> {
-    let w = conn.get_mut();
-    w.write_all(&op_line(&Op::List))
-        .and_then(|_| w.flush())
-        .map_err(|e| e.to_string())?;
+    tell(conn, |w| {
+        w.write_all(&op_line(&Op::List))
+            .and_then(|_| w.flush())
+            .map_err(|e| e.to_string())
+    })?;
     let a = answer(conn)?;
     if let Some(e) = a.error {
         return Err(format!("the standby: {e}"));
@@ -1075,6 +1141,8 @@ mod tests {
     impl Write for Cut {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             if self.left == 0 {
+                // the connection is gone, for the standby too
+                let _ = self.inner.shutdown(std::net::Shutdown::Write);
                 return Err(std::io::ErrorKind::BrokenPipe.into());
             }
             let n = self.inner.write(&buf[..buf.len().min(self.left)])?;
@@ -1252,6 +1320,53 @@ mod tests {
         assert!(e.contains("the standby"), "{e}");
         m.sync().unwrap();
         assert!(p.same());
+    }
+
+    /// A standby that says why it refuses and closes the connection, before
+    /// the primary has sent it anything (or part way): the reason is told.
+    #[test]
+    fn a_standby_that_hangs_up_first_is_still_heard() {
+        /// Takes `left` bytes, then is closed; `said` is what it answered.
+        struct Closed {
+            left: usize,
+            said: std::io::Cursor<Vec<u8>>,
+        }
+        impl Read for Closed {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                self.said.read(b)
+            }
+        }
+        impl Write for Closed {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                if self.left == 0 {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                let n = b.len().min(self.left);
+                self.left -= n;
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let p = Pair::new("standby-hangs-up");
+        let sync = |left: usize, said: &'static str| {
+            let conn = move || {
+                let said = std::io::Cursor::new(said.as_bytes().to_vec());
+                Ok(Box::new(Closed { left, said }) as Box<dyn Conn>)
+            };
+            Mirror::new(&p.primary, Box::new(conn)).sync().unwrap_err()
+        };
+        let refused = "{\"error\":\"disk full\"}\n";
+        assert_eq!(sync(0, refused), "the standby: disk full");
+        // it lists its files (none), then hangs up while they are sent
+        let part = "{\"files\":[]}\n{\"error\":\"disk full\"}\n";
+        assert_eq!(sync(200, part), "the standby: disk full");
+        // nothing said: at least who it was
+        for (left, said) in [(0, ""), (200, "{\"files\":[]}\n")] {
+            let e = sync(left, said);
+            assert!(e.starts_with("the standby closed the connection"), "{e}");
+        }
     }
 
     #[test]
