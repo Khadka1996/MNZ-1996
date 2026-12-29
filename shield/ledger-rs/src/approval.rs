@@ -932,6 +932,9 @@ pub(crate) mod tests {
         assert!(check(Some(&r), Some(&LOG), &none(), 100, &far)
             .unwrap_err()
             .contains("at most 7 days"));
+        // exactly 7 days is not
+        let week = signed_by(&[&a], revoke(), 100 + MAX_VALID_SECS);
+        check(Some(&r), Some(&LOG), &none(), 100, &week).unwrap();
         // another log
         assert!(check(Some(&r), Some(&[8u8; 32]), &none(), 100, &s)
             .unwrap_err()
@@ -1040,6 +1043,11 @@ pub(crate) mod tests {
         assert!(check(Some(&r), Some(&LOG), &none(), 100, &s)
             .unwrap_err()
             .contains("at most 12"));
+        // 12 are not too many (these fail for being the same one)
+        s.approvals.pop();
+        assert!(!check(Some(&r), Some(&LOG), &none(), 100, &s)
+            .unwrap_err()
+            .contains("at most"));
         // carol signs a roster change that keeps her keys: welcome, but she
         // holds no role roster, so she is not one of the two it needs
         let mut next = r.clone();

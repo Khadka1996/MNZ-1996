@@ -3378,7 +3378,6 @@ impl Store {
                 "{tenant}/{host} has no key for a day before {before}"
             ));
         }
-        self.may_log(EV_ERASED)?;
         let p = ErasedPayload {
             tenant: tenant.into(),
             host: host.into(),
@@ -3392,7 +3391,8 @@ impl Store {
                 .collect(),
         };
         let p = serde_json::to_string(&p).map_err(|e| e.to_string())?;
-        // logged first: after a crash in between, opening finishes it
+        // logged first: after a crash in between, opening finishes it. With a
+        // roster this is refused unless exactly this erasure was approved.
         self.append_ledger_event(EV_ERASED, "warn", &p)?;
         let ids: Vec<String> = gone.iter().map(|k| k.id.clone()).collect();
         self.vault.erase(&ids)?;
@@ -6106,6 +6106,49 @@ mod tests {
         same_as_full(&s);
     }
 
+    /// `verify` compares both trees of the saved index with the log: one
+    /// wrong tree is enough to report it.
+    #[test]
+    fn verify_finds_either_tree_of_the_saved_index_wrong() {
+        let w = indexed_store("index-trees");
+        let d = w.dir.clone();
+        let n = w.ledger.size();
+        drop(w);
+        let mut other = LogIndex::new();
+        let mut e = crate::bundle::sample_events().remove(0);
+        for k in 0..n as u64 {
+            e.seq_no = k;
+            other.append(&e);
+        }
+        let blamed = |s: &Store| {
+            s.verify()
+                .problems
+                .iter()
+                .any(|p| p.contains("saved index"))
+        };
+        let mut s = Store::open(&d, false).unwrap();
+        assert_eq!(s.from_snapshot, n);
+        assert!(!blamed(&s));
+        std::mem::swap(&mut s.ledger.sha3, &mut other.sha3);
+        assert!(blamed(&s), "only the SHA3-256 tree is wrong");
+        std::mem::swap(&mut s.ledger.sha3, &mut other.sha3);
+        assert!(!blamed(&s));
+        std::mem::swap(&mut s.ledger.rfc6962, &mut other.rfc6962);
+        assert!(blamed(&s), "only the RFC 6962 tree is wrong");
+    }
+
+    /// Events logged after a reader opened the store are no sign that its
+    /// saved index is wrong.
+    #[test]
+    fn events_logged_meanwhile_do_not_make_the_saved_index_wrong() {
+        let mut w = indexed_store("index-meanwhile");
+        let r = Store::open(&w.dir, false).unwrap();
+        assert!(r.from_snapshot > 0);
+        w.submit(&of_host(1, 1000), false).unwrap();
+        assert_eq!(w.ledger.size(), r.ledger.size() + 1);
+        assert!(r.verify().problems.is_empty(), "{:?}", r.verify().problems);
+    }
+
     /// An event changed in events.jsonl after the index was saved: opening
     /// does not read it, but it is never served, and verify finds it.
     #[test]
@@ -6635,6 +6678,32 @@ mod tests {
         assert!(s.verify().problems.is_empty());
     }
 
+    /// Opening for writing keeps `public.json` true: it never drops the C2SP
+    /// keys, adds them if they are not there, and stops if they are others.
+    #[test]
+    fn the_published_c2sp_keys_are_kept_added_or_refused() {
+        let (d, _) = c2sp_store("c2sp-public");
+        let (path, secret) = (d.join(Store::PUBLIC), d.join(Store::C2SP_KEYS));
+        let genuine = std::fs::read(&path).unwrap();
+        // not there: added
+        let mut v: serde_json::Value = serde_json::from_slice(&genuine).unwrap();
+        v.as_object_mut().unwrap().remove("c2sp");
+        std::fs::write(&path, v.to_string()).unwrap();
+        drop(Store::open(&d, true).unwrap());
+        assert!(std::fs::read(&path).unwrap() == genuine, "not added");
+        // the secret file is gone: kept, so that verify still knows them
+        let away = d.join("c2sp.away");
+        std::fs::rename(&secret, &away).unwrap();
+        drop(Store::open(&d, true).unwrap());
+        assert!(std::fs::read(&path).unwrap() == genuine, "dropped");
+        // the keys of another log
+        let (other, _) = c2sp_store("c2sp-public-other");
+        std::fs::copy(other.join(Store::C2SP_KEYS), &secret).unwrap();
+        let e = Store::open(&d, true).err().unwrap();
+        assert!(e.contains("public.json does not match c2sp.json"), "{e}");
+        assert!(std::fs::read(&path).unwrap() == genuine, "replaced");
+    }
+
     #[test]
     fn verify_catches_bad_rotations_and_a_swapped_key_file() {
         // the handover checkpoint was signed before the rotation was logged
@@ -6855,6 +6924,32 @@ mod tests {
         let r = Store::open(&d, false).unwrap();
         same_as_full(&r);
         assert!(r.verify().problems.is_empty(), "{:?}", r.verify().problems);
+    }
+
+    /// A writer that needs an archived file that is not there stops before it
+    /// touches the saved index, even one it cannot use.
+    #[test]
+    fn a_missing_archived_file_stops_the_writer_before_it_changes_anything() {
+        let mut s = indexed_store("archive-untouched");
+        let d = s.dir.clone();
+        let a = s.archive(100).unwrap().unwrap();
+        drop(s);
+        std::fs::rename(&a.file, d.with_file_name("untouched-away.jsonl")).unwrap();
+        let idx = d.join(Store::INDEX);
+        std::fs::write(idx.join(Store::SNAPSHOT), "damaged").unwrap();
+        let files = || {
+            let mut all: Vec<(PathBuf, Vec<u8>)> = std::fs::read_dir(&idx)
+                .unwrap()
+                .map(|f| f.unwrap().path())
+                .map(|p| (p.clone(), std::fs::read(p).unwrap()))
+                .collect();
+            all.sort();
+            all
+        };
+        let before = files();
+        let e = Store::open(&d, true).err().unwrap();
+        assert!(e.contains("which is not there"), "{e}");
+        assert!(files() == before, "the saved index was changed");
     }
 
     fn gunzip(p: &Path) -> Vec<u8> {
@@ -7446,6 +7541,97 @@ mod tests {
             let _ = std::fs::remove_file(d.join(Store::REPLAYED));
             let s = Store::open(&d, false).unwrap();
             assert_eq!(acts(&s), want);
+            assert!(s.verify().problems.is_empty(), "{:?}", s.verify().problems);
+        }
+
+        /// An event is refused: the log records that itself, which is no
+        /// admin action and needs no approval.
+        fn log_a_refusal(s: &mut Store) {
+            let mut e = base_event();
+            e.host_id = "db-9".into();
+            let line = |e: &Event| serde_json::to_string(&Submission::from_event(e, None)).unwrap();
+            s.submit(&line(&e), false).unwrap();
+            e.payload = "another event with its number".into();
+            let n = s.ledger.size();
+            let out = s.submit(&line(&e), false).unwrap();
+            assert!(matches!(out, Outcome::Rejected(_)));
+            assert_eq!(s.ledger.size(), n + 1);
+        }
+
+        /// One sealed event by web-1, two days ago; returns the date before
+        /// which its key may be erased.
+        fn log_something_to_erase(s: &mut Store) -> String {
+            let today = now_secs() / crate::sealed::DAY;
+            s.set_clock((today - 2) * crate::sealed::DAY);
+            s.submit(&signed_line(&[1; 32], 0, 0, "log.line", "user=alice"), true)
+                .unwrap();
+            s.set_clock(now_secs());
+            crate::sealed::date_of(today)
+        }
+
+        #[test]
+        fn without_a_roster_each_action_is_listed_as_what_it_was() {
+            let d = tmpdir("roster-none");
+            Store::init(&d).unwrap();
+            let mut s = Store::open(&d, true).unwrap();
+            s.register_host("acme", "web-1", &agent_key(1)).unwrap();
+            s.seal_records().unwrap();
+            let before = log_something_to_erase(&mut s);
+            log_a_refusal(&mut s);
+            s.erase("acme", "web-1", &before).unwrap();
+            s.revoke_host("acme", "web-1", "retired").unwrap();
+            s.rotate_key(None).unwrap();
+            let acts = |s: &Store| -> Vec<String> {
+                let all = s.admin_actions();
+                assert!(all.iter().all(|x| x.names.is_empty()));
+                all.iter().map(|x| x.action.clone()).collect()
+            };
+            let want = [
+                "register-host",
+                "seal-records",
+                "erase",
+                "revoke-host",
+                "rotate-key",
+            ];
+            assert_eq!(acts(&s), want);
+            drop(s);
+            let s = open_full(&d, false).unwrap();
+            assert_eq!(acts(&s), want);
+            assert!(s.verify().problems.is_empty(), "{:?}", s.verify().problems);
+        }
+
+        #[test]
+        fn an_approved_erasure_is_carried_out_and_names_who_approved_it() {
+            let (d, mut s, a, b) = with_roster("roster-erase");
+            let reg = AdminRequest::RegisterHost {
+                tenant: "acme".into(),
+                host: "web-1".into(),
+                key: agent_key(1),
+            };
+            s.approve_admin(&signed(&s, &[&a], reg)).unwrap();
+            s.register_host("acme", "web-1", &agent_key(1)).unwrap();
+            s.approve_admin(&signed(&s, &[&a, &b], AdminRequest::SealRecords {}))
+                .unwrap();
+            s.seal_records().unwrap();
+            let before = log_something_to_erase(&mut s);
+            log_a_refusal(&mut s);
+            assert!(s
+                .erase("acme", "web-1", &before)
+                .unwrap_err()
+                .contains("not approved"));
+            let erase = AdminRequest::Erase {
+                tenant: "acme".into(),
+                host: "web-1".into(),
+                before: before.clone(),
+            };
+            s.approve_admin(&signed(&s, &[&a, &b], erase)).unwrap();
+            assert_eq!(s.erase("acme", "web-1", &before).unwrap().len(), 1);
+            drop(s);
+            let s = open_full(&d, false).unwrap();
+            let last = s.admin_actions().last().unwrap();
+            assert_eq!(last.action, "erase");
+            assert_eq!(last.names, vec!["alice", "bob"]);
+            assert_eq!(s.admin_actions().len(), 4);
             assert!(s.verify().problems.is_empty(), "{:?}", s.verify().problems);
         }
 

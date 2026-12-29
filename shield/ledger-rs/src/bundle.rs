@@ -1609,6 +1609,36 @@ mod tests {
         assert_eq!(r.mldsa_ok, Some(false));
     }
 
+    /// One bad or missing signature is enough: the report never calls the
+    /// signature valid, nor anything that rests on it, whatever else is fine.
+    #[test]
+    fn one_bad_signature_is_never_reported_as_valid() {
+        let flip = |s: &mut String| {
+            let c = if s.starts_with('0') { "1" } else { "0" };
+            s.replace_range(..1, c);
+        };
+        let ed = |b: &mut Bundle| flip(&mut b.signatures.ed25519.as_mut().unwrap().signature);
+        let ml = |b: &mut Bundle| flip(&mut b.signatures.mldsa.as_mut().unwrap().signature);
+        let no_ml = |b: &mut Bundle| b.signatures.mldsa = None;
+        type Case<'a> = (&'a dyn Fn(&mut Bundle), [Option<bool>; 3]);
+        let cases: [Case; 3] = [
+            (&ed, [Some(true), Some(false), Some(true)]),
+            (&ml, [Some(true), Some(true), Some(false)]),
+            (&no_ml, [Some(false), Some(true), None]),
+        ];
+        for (spoil, parts) in cases {
+            let mut b = sample_bundle(false);
+            spoil(&mut b);
+            let r = v(&b);
+            // only the part meant to be bad is
+            assert_eq!([r.alg_ok, r.ed25519_ok, r.mldsa_ok], parts, "{r:?}");
+            assert_eq!(r.inclusion_ok, Some(true));
+            assert!(!r.signature_valid, "{r:?}");
+            assert!(!r.identity_authenticated && !r.inclusion_verified, "{r:?}");
+            assert!(!r.history_continuity_verified && !r.overall_ok, "{r:?}");
+        }
+    }
+
     #[test]
     fn json_round_trip() {
         let b = sample_bundle(false);
