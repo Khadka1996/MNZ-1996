@@ -22,6 +22,10 @@ on:
         description: Only mutate these files (a glob, for a small trial run; empty = all)
         type: string
         default: ""
+      shards:
+        description: Only these shards, as a JSON list such as [13, 14] (to repeat some; empty = all 60)
+        type: string
+        default: ""
       fuzz_minutes:
         description: Minutes per fuzz target (0 = no fuzzing, at most 300)
         type: number
@@ -43,9 +47,7 @@ jobs:
       fail-fast: false
       max-parallel: 12   # leaves runners free for ordinary pushes
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
-                20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
-                40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59]
+        shard: ${{ fromJSON(inputs.shards || '[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59]') }}
     steps:
       - name: Check out
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -68,6 +70,9 @@ jobs:
 
       # A test that fails is tried once more, so a passing hiccup is not
       # counted as catching a mutant. The tests must pass unchanged first.
+      # A mutant can turn a loop into one that fills the memory, which would
+      # take the whole runner down: each test program gets at most 3 GiB
+      # (4 run at once, on 16 GB), so such a test fails instead.
       - name: Test this shard's mutants
         id: run
         working-directory: shield/ledger-rs
@@ -76,6 +81,7 @@ jobs:
           MNZ_REQUIRE_HSM_TESTS: "1"
           MNZ_REQUIRE_TPM_TESTS: "1"
           NEXTEST_RETRIES: "1"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: prlimit --as=3221225472
           CARGO_TERM_COLOR: never
           SHARD: ${{ matrix.shard }}
           FILES: ${{ inputs.mutant_files }}
@@ -127,7 +133,11 @@ jobs:
         run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern 'mutants-*' --dir results
 
       - name: Add them up
+        env:
+          ONLY: ${{ inputs.shards }}
         run: |
+          wanted=$SHARDS
+          [ -z "$ONLY" ] || wanted=$(jq length <<< "$ONLY")
           count() { cat results/*/"$1.txt" 2> /dev/null | wc -l; }
           shards=$(ls -d results/mutants-* | wc -l)
           expected=$(cat results/*/expected | awk '{n += $1} END {print n + 0}')
@@ -140,14 +150,14 @@ jobs:
             echo "|---|---|---|---|---|---|"
             echo "| $expected | $caught | $timeout | $unviable | **$missed** | $((expected - tested)) |"
             echo
-            echo "Shards reporting: $shards of $SHARDS"
+            echo "Shards reporting: $shards of $wanted (of $SHARDS in a full run)"
             for f in missed timeout; do
               echo; echo "### $f"; echo '```'
               cat results/*/"$f.txt" 2> /dev/null | sort || true
               echo '```'
             done
           } | tee -a "$GITHUB_STEP_SUMMARY"
-          [ "$shards" = "$SHARDS" ] && [ "$tested" = "$expected" ]
+          [ "$shards" = "$wanted" ] && [ "$tested" = "$expected" ]
 
   fuzz-targets:
     name: List the fuzz targets
