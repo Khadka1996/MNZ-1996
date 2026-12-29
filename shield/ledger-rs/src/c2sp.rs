@@ -1469,4 +1469,32 @@ mod tests {
         note.extend_from_slice("\n\n\u{2014} o AAAAAAA=\n".as_bytes());
         assert!(Note::parse(&note).is_err());
     }
+
+    #[test]
+    fn names_and_notes_at_their_limits() {
+        assert!(valid_name(&"a".repeat(255)) && !valid_name(&"a".repeat(256)));
+        assert!(!valid_name("a\u{1}b") && !valid_name("a\u{1f}b"));
+        assert_eq!(log().origin(), log().vkeys()[0].name);
+        let of = |n: usize| {
+            let sig = "\n\u{2014} a AAAAAAA=\n";
+            let mut s = "a".repeat(n - sig.len() - 1);
+            s.push('\n');
+            s.push_str(sig);
+            assert_eq!(s.len(), n);
+            Note::parse(s.as_bytes())
+        };
+        assert!(of(MAX_NOTE_BYTES).is_ok(), "{:?}", of(MAX_NOTE_BYTES));
+        for n in [MAX_NOTE_BYTES + 1, MAX_NOTE_BYTES + 2] {
+            assert!(of(n).unwrap_err().contains("larger than"));
+        }
+    }
+
+    #[test]
+    fn a_leaf_and_its_path_give_the_root() {
+        let leaves: Vec<Hash> = (0..5u8).map(|i| leaf_hash(&[i])).collect();
+        let path = inclusion_proof(&leaves, 3);
+        let root = root_from_proof(&leaves[3], 3, 5, &path);
+        assert_eq!(root, Some(merkle_root(&leaves)));
+        assert_eq!(root_from_proof(&leaves[3], 3, 5, &path[1..]), None);
+    }
 }

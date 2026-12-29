@@ -1030,6 +1030,24 @@ pub(crate) mod tests {
             .contains("needs 2"));
         let both_keys = signed_by(&[&a, &b, &b2], set(&rekeyed), 200);
         check(Some(&first), Some(&LOG), &none(), 100, &both_keys).unwrap();
+
+        // a new key of either kind is a new key: without bob, no one says
+        // that he holds it
+        let half = |ed, ml| AdminKey::from_seeds("bob", &[ed; 32], &[ml; 32]).unwrap();
+        assert_eq!(half(2, 102).person(vec![]), b.person(vec![]));
+        let three = roster(&[&a, &b, &c], 2);
+        for new in [half(2, 122), half(22, 102)] {
+            let next = roster(&[&a, &new, &c], 2);
+            let s = signed_by(&[&a, &c], set(&next), 200);
+            assert!(check(Some(&three), Some(&LOG), &none(), 100, &s)
+                .unwrap_err()
+                .contains("bob has not signed"));
+        }
+        // while one whose keys stay as they were need not sign
+        let mut next = three.clone();
+        next.need.hosts = 1;
+        let s = signed_by(&[&a, &c], set(&next), 200);
+        check(Some(&three), Some(&LOG), &none(), 100, &s).unwrap();
     }
 
     #[test]
@@ -1169,5 +1187,19 @@ pub(crate) mod tests {
             payload.len()
         );
         check(None, Some(&LOG), &none(), 100, &s).unwrap();
+    }
+
+    #[test]
+    fn a_proposal_may_be_as_long_as_a_payload_and_no_longer() {
+        let max = crate::store::MAX_PAYLOAD;
+        for (n, too_long) in [(max, false), (max + 1, true), (max + 2, true)] {
+            let s = Signed {
+                proposal: "x".repeat(n),
+                approvals: vec![],
+                opening: None,
+            };
+            let e = check(None, Some(&LOG), &none(), 100, &s).unwrap_err();
+            assert_eq!(e.contains("too long"), too_long, "{n}: {e}");
+        }
     }
 }

@@ -3658,4 +3658,59 @@ mod tests {
         assert!(lifetime_ok(&*v, &chain, at(i64::MAX), Duration::MAX).is_ok());
         assert!(lifetime_ok(&*v, &[], now, day).is_err());
     }
+
+    #[test]
+    fn a_connected_host_is_never_forgotten() {
+        let hosts = Arc::new(Hosts::default());
+        let cfg = IngestConfig {
+            max_conns_per_host: 1,
+            rate: 10,
+            ..Default::default()
+        };
+        let open = hosts.enter("a", &cfg).unwrap();
+        // idle for long: its bucket and quota are full, but it is connected
+        hosts.lock().get_mut("a").unwrap().bucket.at -= Duration::from_secs(60);
+        drop(hosts.enter("b", &cfg).unwrap());
+        assert!(hosts.enter("a", &cfg).is_err());
+        drop(open);
+        assert!(hosts.enter("a", &cfg).is_ok());
+    }
+
+    #[test]
+    fn an_answered_line_no_longer_counts_as_waiting() {
+        let hosts = Arc::new(Hosts::default());
+        let cfg = IngestConfig::default();
+        let slot = hosts.enter("web-1.acme", &cfg).unwrap();
+        let mut a = Ahead::new(&slot);
+        for len in [100, 40] {
+            let (tx, rx) = mpsc::channel();
+            tx.send((Reply::from_outcome(Ok(Outcome::AlreadyLogged)), 0))
+                .unwrap();
+            a.waiting.push_back((rx, len));
+            a.bytes += len;
+        }
+        let (mut out, mut rejects) = (Vec::new(), 0);
+        a.answer(&mut out, &mut rejects, &cfg).unwrap();
+        assert_eq!((a.bytes, a.waiting.len()), (40, 1));
+        a.answer(&mut out, &mut rejects, &cfg).unwrap();
+        assert_eq!((a.bytes, a.waiting.len()), (0, 0));
+        assert_eq!(out.iter().filter(|&&b| b == b'\n').count(), 2);
+    }
+
+    #[test]
+    fn a_proof_is_a_signature_of_a_possible_length() {
+        assert_eq!(hex_proof(&"ab".repeat(80)).unwrap().len(), 80);
+        assert_eq!(hex_proof("ab").unwrap(), [0xab]);
+        for bad in ["", "xy", &"ab".repeat(81)] {
+            assert!(hex_proof(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn standby_options_without_a_standby_are_refused() {
+        for o in ["--standby-name", "--standby-cert", "--standby-key"] {
+            let e = ingest_cfg(&[o, "x"]).err().unwrap();
+            assert!(e.contains("go with --standby"), "{o}: {e}");
+        }
+    }
 }

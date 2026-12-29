@@ -1738,4 +1738,23 @@ mod tests {
             .unwrap()
             .contains("rotations.jsonl line 1"));
     }
+
+    #[test]
+    fn a_witness_that_cannot_give_up_its_fresh_start_does_not_countersign() {
+        let signer = HybridCheckpointSigner::from_seeds(&[1; 32], &[2; 32]);
+        let d = crate::fsutil::test_dir("stuck-marker").join("w");
+        Witness::init(&d, &signer.key_id()).unwrap();
+        // the marker cannot be removed (here: it is a folder)
+        let marker = d.join(NEVER_COUNTERSIGNED);
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        let mut w = Witness::open(&d).unwrap();
+        let led = led_with(&["x", "y"]);
+        match w.observe(&bundle_for(&led, &signer, 1, 10, None)) {
+            Err(ObserveError::Rejected(m)) => assert!(m.contains(NEVER_COUNTERSIGNED), "{m}"),
+            r => panic!("{r:?}"),
+        }
+        assert!(w.state.is_none() && w.history().is_empty());
+        assert!(!d.join("state.json").exists());
+    }
 }

@@ -598,3 +598,149 @@ pub fn submit_via(
     }
     Err("the witness kept changing its size: giving up".into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::c2sp::LogSigner;
+    use crate::fsutil::test_dir;
+    use std::cell::RefCell;
+
+    const ORIGIN: &str = "log.example/test";
+
+    fn log() -> LogSigner {
+        LogSigner::new(ORIGIN, Box::new(SeedSigner::new(&[1; 32])), &[2; 32]).unwrap()
+    }
+
+    fn leaves(n: usize) -> Vec<Hash> {
+        (0..n as u64)
+            .map(|i| c2sp::leaf_hash(&i.to_be_bytes()))
+            .collect()
+    }
+
+    fn signed(n: usize) -> String {
+        log()
+            .sign(n as u64, c2sp::merkle_root(&leaves(n)), 1000)
+            .unwrap()
+    }
+
+    fn prove(from: u64, to: u64) -> Result<Vec<Hash>, String> {
+        Ok(c2sp::consistency_proof(&leaves(to as usize), from as usize))
+    }
+
+    fn witness() -> TlogWitness {
+        let key = CosignerKey::Ed25519(Box::new(SeedSigner::new(&[3; 32])));
+        let me = Cosigner::new("witness.example/w", key).unwrap();
+        TlogWitness::new(vec![me], log().vkeys().to_vec()).unwrap()
+    }
+
+    fn answer(w: &RefCell<TlogWitness>, body: &[u8]) -> http1::Response {
+        let mut w = w.borrow_mut();
+        let r = match w.add_checkpoint(body, 2000) {
+            Ok(a) => w.commit(a),
+            Err(r) => r,
+        };
+        http1::Response {
+            status: r.status,
+            content_type: Some(r.content_type.into()),
+            body: r.body,
+        }
+    }
+
+    #[test]
+    fn a_log_catches_up_with_what_the_witness_holds() {
+        let w = RefCell::new(witness());
+        let keys = w.borrow().vkeys();
+        let sent = RefCell::new(0);
+        let post = |path: &str, body: &[u8]| {
+            assert_eq!(path, "/add-checkpoint");
+            *sent.borrow_mut() += 1;
+            Ok(answer(&w, body))
+        };
+        // new to the witness, then grown, then the same size again
+        for (n, posts) in [(4, 1), (9, 2), (9, 2)] {
+            *sent.borrow_mut() = 0;
+            let c = signed(n);
+            let (note, v) = submit_via(&post, &c, prove, &keys).unwrap();
+            assert!(note.starts_with(&c));
+            assert_eq!((v.len(), *sent.borrow()), (1, posts), "size {n}");
+            assert_eq!(w.borrow().head(ORIGIN).unwrap().size, n as u64);
+        }
+        // an older checkpoint than the witness holds: said so, not proved
+        let never = |_, _| -> Result<Vec<Hash>, String> { panic!("nothing to prove") };
+        let e = submit_via(&post, &signed(4), never, &keys).unwrap_err();
+        assert!(e.contains("larger than this checkpoint (4)"), "{e}");
+    }
+
+    #[test]
+    fn a_witness_that_answers_oddly_is_given_up_on() {
+        let keys = witness().vkeys();
+        let reply = |status, kind: &str, body: &str| http1::Response {
+            status,
+            content_type: Some(kind.into()),
+            body: body.into(),
+        };
+        let size = crate::tlog_witness::SIZE_CONTENT_TYPE;
+        let same = |_: &str, _: &[u8]| Ok(reply(409, size, "2\n"));
+        let e = submit_via(&same, &signed(4), prove, &keys).unwrap_err();
+        assert!(e.contains("409 at size 2 twice"), "{e}");
+        let next = RefCell::new(0);
+        let moving = |_: &str, _: &[u8]| {
+            *next.borrow_mut() += 1;
+            Ok(reply(409, size, &format!("{}\n", next.borrow())))
+        };
+        let e = submit_via(&moving, &signed(4), prove, &keys).unwrap_err();
+        assert!(e.contains("kept changing"), "{e}");
+        // its text is shown without what could drive a terminal
+        let rude = |_: &str, _: &[u8]| Ok(reply(403, TEXT, "no \u{1b}[2J\nway"));
+        let e = submit_via(&rude, &signed(4), prove, &keys).unwrap_err();
+        assert!(e.ends_with(": no [2Jway"), "{e:?}");
+    }
+
+    #[test]
+    fn a_log_list_that_cannot_be_read_is_not_an_empty_one() {
+        let d = test_dir("c2sp-log-list");
+        let p = d.join(LOGS);
+        assert_eq!(read_log_keys(&p).unwrap(), vec![]);
+        fs::create_dir(&p).unwrap();
+        assert!(read_log_keys(&p).unwrap_err().contains(LOGS));
+    }
+
+    #[test]
+    fn what_a_request_came_to_is_logged() {
+        let d = test_dir("c2sp-service-log");
+        WitnessDir::init(&d, "witness.example/w").unwrap();
+        WitnessDir::add_logs(&d, &log().vkeys()).unwrap();
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let to = said.clone();
+        let svc = Service::new(
+            WitnessDir::open(&d).unwrap(),
+            "",
+            Box::new(move |s: &str| to.lock().unwrap().push(s.to_string())),
+        );
+        let send = |body: Vec<u8>| {
+            let req = Request {
+                method: "POST".into(),
+                target: "/add-checkpoint".into(),
+                headers: vec![],
+                body,
+                keep_alive: false,
+            };
+            svc.handle(&req).0.status
+        };
+        let first = AddCheckpoint {
+            old_size: 0,
+            proof: vec![],
+            checkpoint: signed(4).into_bytes(),
+        }
+        .encode();
+        assert_eq!(send(first.clone()), 200);
+        assert_eq!(send(first), 409);
+        assert_eq!(send(b"old 0\n".to_vec()), 400);
+        let said = said.lock().unwrap();
+        assert_eq!(said.len(), 3, "{said:?}");
+        assert_eq!(said[0], format!("200 cosigned {ORIGIN} at size 4"));
+        assert_eq!(said[1], "409 stale old size (this witness holds size 4)");
+        assert!(said[2].starts_with("400 no blank line"), "{said:?}");
+    }
+}

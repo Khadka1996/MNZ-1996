@@ -765,8 +765,48 @@ mod tests {
             "2026/01/01",
             "+026-01-01",
             "2026-01-00",
+            "2026-01-011",
+            "2026-01/01",
+            "2100-02-29",
         ] {
             assert!(day_of(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_key_that_could_not_be_destroyed_is_reported() {
+        let d = test_dir("sealed-wipe");
+        // nothing there: nothing to do
+        wipe(&d.join("none")).unwrap();
+        // there, but not a file that can be written over
+        let dir = d.join("dir");
+        fs::create_dir(&dir).unwrap();
+        assert!(wipe(&dir).unwrap_err().contains("dir"));
+        // written over, but its folder does not let it go
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |m| fs::set_permissions(&dir, fs::Permissions::from_mode(m)).unwrap();
+            let key = dir.join("key");
+            fs::write(&key, [7; 100]).unwrap();
+            mode(0o500);
+            // (root may remove it all the same)
+            let root = fs::write(dir.join("probe"), b"").is_ok();
+            let r = wipe(&key);
+            mode(0o700);
+            if !root {
+                assert!(r.unwrap_err().contains("key"));
+                assert_eq!(fs::read(&key).unwrap(), [0; 100]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_vault_that_cannot_be_read_is_not_an_empty_one() {
+        let d = test_dir("sealed-unreadable");
+        let v = Vault::new(&d);
+        assert_eq!(v.keys().unwrap().0.len(), 0);
+        fs::write(d.join(VAULT), b"not a folder").unwrap();
+        assert!(v.keys().is_err());
     }
 }

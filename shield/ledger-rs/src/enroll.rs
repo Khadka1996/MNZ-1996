@@ -705,4 +705,16 @@ mod tests {
         assert!(new_token(&d, "acme", "web-1", 60, 0).is_err());
         assert!(check_token(&d, &[0; 32], "acme", "web-1", 0).is_err());
     }
+
+    #[test]
+    fn a_book_that_cannot_be_read_is_not_an_empty_one() {
+        let d = tmp("unreadable");
+        assert_eq!(drop_tokens(&d, "acme", "web-1", 1).unwrap(), 0);
+        std::fs::create_dir(d.join(TOKENS_FILE)).unwrap();
+        std::fs::create_dir(d.join(ISSUED_FILE)).unwrap();
+        let e = drop_tokens(&d, "acme", "web-1", 1).unwrap_err();
+        assert!(e.contains(TOKENS_FILE), "{e}");
+        let e = issuers(&d).unwrap_err();
+        assert!(e.contains(ISSUED_FILE), "{e}");
+    }
 }

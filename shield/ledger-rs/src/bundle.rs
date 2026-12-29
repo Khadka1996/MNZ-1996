@@ -2064,6 +2064,8 @@ mod tests {
         );
         assert!(!counts(&b, vec![other.clone()]));
         assert!(!counts(&b, vec![both.clone(), other]));
+        // the same pin twice is one pin
+        assert!(counts(&b, vec![both.clone(), both.clone()]));
         // without its ML-DSA signature, a hybrid pin does not count
         let mut bare = b.clone();
         bare.witness_cosignatures[0].mldsa44 = None;

@@ -6926,6 +6926,162 @@ mod tests {
         assert!(r.verify().problems.is_empty(), "{:?}", r.verify().problems);
     }
 
+    /// An event counts as an approved action only if it is that action, on
+    /// what was approved: the type and every field.
+    #[test]
+    fn an_approval_covers_exactly_the_event_it_names() {
+        use serde_json::json;
+        let (ed, other) = ("ab".repeat(32), "cd".repeat(32));
+        let (t, h) = ("acme".to_string(), "web-1".to_string());
+        let cases = [
+            (
+                AdminRequest::RevokeHost {
+                    tenant: t.clone(),
+                    host: h.clone(),
+                    reason: "gone".into(),
+                },
+                EV_HOST_REVOKED,
+                json!({"tenant": "acme", "host": "web-1", "reason": "gone"}),
+                vec!["tenant", "host", "reason"],
+            ),
+            (
+                AdminRequest::Erase {
+                    tenant: t.clone(),
+                    host: h.clone(),
+                    before: "2026-01-01".into(),
+                },
+                EV_ERASED,
+                json!({"tenant": "acme", "host": "web-1", "before": "2026-01-01", "keys": []}),
+                vec!["tenant", "host", "before"],
+            ),
+            (
+                AdminRequest::RegisterHost {
+                    tenant: t,
+                    host: h,
+                    key: ed.clone(),
+                },
+                EV_HOST_REGISTERED,
+                json!({"tenant": "acme", "host": "web-1", "ed25519": ed}),
+                vec!["tenant", "host", "ed25519"],
+            ),
+        ];
+        let event = |typ: &str, p: &serde_json::Value| Event {
+            event_type: typ.into(),
+            payload: p.to_string(),
+            ..base_event()
+        };
+        for (req, typ, payload, fields) in &cases {
+            assert!(does(req, &event(typ, payload)), "{typ}");
+            assert!(!does(req, &event(EV_SEALING, payload)), "{typ}");
+            for f in fields {
+                let mut p = payload.clone();
+                p[*f] = json!(other);
+                assert!(!does(req, &event(typ, &p)), "{typ}: another {f}");
+            }
+        }
+        assert!(does(
+            &AdminRequest::SealRecords {},
+            &event(EV_SEALING, &json!({}))
+        ));
+        assert!(!does(
+            &AdminRequest::SealRecords {},
+            &event(EV_ERASED, &json!({}))
+        ));
+    }
+
+    #[test]
+    fn a_consistency_proof_is_only_given_within_the_log() {
+        let (d, _) = c2sp_store("c2sp-proof-bounds");
+        let s = Store::open(&d, false).unwrap();
+        let n = s.ledger.size() as u64;
+        for (old, new) in [(1, n), (n, n), (n - 1, n), (1, 1)] {
+            s.c2sp_consistency_proof(old, new).unwrap();
+        }
+        for (old, new) in [(2, 1), (n, n - 1), (1, n + 1), (1, n + 2), (n + 1, n + 1)] {
+            let e = s.c2sp_consistency_proof(old, new).unwrap_err();
+            assert!(e.contains("no consistency proof"), "{old}..{new}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_c2sp_key_file_must_say_where_its_key_is() {
+        let d = crate::fsutil::test_dir("c2sp-key-file");
+        let seed = "11".repeat(32);
+        let public = agent_public_key(&[1; 32]);
+        let token = serde_json::json!({
+            "module": "/nonexistent/libtoken.so",
+            "token": "t",
+            "key": "k",
+            "public_key": to_hex(&public),
+        });
+        let mut n = 0;
+        let mut load = |version: u64, with: &[(&str, serde_json::Value)]| {
+            let mut v = serde_json::json!({
+                "version": version,
+                "origin": "a.example/log",
+                "mldsa44_seed": seed,
+            });
+            for (k, x) in with {
+                v[*k] = x.clone();
+            }
+            n += 1;
+            let p = d.join(format!("{n}.json"));
+            create_secret(&p, v.to_string().as_bytes()).unwrap();
+            C2spKeysFile::load(&p)
+        };
+        let ed = ("ed25519_seed", serde_json::json!(seed));
+        let tk = ("ed25519_pkcs11", token);
+        assert!(load(1, std::slice::from_ref(&ed)).is_ok());
+        // the public key is known without the token
+        let s = load(2, std::slice::from_ref(&tk)).unwrap();
+        assert_eq!(s.vkeys()[0].public_key, public);
+        for (version, with) in [
+            (1, vec![]),
+            (1, vec![tk.clone()]),
+            (2, vec![ed.clone()]),
+            (2, vec![ed.clone(), tk.clone()]),
+        ] {
+            let e = load(version, &with).err().unwrap();
+            assert!(e.contains("do not match"), "{e}");
+        }
+        let e = load(3, &[ed]).err().unwrap();
+        assert!(e.contains("unsupported version"), "{e}");
+    }
+
+    /// A file that is there but cannot be read is an error, never taken for
+    /// one that is not there.
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_a_missing_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut s = indexed_store("no-access");
+        let d = s.dir.clone();
+        let a = s.archive(100).unwrap().unwrap();
+        drop(s);
+        let mode = |p: &Path, m| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        // the log itself
+        let list = a.file.parent().unwrap().join("archived.json");
+        assert!(list.exists(), "{}", list.display());
+        for p in [
+            d.join(Store::PUBLIC),
+            d.join(Store::EVENTS),
+            a.file.clone(),
+            list,
+        ] {
+            mode(&p, 0o000);
+            // (root reads it all the same)
+            let root = std::fs::File::open(&p).is_ok();
+            let e = open_full(&d, false).err();
+            mode(&p, 0o600);
+            if !root {
+                let e = e.unwrap_or_else(|| panic!("{}: opened", p.display()));
+                assert!(e.contains("ermission denied"), "{}: {e}", p.display());
+            }
+        }
+        assert!(open_full(&d, false).is_ok());
+    }
+
     /// A writer that needs an archived file that is not there stops before it
     /// touches the saved index, even one it cannot use.
     #[test]

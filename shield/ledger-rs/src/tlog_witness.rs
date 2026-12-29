@@ -499,7 +499,7 @@ pub fn cosigned_note(
 mod tests {
     use super::*;
     use crate::c2sp::{leaf_hash, CosignerKey, LogSigner, MlDsa44Key};
-    use crate::SeedSigner;
+    use crate::{Ed25519Signer, SeedSigner};
 
     const ORIGIN: &str = "log.example/test";
 
@@ -843,5 +843,103 @@ mod tests {
             }
             let _ = post(&mut w, &b);
         }
+    }
+
+    #[test]
+    fn restoring_an_older_head_never_takes_the_witness_back() {
+        let head = |n: usize| {
+            let mut w = witness();
+            assert_eq!(post(&mut w, &req(0, vec![], &signed(n))).status, 200);
+            w.head(ORIGIN).unwrap().note.clone()
+        };
+        let (old, new) = (head(4), head(9));
+        for order in [[&old, &new], [&new, &old]] {
+            let mut w = witness();
+            for note in order {
+                assert_eq!(w.restore(note), Ok(true));
+            }
+            assert_eq!(w.head(ORIGIN).unwrap().size, 9);
+            assert_eq!(w.head(ORIGIN).unwrap().note, new);
+        }
+    }
+
+    #[test]
+    fn extension_lines_are_cosigned_only_without_mldsa44() {
+        let text = format!(
+            "{ORIGIN}\n3\n{}\nan extension\n",
+            b64(&c2sp::merkle_root(&leaves(3)))
+        );
+        let key = SeedSigner::new(&[1; 32]);
+        let vkey = Vkey::new(ORIGIN, c2sp::SIG_ED25519, &key.public_key()).unwrap();
+        let note = Note {
+            sigs: vec![NoteSig {
+                name: ORIGIN.into(),
+                key_id: vkey.key_id,
+                sig: key.sign(text.as_bytes()).unwrap().to_vec(),
+            }],
+            text,
+        }
+        .encode();
+        let r = post(&mut witness(), &req(0, vec![], &note));
+        assert_eq!(r.status, 400, "{r:?}");
+        let mut ed = witness_keys("witness.example/w");
+        ed.truncate(1);
+        let mut w = TlogWitness::new(ed, log().vkeys().to_vec()).unwrap();
+        let r = post(&mut w, &req(0, vec![], &note));
+        assert_eq!(r.status, 200, "{r:?}");
+        cosigned_note(&note, &r.body, &w.vkeys()).unwrap();
+    }
+
+    #[test]
+    fn a_key_under_the_logs_name_that_is_not_listed_is_not_recorded() {
+        let mut w = witness();
+        let mine = signed(5);
+        // another key signs under the log's own name
+        let other = LogSigner::new(ORIGIN, Box::new(SeedSigner::new(&[8; 32])), &[8; 32]).unwrap();
+        let theirs = other.sign(5, c2sp::merkle_root(&leaves(5)), 1000).unwrap();
+        let mut note = Note::parse(mine.as_bytes()).unwrap();
+        let foreign = Note::parse(theirs.as_bytes()).unwrap();
+        assert_eq!(note.text, foreign.text);
+        note.sigs.extend(foreign.sigs.iter().cloned());
+        let r = post(&mut w, &req(0, vec![], &note.encode()));
+        assert_eq!(r.status, 200, "{r:?}");
+        let kept = Note::parse(w.head(ORIGIN).unwrap().note.as_bytes()).unwrap();
+        assert_eq!(kept.sigs.len(), 4);
+        for s in &foreign.sigs {
+            assert!(kept.sigs.iter().all(|k| k.key_id != s.key_id));
+        }
+    }
+
+    #[test]
+    fn a_response_that_is_not_signature_lines_is_refused_as_such() {
+        let mut w = witness();
+        let wk = w.vkeys();
+        let c = signed(2);
+        let r = post(&mut w, &req(0, vec![], &c));
+        let good = String::from_utf8(r.body).unwrap();
+        cosigned_note(&c, good.as_bytes(), &wk).unwrap();
+        for bad in [
+            String::new(),
+            good.trim_end().to_string(),
+            format!("{good}\n"),
+            format!("x\n\n{good}"),
+        ] {
+            let e = cosigned_note(&c, bad.as_bytes(), &wk).unwrap_err();
+            assert!(e.contains("not a list of signature lines"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_request_may_be_as_large_as_the_limit_and_no_larger() {
+        let of = |n: usize| {
+            let mut b = b"old 0\n\n".to_vec();
+            b.resize(n, b'a');
+            AddCheckpoint::parse(&b)
+        };
+        assert!(of(MAX_REQUEST).is_ok());
+        for n in [MAX_REQUEST + 1, MAX_REQUEST + 2] {
+            assert!(of(n).unwrap_err().contains("larger than"));
+        }
+        assert_eq!(witness().name(), "witness.example/w");
     }
 }

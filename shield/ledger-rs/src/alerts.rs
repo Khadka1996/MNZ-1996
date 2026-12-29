@@ -635,4 +635,12 @@ mod tests {
         assert!(State::load(&p).unwrap_err().contains("alerts.json"));
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    #[test]
+    fn a_state_that_cannot_be_read_is_not_a_fresh_one() {
+        let d = crate::fsutil::test_dir("alert-state-unreadable");
+        let p = d.join("alerts.json");
+        std::fs::create_dir(&p).unwrap();
+        assert!(State::load(&p).unwrap_err().contains("alerts.json"));
+    }
 }

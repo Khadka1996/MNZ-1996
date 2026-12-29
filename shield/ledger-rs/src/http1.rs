@@ -757,4 +757,170 @@ mod tests {
             .unwrap()
             .contains("Connection: close\r\n"));
     }
+
+    #[test]
+    fn a_head_may_be_as_large_as_the_limits_and_no_larger() {
+        let sized = |n: usize| {
+            let start = "GET / HTTP/1.1\r\nHost: a\r\nX: ";
+            format!("{start}{}\r\n\r\n", "x".repeat(n - start.len() - 4))
+        };
+        assert_eq!(sized(8192).len(), 8192);
+        assert_eq!(status(&sized(8192)), 200);
+        assert_eq!(status(&sized(8193)), 431);
+        assert_eq!(status(&sized(8194)), 431);
+        // the Host line and `n - 1` more
+        let lines = |n: usize| {
+            let more = "X: y\r\n".repeat(n - 1);
+            format!("GET / HTTP/1.1\r\nHost: a\r\n{more}\r\n")
+        };
+        assert_eq!(status(&lines(MAX_HEADERS)), 200);
+        assert_eq!(status(&lines(MAX_HEADERS + 1)), 431);
+        assert_eq!(status(&lines(MAX_HEADERS + 2)), 431);
+    }
+
+    #[test]
+    fn a_body_may_be_as_large_as_the_limit_and_no_larger() {
+        let post = |len: &str, body: usize| {
+            let body = "b".repeat(body);
+            status(&format!(
+                "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {len}\r\n\r\n{body}"
+            ))
+        };
+        assert_eq!(post("100", 100), 200);
+        assert_eq!(post("101", 101), 413);
+        // a length has at most 19 digits, however small the number
+        assert_eq!(post("0000000000000000005", 5), 200);
+        assert_eq!(post("00000000000000000005", 5), 400);
+        assert_eq!(post("000000000000000000005", 5), 400);
+    }
+
+    #[test]
+    fn a_target_with_a_control_character_is_refused() {
+        assert_eq!(status("GET /a HTTP/1.1\r\nHost: a\r\n\r\n"), 200);
+        assert_eq!(status("GET /a\u{7f} HTTP/1.1\r\nHost: a\r\n\r\n"), 400);
+        assert_eq!(status("GET /a\tb HTTP/1.1\r\nHost: a\r\n\r\n"), 400);
+        assert_eq!(status("GET a HTTP/1.1\r\nHost: a\r\n\r\n"), 400);
+    }
+
+    /// Gives what it has, then has nothing more in time.
+    struct Slow<'a>(&'a [u8], std::io::ErrorKind);
+
+    impl Read for Slow<'_> {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.is_empty() {
+                return Err(self.1.into());
+            }
+            self.0.read(b)
+        }
+    }
+
+    #[test]
+    fn a_request_cut_short_by_the_clock_is_answered_408() {
+        use std::io::ErrorKind::{ConnectionReset, TimedOut, WouldBlock};
+        let whole = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nab";
+        let got = |raw: &str, kind| {
+            let mut r = BufReader::new(Slow(raw.as_bytes(), kind));
+            read_request(&mut r, &mut Vec::new(), 100)
+                .unwrap_err()
+                .status
+        };
+        for kind in [TimedOut, WouldBlock] {
+            assert_eq!(got(whole, kind), 408, "in the body");
+            assert_eq!(got(&whole[..30], kind), 408, "in the head");
+            assert_eq!(got("", kind), 0, "idle between requests: no answer");
+        }
+        assert_eq!(got(whole, ConnectionReset), 0);
+        assert_eq!(got(&whole[..30], ConnectionReset), 0);
+    }
+
+    #[test]
+    fn every_status_sent_has_its_name() {
+        for (status, name) in [
+            (100, "Continue"),
+            (200, "OK"),
+            (400, "Bad Request"),
+            (403, "Forbidden"),
+            (404, "Not Found"),
+            (405, "Method Not Allowed"),
+            (408, "Request Timeout"),
+            (409, "Conflict"),
+            (411, "Length Required"),
+            (413, "Content Too Large"),
+            (417, "Expectation Failed"),
+            (422, "Unprocessable Content"),
+            (431, "Request Header Fields Too Large"),
+            (500, "Internal Server Error"),
+            (501, "Not Implemented"),
+            (503, "Service Unavailable"),
+            (505, "HTTP Version Not Supported"),
+            (299, "Status"),
+        ] {
+            assert_eq!(reason(status), name);
+        }
+    }
+
+    #[test]
+    fn a_response_may_be_as_large_as_the_limit_and_no_larger() {
+        const MAX: usize = MAX_RESPONSE_BODY;
+        let read = |head: String, body: usize| {
+            let mut raw = head.into_bytes();
+            raw.resize(raw.len() + body, b'b');
+            read_response(&mut raw.as_slice()).map(|r| r.body.len())
+        };
+        let with_length =
+            |n: usize| read(format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\n\r\n"), n);
+        let to_the_end = |n: usize| read("HTTP/1.1 200 OK\r\n\r\n".into(), n);
+        for of in [&with_length as &dyn Fn(usize) -> _, &to_the_end] {
+            assert_eq!(of(MAX), Ok(MAX));
+            for n in [MAX + 1, MAX + 2] {
+                assert_eq!(of(n), Err("response too large".to_string()));
+            }
+        }
+        let chunks = |sizes: &[usize]| {
+            let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            for n in sizes {
+                raw.extend_from_slice(format!("{n:x}\r\n").as_bytes());
+                raw.resize(raw.len() + n, b'b');
+                raw.extend_from_slice(b"\r\n");
+            }
+            raw.extend_from_slice(b"0\r\n\r\n");
+            read_response(&mut raw.as_slice()).map(|r| r.body.len())
+        };
+        assert_eq!(chunks(&[MAX]), Ok(MAX));
+        assert_eq!(chunks(&[MAX - 1, 1]), Ok(MAX));
+        for sizes in [&[MAX + 1][..], &[MAX, 1], &[MAX - 1, 2]] {
+            assert_eq!(chunks(sizes), Err("response too large".to_string()));
+        }
+    }
+
+    #[test]
+    fn a_content_type_cannot_add_a_header() {
+        /// Answers 200 to whatever it is sent, and keeps it.
+        struct Peer(std::io::Cursor<Vec<u8>>, Vec<u8>);
+        impl Read for Peer {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                self.0.read(b)
+            }
+        }
+        impl Write for Peer {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.1.write(b)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let ep = Endpoint::parse("http://a.example/x").unwrap();
+        let send = |ty: &str| {
+            let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec();
+            let mut p = Peer(std::io::Cursor::new(ok), Vec::new());
+            let r = ep.exchange(&mut p, "POST", "/", Some((b"b", ty)));
+            (r.is_ok(), String::from_utf8(p.1).unwrap())
+        };
+        let (ok, sent) = send("text/plain; charset=utf-8");
+        assert!(ok && sent.contains("\r\nContent-Type: text/plain; charset=utf-8\r\n"));
+        for bad in ["a\r\nX: y", "a\nb", "a\u{1f}b", "a\u{7f}b"] {
+            assert_eq!(send(bad), (false, String::new()), "{bad:?}");
+        }
+    }
 }

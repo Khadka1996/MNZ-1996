@@ -548,4 +548,55 @@ mod tests {
         assert!(append_line(&p, "two").unwrap_err().contains("half-written"));
         assert_eq!(fs::read(&p).unwrap(), b"one\nhal");
     }
+
+    #[test]
+    fn line_limits_are_exact_and_errors_name_the_line() {
+        let f = test_dir("line-limits").join("x.jsonl");
+        let read = |text: &str, max: usize| {
+            std::fs::write(&f, text).unwrap();
+            let mut got = Vec::new();
+            for_each_line_from(&f, 0, max, |at, l| {
+                got.push((at, l.to_string()));
+                Ok(())
+            })
+            .map(|end| (got, end))
+        };
+        let line = |at, l: &str| (at, l.to_string());
+        let (got, end) = read("a\n12345678\nb\n", 8).unwrap();
+        assert_eq!(got, [line(0, "a"), line(2, "12345678"), line(11, "b")]);
+        assert_eq!(end, (13, 0));
+        for long in ["123456789", "1234567890", "12345678901"] {
+            let e = read(&format!("a\nb\n{long}\nc\n"), 8).unwrap_err();
+            assert!(e.contains("line 3: longer than 8 bytes"), "{e}");
+        }
+        // an incomplete last line is counted whole, also beyond one read
+        for n in [1, 9, 10, 11, 200_000] {
+            let (_, end) = read(&format!("a\n{}", "x".repeat(n)), 8).unwrap();
+            assert_eq!(end, (2, n));
+        }
+        // one line on its own, by where it starts
+        std::fs::write(&f, "a\n12345678\n").unwrap();
+        assert_eq!(read_line_at(&f, 2, 8).unwrap(), "12345678");
+        assert!(read_line_at(&f, 2, 7).is_err());
+    }
+
+    #[test]
+    fn a_file_is_empty_only_if_it_is_missing_and_nothing_was_read() {
+        let d = test_dir("lines-missing");
+        let read = |p: &Path, from| for_each_line_from(p, from, 8, |_, _| Ok(()));
+        let none = d.join("none");
+        assert_eq!(read(&none, 0), Ok((0, 0)));
+        assert!(read(&none, 5).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let f = d.join("x");
+            std::fs::write(&f, "a\n").unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+            // (root reads it all the same)
+            if File::open(&f).is_err() {
+                assert!(read(&f, 0).is_err());
+            }
+        }
+    }
 }
