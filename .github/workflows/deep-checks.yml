@@ -72,7 +72,9 @@ jobs:
       # counted as catching a mutant. The tests must pass unchanged first.
       # A mutant can turn a loop into one that fills the memory, which would
       # take the whole runner down: each test program gets at most 3 GiB
-      # (4 run at once, on 16 GB), so such a test fails instead.
+      # (4 run at once, on 16 GB), so such a test fails instead. One that
+      # writes without end would fill the disk: at most 64 MiB per file (a soft
+      # limit: the disk-full tests set their own and lift it again).
       - name: Test this shard's mutants
         id: run
         working-directory: shield/ledger-rs
@@ -81,7 +83,7 @@ jobs:
           MNZ_REQUIRE_HSM_TESTS: "1"
           MNZ_REQUIRE_TPM_TESTS: "1"
           NEXTEST_RETRIES: "1"
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: prlimit --as=3221225472
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: "prlimit --as=3221225472 --fsize=67108864:"
           CARGO_TERM_COLOR: never
           SHARD: ${{ matrix.shard }}
           FILES: ${{ inputs.mutant_files }}
